@@ -180,11 +180,21 @@ class StorageManager:
     def ensure_initialized(self) -> None:
         self.datasets_dir.mkdir(parents=True, exist_ok=True)
 
-        # Seed gold.parquet from seeds/gold.parquet if missing on persistent volume
+        # Seed or schema-upgrade gold.parquet from seeds/gold.parquet on persistent volume
         gold_parquet = self.parquet_path("gold")
         seed_parquet = SEEDS_DIR / "gold.parquet"
-        if not gold_parquet.exists() and seed_parquet.exists():
-            shutil.copy2(seed_parquet, gold_parquet)
+        if seed_parquet.exists():
+            needs_seed_copy = not gold_parquet.exists()
+            if not needs_seed_copy:
+                try:
+                    import pyarrow.parquet as pq
+                    existing_cols = set(pq.read_schema(gold_parquet).names)
+                    if "n15" not in existing_cols or "n05" not in existing_cols:
+                        needs_seed_copy = True
+                except Exception:
+                    needs_seed_copy = True
+            if needs_seed_copy:
+                shutil.copy2(seed_parquet, gold_parquet)
 
         # Seed profiles.json
         if not self.profiles_file.exists():
