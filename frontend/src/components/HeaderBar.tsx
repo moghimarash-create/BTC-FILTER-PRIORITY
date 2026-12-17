@@ -1,9 +1,10 @@
 import React, { useRef } from 'react';
 import {
   CalendarDays,
+  ExternalLink,
+  FileSpreadsheet,
   Filter,
   FolderUp,
-  Layers,
   RefreshCw,
   Settings,
   Sparkles,
@@ -26,6 +27,14 @@ interface Props {
   activeChain: PriorityChain | null;
 }
 
+const PriorityFunnelLogo: React.FC = () => (
+  <svg width="30" height="30" viewBox="0 0 28 28" fill="none" className="shrink-0">
+    <rect x="1" y="1" width="26" height="26" rx="6" className="fill-sky-600/10 stroke-sky-600/40" strokeWidth="1.2" />
+    <path d="M5 7h18l-6.5 7.5v5.5l-5 2v-7.5L5 7z" className="stroke-sky-700 fill-sky-600/15" strokeWidth="1.6" strokeLinejoin="round" />
+    <circle cx="20.5" cy="19.5" r="2.3" className="fill-amber-500" />
+  </svg>
+);
+
 export const HeaderBar: React.FC<Props> = ({
   activeTab,
   onChangeTab,
@@ -43,19 +52,19 @@ export const HeaderBar: React.FC<Props> = ({
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const tabClass = (tab: ActiveTab) =>
-    `h-8 px-3 rounded text-xs font-semibold transition-colors border flex items-center gap-1.5 whitespace-nowrap ${
+    `h-8 px-3 rounded-md text-xs font-bold transition-colors border flex items-center gap-1.5 whitespace-nowrap ${
       activeTab === tab
-        ? 'bg-[#2563EB] text-white border-[#2563EB] shadow-sm'
-        : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+        ? 'bg-sky-700 text-white border-sky-700 shadow-2xs'
+        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
     }`;
 
   const chainSteps = activeChain?.steps?.filter((s) => s.enabled) || [];
 
   return (
-    <header className="sticky top-0 z-30 border-b border-[#E2E8F0] bg-white shadow-sm">
-      <div className="max-w-[1640px] mx-auto px-4 py-2.5 min-h-[56px] flex flex-wrap items-center justify-between gap-3">
-        {/* Right / Center Controls (in RTL) */}
-        <div className="flex items-center gap-2 flex-wrap">
+    <header className="border-b border-slate-200 bg-white shadow-2xs">
+      <div className="max-w-[1640px] mx-auto px-4 py-2 min-h-[56px] flex flex-wrap items-center justify-between gap-2.5">
+        {/* Right / Primary Navigation & Actions (RTL) */}
+        <div className="flex items-center gap-1.5 flex-wrap">
           <button
             id="tab-manual-btn"
             type="button"
@@ -63,7 +72,7 @@ export const HeaderBar: React.FC<Props> = ({
             className={tabClass('manual')}
           >
             <Filter className="h-3.5 w-3.5" />
-            <span>فیلتر دستی (DAY)</span>
+            <span>فیلتر دستی و AutoFilter (★)</span>
           </button>
 
           <button
@@ -73,7 +82,7 @@ export const HeaderBar: React.FC<Props> = ({
             className={tabClass('auto')}
           >
             <Zap className="h-3.5 w-3.5" />
-            <span>اجرای خودکار</span>
+            <span>اجرای خودکار روز</span>
           </button>
 
           <button
@@ -83,7 +92,7 @@ export const HeaderBar: React.FC<Props> = ({
             className={tabClass('weekly')}
           >
             <CalendarDays className="h-3.5 w-3.5" />
-            <span>جدول روزشمار و هفتگی</span>
+            <span>جدول هفته‌به‌هفته و ۵۲ روز</span>
           </button>
 
           <button
@@ -93,16 +102,16 @@ export const HeaderBar: React.FC<Props> = ({
             className={tabClass('optimizer')}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            <span>بهینه‌ساز اولویت ستون‌ها</span>
+            <span>بهینه‌ساز اولویت ۹۴ ستون</span>
           </button>
 
-          <div className="h-6 w-px bg-slate-200 mx-1 hidden sm:block" />
+          <div className="h-5 w-px bg-slate-200 mx-1 hidden md:block" />
 
-          {/* Blue Toggle Switch: شمول تاریخ خودِ روز */}
+          {/* Self-Date Inclusion Toggle */}
           <label
             htmlFor="include-today-switch"
-            className="flex items-center gap-2 cursor-pointer select-none px-1"
-            title="وقتی خاموش باشد، فقط ردیف‌های قبل از تاریخ هدف (Date < Target · Walk-Forward) بررسی می‌شوند"
+            className="flex items-center gap-1.5 cursor-pointer select-none px-1"
+            title="وقتی خاموش باشد، در فیلتر دستی هم فقط ردیف‌های قبل از تاریخ هدف (Date < Target · Walk-Forward) بررسی می‌شوند"
           >
             <button
               id="include-today-switch"
@@ -111,7 +120,7 @@ export const HeaderBar: React.FC<Props> = ({
               aria-checked={includeToday}
               onClick={onToggleIncludeToday}
               className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus:outline-none ${
-                includeToday ? 'bg-[#2563EB]' : 'bg-slate-300'
+                includeToday ? 'bg-sky-700' : 'bg-slate-300'
               }`}
             >
               <span
@@ -120,25 +129,26 @@ export const HeaderBar: React.FC<Props> = ({
                 }`}
               />
             </button>
-            <span className="text-[11px] text-slate-600 font-medium whitespace-nowrap">
+            <span className="text-[11px] text-slate-700 font-semibold whitespace-nowrap">
               شمول تاریخ خودِ روز
             </span>
           </label>
 
-          <div className="h-6 w-px bg-slate-200 mx-1 hidden sm:block" />
+          <div className="h-5 w-px bg-slate-200 mx-1 hidden md:block" />
 
-          {/* Refresh from Google Sheets + Upload XLSX + Settings */}
+          {/* Sync Read-Only from Google Sheets */}
           <button
             id="sync-sheets-btn"
             type="button"
             onClick={onSync}
             disabled={isSyncing}
-            className="h-8 px-3 rounded text-xs font-medium border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 flex items-center gap-1.5 transition disabled:opacity-50"
+            className="h-8 px-2.5 rounded-md text-xs font-semibold border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 flex items-center gap-1.5 transition disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 text-slate-500 ${isSyncing ? 'animate-spin' : ''}`} />
-            <span>به‌روزرسانی از شیت‌ها</span>
+            <RefreshCw className={`h-3.5 w-3.5 text-sky-600 ${isSyncing ? 'animate-spin' : ''}`} />
+            <span>{isSyncing ? 'در حال دریافت...' : 'به‌روزرسانی از شیت‌ها'}</span>
           </button>
 
+          {/* Direct XLSX Upload */}
           <input
             ref={fileRef}
             type="file"
@@ -156,59 +166,84 @@ export const HeaderBar: React.FC<Props> = ({
             onClick={() => fileRef.current?.click()}
             disabled={isUploading}
             title="آپلود مستقیم فایل اکسل (.xlsx)"
-            className="h-8 px-2.5 rounded text-xs font-medium border border-slate-300 bg-white text-slate-600 hover:bg-slate-50 flex items-center gap-1 transition disabled:opacity-50"
+            className="h-8 px-2.5 rounded-md text-xs font-semibold border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 flex items-center gap-1 transition disabled:opacity-50"
           >
-            <FolderUp className="h-3.5 w-3.5 text-slate-500" />
+            <FolderUp className="h-3.5 w-3.5 text-amber-600" />
             <span className="hidden lg:inline">{isUploading ? '...' : 'آپلود اکسل'}</span>
           </button>
 
+          {/* Dataset Profile Switcher & Audit Pill */}
           <button
             id="settings-header-btn"
             type="button"
             onClick={onOpenSettings}
-            title={`تنظیمات دیتابیس (${activeProfile?.name || 'GOLD'})`}
-            className="h-8 px-2.5 rounded text-xs font-medium border border-slate-300 bg-white text-slate-600 hover:bg-slate-50 flex items-center gap-1 transition"
+            title={`تنظیمات دیتابیس شیت‌ها (${activeProfile?.name || 'GOLD'})`}
+            className="h-8 px-2.5 rounded-md text-xs font-semibold border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-800 flex items-center gap-1.5 transition"
           >
-            <Settings className="h-3.5 w-3.5 text-slate-500" />
-            <span className="hidden xl:inline ltr-num text-[11px]">
-              {activeProfile?.symbol || 'XAUUSD'} · {audit ? audit.settled_rows.toLocaleString() : '3,862'}
+            <Settings className="h-3.5 w-3.5 text-slate-600" />
+            <span dir="ltr" className="font-mono text-[11px] font-bold">
+              {activeProfile?.symbol || 'XAUUSD'} ·{' '}
+              {audit ? `${audit.settled_rows.toLocaleString()}+${audit.pending_rows}` : '3,862+52'}
             </span>
           </button>
+
+          {/* Direct Read-Only Google Sheet Source Link */}
+          {activeProfile?.spreadsheet_url && (
+            <a
+              href={activeProfile.spreadsheet_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={`منبع Read-Only شیت گوگل: ${activeProfile.sheet_tab}`}
+              className="hidden 2xl:inline-flex h-8 px-2.5 rounded-md border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100/70 text-emerald-900 text-[11px] font-semibold items-center gap-1 transition"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
+              <span dir="ltr" className="font-mono">
+                {activeProfile.sheet_tab}
+              </span>
+              <ExternalLink className="h-3 w-3 text-emerald-600" />
+            </a>
+          )}
         </div>
 
-        {/* Left Side Brand & Dynamic Priority Chain Subtitle (matching reference top-left) */}
-        <div className="flex flex-col items-end shrink-0 mr-auto sm:mr-0">
-          <h1 className="ltr-num text-base font-bold tracking-tight text-blue-700 flex items-center gap-2">
-            <span>GOLD-FILTER-PRIORITY</span>
-            <Layers className="h-4 w-4 text-blue-600" />
-          </h1>
-          <div
-            dir="ltr"
-            className="text-[10px] font-mono text-slate-400 flex items-center gap-1 mt-0.5 flex-wrap justify-end"
-          >
-            {chainSteps.length > 0 ? (
-              <>
-                {chainSteps.slice(0, 5).map((st, i) => (
-                  <React.Fragment key={`${st.col_key}-${i}`}>
-                    <span>{st.col_key.replace('ELE-', '')}</span>
-                    <span>→</span>
-                  </React.Fragment>
-                ))}
-                <span className="text-slate-700 font-semibold">
-                  MIN-{activeChain?.min_samples ?? 5}
-                </span>
-              </>
-            ) : (
-              <>
-                <span>DAY</span>
-                <span>→</span>
-                <span>ELE-PRIM</span>
-                <span>→</span>
-                <span>ELE-FINAL</span>
-                <span>→</span>
-                <span className="text-slate-700 font-semibold">SMART-CAP</span>
-              </>
-            )}
+        {/* Left Side Brand Logo & Live Priority Chain Trail (matching GOLD-FORMULA-PRIORITY) */}
+        <div className="flex items-center gap-2.5 shrink-0 mr-auto sm:mr-0" dir="ltr">
+          <PriorityFunnelLogo />
+          <div className="flex flex-col items-start">
+            <div className="flex items-center gap-1.5">
+              <h1 className="font-mono text-sm sm:text-base font-extrabold tracking-tight text-slate-900">
+                GOLD-FILTER-PRIORITY
+              </h1>
+              <span className="rounded bg-sky-700 text-white px-1.5 py-0.5 text-[10px] font-sans font-bold">
+                94-COL EXCEL ENGINE
+              </span>
+            </div>
+            <div className="text-[10px] font-mono text-slate-500 flex items-center gap-1 mt-0.2 flex-wrap">
+              {chainSteps.length > 0 ? (
+                <>
+                  {chainSteps.slice(0, 5).map((st, i) => (
+                    <React.Fragment key={`${st.col_key}-${i}`}>
+                      <span className={i === 0 ? 'font-bold text-slate-800' : ''}>
+                        {st.col_key.replace('ELE-', '')}
+                      </span>
+                      <span>→</span>
+                    </React.Fragment>
+                  ))}
+                  <span className="text-emerald-700 font-extrabold">
+                    MIN-{activeChain?.min_samples ?? 5}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="font-bold text-slate-800">DAY</span>
+                  <span>→</span>
+                  <span>PRIM</span>
+                  <span>→</span>
+                  <span>FINAL</span>
+                  <span>→</span>
+                  <span className="text-emerald-700 font-extrabold">EXCEL-BOUNDS</span>
+                </>
+              )}
+            </div>
           </div>
         </div>
       </div>

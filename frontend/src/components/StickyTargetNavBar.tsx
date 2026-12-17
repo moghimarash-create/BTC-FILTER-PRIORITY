@@ -1,0 +1,292 @@
+import React, { useState } from 'react';
+import { CalendarCheck2, FastForward, Search, Star } from 'lucide-react';
+import { AutoRunResponse, DatasetAudit } from '../types';
+
+interface Props {
+  audit: DatasetAudit | null;
+  targetDate: string;
+  onChangeTargetDate: (nextDate: string) => void;
+  liveAuto: AutoRunResponse | null;
+}
+
+const DAY_FA: Record<string, string> = {
+  MONDAY: 'دوشنبه (MON)',
+  TUESDAY: 'سه‌شنبه (TUE)',
+  WEDNESDAY: 'چهارشنبه (WED)',
+  THURSDAY: 'پنجشنبه (THU)',
+  FRIDAY: 'جمعه (FRI)',
+};
+
+export const StickyTargetNavBar: React.FC<Props> = ({
+  audit,
+  targetDate,
+  onChangeTargetDate,
+  liveAuto,
+}) => {
+  const [jumpQuery, setJumpQuery] = useState<string>('');
+  const dates = audit?.dates || [];
+  const curIdx = dates.findIndex((d) => d.date === targetDate);
+
+  const stepBy = (delta: number) => {
+    if (!dates.length) return;
+    const base = curIdx >= 0 ? curIdx : dates.length - 1;
+    const nxt = Math.max(0, Math.min(dates.length - 1, base + delta));
+    onChangeTargetDate(dates[nxt].date);
+  };
+
+  const matchedJump = React.useMemo(() => {
+    const q = jumpQuery.trim().toLowerCase();
+    if (!q) return null;
+    return (
+      dates.find((d) => d.date.toLowerCase().includes(q) || d.weekday.toLowerCase().includes(q)) ||
+      null
+    );
+  }, [jumpQuery, dates]);
+
+  const handleJumpEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && matchedJump) {
+      onChangeTargetDate(matchedJump.date);
+      setJumpQuery('');
+    }
+  };
+
+  const tRow = liveAuto?.target_row;
+  const dayLabel = tRow?.day ? DAY_FA[tRow.day] || tRow.day : '';
+  const bcdVal = tRow?.cells?.BCD_Phase || '';
+
+  return (
+    <section
+      id="sticky-target-nav-bar"
+      data-testid="sticky-target-nav-bar"
+      className="sticky top-1.5 z-30 rounded-xl border border-slate-700/90 bg-slate-900/95 text-slate-100 px-3 py-2 shadow-md backdrop-blur-md space-y-1.5"
+    >
+      {/* Row 1: Week/Day Steppers + Last Settled / First Pending + Target Date Picker + Quick Jump */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <div className="inline-flex items-center rounded-md border border-slate-700 bg-slate-800/90 p-0.5 gap-0.5">
+          <button
+            id="btn-step-prev-week"
+            type="button"
+            onClick={() => stepBy(-5)}
+            disabled={curIdx <= 0}
+            className="h-7 px-2 rounded text-[11px] font-bold text-slate-200 hover:bg-slate-700 hover:text-amber-300 disabled:opacity-35 whitespace-nowrap"
+            title="۵ روز معاملاتی قبل (هفته قبل)"
+          >
+            ⏪ هفته قبل
+          </button>
+
+          <button
+            id="btn-step-prev-day"
+            type="button"
+            onClick={() => stepBy(-1)}
+            disabled={curIdx <= 0}
+            className="h-7 px-2 rounded text-[11px] font-bold text-slate-100 hover:bg-slate-700 hover:text-amber-300 border-x border-slate-700/80 disabled:opacity-35 whitespace-nowrap"
+          >
+            ◀ روز قبل
+          </button>
+
+          <button
+            id="btn-step-next-day"
+            type="button"
+            onClick={() => stepBy(1)}
+            disabled={curIdx === -1 || curIdx >= dates.length - 1}
+            className="h-7 px-2 rounded text-[11px] font-bold text-slate-100 hover:bg-slate-700 hover:text-amber-300 border-l border-slate-700/80 disabled:opacity-35 whitespace-nowrap"
+          >
+            روز بعد ▶
+          </button>
+
+          <button
+            id="btn-step-next-week"
+            type="button"
+            onClick={() => stepBy(5)}
+            disabled={curIdx === -1 || curIdx >= dates.length - 1}
+            className="h-7 px-2 rounded text-[11px] font-bold text-slate-200 hover:bg-slate-700 hover:text-amber-300 disabled:opacity-35 whitespace-nowrap"
+            title="۵ روز معاملاتی بعد (هفته بعد)"
+          >
+            هفته بعد ⏩
+          </button>
+        </div>
+
+        {/* Last Settled Day */}
+        {audit?.last_settled_date && (
+          <button
+            id="btn-jump-last-settled"
+            type="button"
+            onClick={() => onChangeTargetDate(audit.last_settled_date)}
+            className={`h-7 px-2.5 rounded-md text-[11px] font-bold flex items-center gap-1 border transition-colors whitespace-nowrap ${
+              targetDate === audit.last_settled_date
+                ? 'bg-amber-400 text-slate-950 border-amber-300'
+                : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-amber-500/50'
+            }`}
+          >
+            <CalendarCheck2 className="h-3.5 w-3.5" />
+            <span>آخرین تسویه</span>
+            <span dir="ltr" className="font-mono text-[10px] hidden sm:inline">
+              {audit.last_settled_date}
+            </span>
+          </button>
+        )}
+
+        {/* First Upcoming PENDING Day */}
+        {audit?.first_pending_date && (
+          <button
+            id="btn-jump-first-pending"
+            type="button"
+            onClick={() => onChangeTargetDate(audit.first_pending_date)}
+            className={`h-7 px-2.5 rounded-md text-[11px] font-bold flex items-center gap-1 border transition-colors whitespace-nowrap ${
+              targetDate === audit.first_pending_date
+                ? 'bg-sky-400 text-slate-950 border-sky-300'
+                : 'bg-slate-800 hover:bg-slate-700 text-sky-300 border-sky-500/50'
+            }`}
+          >
+            <FastForward className="h-3.5 w-3.5" />
+            <span>اولین PENDING</span>
+            <span dir="ltr" className="font-mono text-[10px] hidden sm:inline">
+              {audit.first_pending_date}
+            </span>
+          </button>
+        )}
+
+        {/* Exact Target Date Input */}
+        <div className="flex items-center gap-1">
+          <span className="text-[11px] font-bold text-amber-300 flex items-center gap-0.5">
+            <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
+            <span>هدف:</span>
+          </span>
+          <input
+            id="global-target-date-picker"
+            dir="ltr"
+            type="date"
+            min={audit?.min_date || '2012-01-09'}
+            max={audit?.max_date || '2027-02-26'}
+            value={targetDate}
+            onChange={(e) => e.target.value && onChangeTargetDate(e.target.value)}
+            className="h-7 rounded-md border border-amber-400/70 bg-slate-800 px-2 text-[11px] font-mono font-bold text-amber-100 focus:outline-none focus:ring-1 focus:ring-amber-400"
+          />
+        </div>
+
+        {/* Quick Date Jump Search */}
+        <div className="relative w-[160px] sm:w-[185px]">
+          <Search className="h-3 w-3 text-amber-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            id="input-target-quick-jump"
+            dir="ltr"
+            type="text"
+            value={jumpQuery}
+            onChange={(e) => setJumpQuery(e.target.value)}
+            onKeyDown={handleJumpEnter}
+            placeholder="پرش تاریخ (2026-12) ↵"
+            className="h-7 w-full rounded-md border border-slate-600 bg-slate-800/90 pl-7 pr-2 text-[11px] font-mono text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-amber-400"
+          />
+        </div>
+
+        {matchedJump && (
+          <button
+            type="button"
+            onClick={() => {
+              onChangeTargetDate(matchedJump.date);
+              setJumpQuery('');
+            }}
+            className="h-7 px-2 rounded-md bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-mono font-extrabold"
+          >
+            پرش به {matchedJump.date}
+          </button>
+        )}
+      </div>
+
+      {/* Row 2: Live Target Summary Strip (Signal, Twins U/D, GEO, BCD, Actual Move & Outcome) */}
+      {liveAuto && (
+        <div
+          data-testid="sticky-live-target-badge"
+          className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800 text-[11px] font-mono"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              dir="ltr"
+              className="inline-flex items-center gap-1 rounded bg-amber-400/20 border border-amber-400/40 px-2 py-0.5 font-bold text-amber-200"
+            >
+              ★ {liveAuto.target_date}
+            </span>
+
+            {dayLabel && (
+              <span className="rounded bg-slate-800 border border-slate-700 px-2 py-0.5 font-sans font-bold text-slate-200">
+                {dayLabel}
+              </span>
+            )}
+
+            {tRow?.geo_fig && (
+              <span
+                dir="ltr"
+                className="rounded bg-slate-800 border border-slate-700 px-2 py-0.5 text-amber-300 tracking-widest font-bold"
+              >
+                GEO: {tRow.geo_fig}
+              </span>
+            )}
+
+            {bcdVal && (
+              <span
+                dir="ltr"
+                className="rounded bg-slate-800 border border-slate-700 px-2 py-0.5 text-sky-300 font-bold"
+              >
+                BCD: {bcdVal}
+              </span>
+            )}
+
+            {/* Live Smart Narrowing Signal Pill */}
+            <div
+              dir="ltr"
+              className="inline-flex items-center gap-1.5 rounded bg-slate-800/90 border border-slate-700 px-2.5 py-0.5"
+            >
+              <span
+                className={`rounded px-1.5 py-0.2 text-[10px] font-extrabold ${
+                  liveAuto.predicted_dir === 'UP'
+                    ? 'bg-emerald-500 text-slate-950'
+                    : 'bg-rose-500 text-white'
+                }`}
+              >
+                {liveAuto.predicted_dir}
+              </span>
+              <span className="font-bold text-slate-100">{liveAuto.win_rate_pct}%</span>
+              <span className="text-slate-400">
+                ({liveAuto.final_count} همسایه اکسل: {liveAuto.up_count}U/{liveAuto.down_count}D ·{' '}
+                {liveAuto.method_badge})
+              </span>
+            </div>
+
+            {tRow?.price_change !== null && tRow?.price_change !== undefined && (
+              <span
+                dir="ltr"
+                className={`font-bold tabular-nums ${
+                  tRow.price_change >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                }`}
+              >
+                Δ {tRow.price_change >= 0 ? '+' : ''}
+                {tRow.price_change.toFixed(2)}$
+              </span>
+            )}
+
+            <span
+              data-testid="sticky-live-outcome"
+              className={`rounded px-2 py-0.5 text-[10px] font-extrabold ${
+                liveAuto.outcome === 'WIN'
+                  ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/50'
+                  : liveAuto.outcome === 'LOSS'
+                  ? 'bg-rose-500/25 text-rose-200 border border-rose-400/50'
+                  : 'bg-sky-500/25 text-sky-200 border border-sky-400/50'
+              }`}
+            >
+              {liveAuto.outcome === 'PENDING'
+                ? 'PENDING ⏳ (پیش‌رو)'
+                : liveAuto.outcome === 'WIN'
+                ? `WIN ✓ (${liveAuto.actual_dir})`
+                : `LOSS ✗ (${liveAuto.actual_dir})`}
+            </span>
+          </div>
+
+          <span className="text-[10px] text-slate-400 font-sans">
+            ردیف #{curIdx >= 0 ? curIdx + 1 : '—'} از {dates.length.toLocaleString()} روز معاملاتی
+          </span>
+        </div>
+      )}
+    </section>
+  );
+};

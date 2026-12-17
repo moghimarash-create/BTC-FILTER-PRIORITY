@@ -1,4 +1,5 @@
 import {
+  AutoFilterFacetResponse,
   AutoRunResponse,
   ChainStep,
   ColumnSchemaItem,
@@ -31,6 +32,7 @@ export const api = {
   getSchema(): Promise<{
     ok: boolean;
     columns_count: number;
+    groups?: Array<{ id: number; title: string }>;
     columns: ColumnSchemaItem[];
   }> {
     return requestJson('/api/schema');
@@ -126,10 +128,12 @@ export const api = {
     chain_id?: string;
     name?: string;
     method_badge?: string;
+    order_mode?: 'priority' | 'largest_freq';
     min_samples?: number;
     max_cap?: number | null;
     steps?: ChainStep[];
     reset_defaults?: boolean;
+    delete_chain_id?: string;
   }): Promise<{
     ok: boolean;
     active_chain_id: string;
@@ -140,6 +144,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  getAutoFilterFacet(payload: {
+    profile_id: string;
+    col_key: string;
+    target_date?: string;
+    day_filter: string;
+    include_today: boolean;
+    filters: ManualFilterInput[];
+    search?: string;
+    limit?: number;
+  }): Promise<AutoFilterFacetResponse> {
+    const encoded = encodeURIComponent(JSON.stringify(payload));
+    return requestJson(`/api/autofilter/facet?q=${encoded}`);
   },
 
   queryManualDay(payload: {
@@ -164,6 +182,7 @@ export const api = {
     include_today: boolean;
     min_samples?: number;
     max_cap?: number | null;
+    order_mode?: string;
     method_badge?: string;
     steps?: ChainStep[];
   }): Promise<AutoRunResponse> {
@@ -176,7 +195,10 @@ export const api = {
     window: string;
     min_samples?: number;
     max_cap?: number | null;
+    order_mode?: string;
     include_pending_52: boolean;
+    start_date?: string;
+    end_date?: string;
     steps?: ChainStep[];
   }): Promise<WeeklyScheduleResponse> {
     const encoded = encodeURIComponent(JSON.stringify(payload));

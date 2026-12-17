@@ -360,3 +360,113 @@ def test_weekly_schedule_100_percent_day_coverage_and_optimizer(client: TestClie
     forbidden = {"DAILY PRIC", "Match_Score_Pct", "Open_Price", "Close_Price", "Price_Change", "Return_Pct", "Actual_Dir", "Twin_Result"}
     for step in top["steps"]:
         assert step["col_key"] not in forbidden
+    assert top["weeks_80_plus_1m"] >= 3
+
+
+def test_94col_excel_autofilter_facets_up_down_counts_and_multiselect(client: TestClient) -> None:
+    # 1. Test /api/autofilter/facet on GEO-FIG (categorical), BCD_Phase, and Spread_C_vs_B (continuous numeric)
+    f_geo = client.post(
+        "/api/autofilter/facet",
+        json={
+            "col_key": "GEO-FIG",
+            "target_date": "2026-12-16",
+            "day_filter": "ALL",
+            "include_today": True,
+            "filters": [],
+            "search": "01",
+        },
+    ).json()
+    assert f_geo["ok"] is True
+    assert f_geo["context_pool_rows"] == 3862
+    facet = f_geo["facet"]
+    assert facet["excel_letter"] == "S"
+    assert len(facet["options"]) >= 2
+    for opt in facet["options"]:
+        assert "01" in opt["value"]
+        assert opt["up_count"] + opt["down_count"] == opt["count"]
+        assert 0.0 <= opt["win_rate_pct"] <= 100.0
+
+    # 2. Test numeric bounds facet on Spread_C_vs_B (col AY)
+    f_num = client.get(
+        '/api/autofilter/facet?q={"col_key":"Spread_C_vs_B","target_date":"2026-12-16","day_filter":"TARGET_DAY","include_today":false,"filters":[]}'
+    ).json()
+    assert f_num["ok"] is True
+    assert f_num["facet"]["excel_letter"] == "AY"
+    assert f_num["facet"]["has_numeric"] is True
+    assert f_num["facet"]["excel_min"] < f_num["facet"]["excel_max"]
+
+    # 3. Test multi-select OR inside column + AND across columns + lock_target in /api/manual/query
+    mq = client.post(
+        "/api/manual/query",
+        json={
+            "target_date": "2026-12-16",
+            "day_filter": "ALL",
+            "include_today": True,
+            "filters": [
+                {"col_key": "GEO-FIG", "mode": "categorical", "values": ["0100", "0011"], "enabled": True},
+                {"col_key": "BCD_Phase", "mode": "categorical", "values": [], "lock_target": True, "enabled": True},
+                {"col_key": "Spread_C_vs_B", "mode": "range", "values": [], "min": -99999, "max": 99999, "enabled": True},
+            ],
+        },
+    ).json()
+    assert mq["ok"] is True
+    assert mq["stats"]["total_rows"] == mq["stats"]["up_count"] + mq["stats"]["down_count"]
+    assert mq["stats"]["total_rows"] > 0
+    # Verify clamped_range on Spread_C_vs_B was clamped strictly to actual Excel min..max (not -99999..99999!)
+    spread_af = next(a for a in mq["applied_filters"] if a["col_key"] == "Spread_C_vs_B")
+    assert spread_af["clamped_range"][0] > -1000
+    assert spread_af["clamped_range"][1] < 1000
+    # Every returned row must have GEO-FIG in {'0100', '0011'} and BCD_Phase equal to target row's BCD_Phase
+    target_bcd = mq["target_row"]["cells"]["BCD_Phase"]
+    for row in mq["rows"]:
+        assert row["geo_fig"] in ("0100", "0011")
+        assert row["cells"]["BCD_Phase"] == target_bcd
+
+
+def test_largest_freq_order_mode_and_tie_breaking_zero_dropped_days(client: TestClient) -> None:
+    # Run weekly schedule in largest_freq step-by-step mode and verify 100% coverage & 0 dropped days
+    wk = client.post(
+        "/api/weekly/schedule",
+        json={
+            "window": "1m",
+            "order_mode": "largest_freq",
+            "min_samples": 4,
+            "max_cap": 7,
+            "include_pending_52": True,
+        },
+    ).json()
+    assert wk["ok"] is True
+    assert wk["coverage_pct"] == 100.0
+    assert wk["dropped_days"] == 0
+    for week in wk["weeks"]:
+        assert week["total_days"] == week["settled_days"] + week["pending_days"]
+        for day in week["days"]:
+            assert day["predicted_dir"] in ("UP", "DOWN")
+            assert day["final_count"] >= 4
+
+
+def test_concurrent_cold_boot_requests_thread_safety(tmp_path: Path) -> None:
+    """Verify parallel cold-boot requests across all endpoints never trigger DuckDB Resource In Use errors."""
+    import concurrent.futures
+
+    app = create_app(data_dir=tmp_path / "concurrent_data")
+    with TestClient(app) as c:
+        urls = [
+            "/api/profiles",
+            "/api/health",
+            "/api/priority-chains",
+            '/api/manual/query?q={"target_date":"2026-12-16","day_filter":"TARGET_DAY","include_today":false,"filters":[]}',
+            '/api/auto/run?q={"target_date":"2026-12-16","include_today":false}',
+            '/api/weekly/schedule?q={"window":"1m","include_pending_52":true}',
+            '/api/autofilter/facet?q={"col_key":"GEO-FIG","target_date":"2026-12-16","day_filter":"ALL","include_today":true,"filters":[]}',
+            "/api/audit",
+        ] * 3
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            responses = list(pool.map(c.get, urls))
+
+        for r in responses:
+            assert r.status_code == 200, r.text
+            assert r.json()["ok"] is True
+
+

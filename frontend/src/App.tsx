@@ -4,8 +4,10 @@ import { api } from './api';
 import { AutoRunTab } from './components/AutoRunTab';
 import { HeaderBar } from './components/HeaderBar';
 import { ManualDayTab } from './components/ManualDayTab';
+import { PriorityFormulaPanel } from './components/PriorityFormulaPanel';
 import { PriorityOptimizerTab } from './components/PriorityOptimizerTab';
 import { ProfileSettingsModal } from './components/ProfileSettingsModal';
+import { StickyTargetNavBar } from './components/StickyTargetNavBar';
 import { WeeklyScheduleTab } from './components/WeeklyScheduleTab';
 import {
   ActiveTab,
@@ -29,11 +31,11 @@ export const App: React.FC = () => {
   const [audit, setAudit] = useState<DatasetAudit | null>(null);
   const [hasServiceAccountEnv, setHasServiceAccountEnv] = useState<boolean>(false);
 
-  // Header switch: شمول تاریخ خودِ روز (checked by default in Manual tab, just like reference app)
-  const [includeToday, setIncludeToday] = useState<boolean>(true);
+  // Header switch: شمول تاریخ خودِ روز (controls Manual Day pool; Auto & Weekly are always leak-safe Date < Target)
+  const [includeToday, setIncludeToday] = useState<boolean>(false);
   const [targetDate, setTargetDate] = useState<string>('2026-12-16');
 
-  // Tab 1: فیلتر دستی (DAY) states
+  // Tab 1: فیلتر دستی و Excel AutoFilter states
   const [dayFilter, setDayFilter] = useState<string>('TARGET_DAY');
   const [dateSearch, setDateSearch] = useState<string>('');
   const [manualFilters, setManualFilters] = useState<ManualFilterInput[]>([]);
@@ -42,9 +44,9 @@ export const App: React.FC = () => {
   const [page, setPage] = useState<number>(1);
   const [manualData, setManualData] = useState<ManualDayResponse | null>(null);
 
-  // Priority Chains & Tab 2 / Tab 3 states
+  // Priority Chains & Live Scorecard / Auto / Weekly states
   const [chains, setChains] = useState<PriorityChain[]>([]);
-  const [activeChainId, setActiveChainId] = useState<string>('gold-smart-optimal');
+  const [activeChainId, setActiveChainId] = useState<string>('gold-weekly-90plus');
   const [minSamples, setMinSamples] = useState<number>(5);
   const [autoData, setAutoData] = useState<AutoRunResponse | null>(null);
 
@@ -66,7 +68,6 @@ export const App: React.FC = () => {
     }, 5000);
   }, []);
 
-  // Load schema, profiles, and priority chains on boot
   const loadInitial = useCallback(async () => {
     try {
       const [schemaRes, profRes, chainRes] = await Promise.all([
@@ -96,7 +97,56 @@ export const App: React.FC = () => {
     loadInitial();
   }, [loadInitial]);
 
-  // Refresh Tab 1 Manual Query
+  const activeChain = chains.find((c) => c.id === activeChainId) || chains[0] || null;
+
+  // Always keep Live Auto-Narrowing fresh for the Sticky Target Bar AND Auto Tab (~1ms query)
+  const refreshAuto = useCallback(async () => {
+    if (!activeProfileId || !activeChain) return;
+    try {
+      const res = await api.runAutoNarrowing({
+        profile_id: activeProfileId,
+        target_date: targetDate,
+        include_today: false,
+        min_samples: minSamples,
+        max_cap: activeChain.max_cap ?? null,
+        order_mode: activeChain.order_mode || 'priority',
+        method_badge: activeChain.method_badge,
+        steps: activeChain.steps,
+      });
+      setAutoData(res);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'خطا در اجرای خودکار روز هدف', true);
+    }
+  }, [activeProfileId, targetDate, minSamples, activeChain, notify]);
+
+  useEffect(() => {
+    refreshAuto();
+  }, [refreshAuto]);
+
+  // Always keep Live Win/Loss Scorecard & Weekly Schedule synced (~8ms query)
+  const refreshWeekly = useCallback(async () => {
+    if (!activeProfileId || !activeChain) return;
+    try {
+      const res = await api.getWeeklySchedule({
+        profile_id: activeProfileId,
+        window: weeklyWindow,
+        min_samples: minSamples,
+        max_cap: activeChain.max_cap ?? null,
+        order_mode: activeChain.order_mode || 'priority',
+        include_pending_52: includePending52,
+        steps: activeChain.steps,
+      });
+      setWeeklyData(res);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'خطا در محاسبه کارنامه هفتگی', true);
+    }
+  }, [activeProfileId, weeklyWindow, minSamples, activeChain, includePending52, notify]);
+
+  useEffect(() => {
+    refreshWeekly();
+  }, [refreshWeekly]);
+
+  // Refresh Manual Day Query whenever activeTab is manual (or filters/target change)
   const refreshManual = useCallback(async () => {
     if (!activeProfileId) return;
     try {
@@ -114,7 +164,7 @@ export const App: React.FC = () => {
       });
       setManualData(res);
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'خطا در اجرای فیلتر دستی', true);
+      notify(err instanceof Error ? err.message : 'خطا در اجرای فیلتر دستی اکسل', true);
     }
   }, [
     activeProfileId,
@@ -135,58 +185,53 @@ export const App: React.FC = () => {
     }
   }, [activeTab, refreshManual]);
 
-  const activeChain = chains.find((c) => c.id === activeChainId) || chains[0] || null;
+  // Copy applied steps of the active Priority Chain on Target Day T directly into Manual Excel AutoFilters!
+  const handleCopyChainToManualFilters = useCallback(() => {
+    if (!autoData) return;
+    const appliedSteps = autoData.steps.filter((s) => s.status === 'APPLIED');
+    let nextDayFilter = 'ALL';
+    const nextFilters: ManualFilterInput[] = [];
+    const nextExtras = new Set<string>(extraCols);
 
-  // Refresh Tab 2 Auto Narrowing (strictly Walk-Forward Date < Target when includeToday is OFF, or always Date < Target in Auto unless user flips includeToday)
-  const refreshAuto = useCallback(async () => {
-    if (!activeProfileId) return;
-    try {
-      const res = await api.runAutoNarrowing({
-        profile_id: activeProfileId,
-        target_date: targetDate,
-        include_today: false,
-        min_samples: minSamples,
-        max_cap: activeChain?.max_cap ?? null,
-        method_badge: activeChain?.method_badge,
-        steps: activeChain?.steps,
-      });
-      setAutoData(res);
-    } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'خطا در اجرای خودکار', true);
+    for (const st of appliedSteps) {
+      if (st.col_key === 'DAY') {
+        nextDayFilter = 'TARGET_DAY';
+        continue;
+      }
+      if (st.tolerance > 0) {
+        nextFilters.push({
+          col_key: st.col_key,
+          mode: 'range',
+          values: [],
+          tolerance: st.tolerance,
+          enabled: true,
+        });
+      } else {
+        const rawTargetVal = autoData.target_row.cells[st.col_key] || st.applied_value;
+        if (rawTargetVal) {
+          nextFilters.push({
+            col_key: st.col_key,
+            mode: 'categorical',
+            values: [rawTargetVal],
+            lock_target: true,
+            enabled: true,
+          });
+        }
+      }
+      nextExtras.add(st.col_key);
     }
-  }, [activeProfileId, targetDate, minSamples, activeChain, notify]);
 
-  useEffect(() => {
-    if (activeTab === 'auto') {
-      refreshAuto();
-    }
-  }, [activeTab, refreshAuto]);
+    setDayFilter(nextDayFilter);
+    setExtraCols(Array.from(nextExtras));
+    setManualFilters(nextFilters);
+    setIncludeToday(false);
+    setPage(1);
+    setActiveTab('manual');
+    notify(
+      `${appliedSteps.length} پله اعمال‌شده روز ${autoData.target_date} (${autoData.up_count}U/${autoData.down_count}D) به پنل فیلتر دستی AutoFilter منتقل شد.`
+    );
+  }, [autoData, extraCols, notify]);
 
-  // Refresh Tab 3 Weekly Schedule
-  const refreshWeekly = useCallback(async () => {
-    if (!activeProfileId) return;
-    try {
-      const res = await api.getWeeklySchedule({
-        profile_id: activeProfileId,
-        window: weeklyWindow,
-        min_samples: minSamples,
-        max_cap: activeChain?.max_cap ?? null,
-        include_pending_52: includePending52,
-        steps: activeChain?.steps,
-      });
-      setWeeklyData(res);
-    } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'خطا در محاسبه جدول هفتگی', true);
-    }
-  }, [activeProfileId, weeklyWindow, minSamples, activeChain, includePending52, notify]);
-
-  useEffect(() => {
-    if (activeTab === 'weekly') {
-      refreshWeekly();
-    }
-  }, [activeTab, refreshWeekly]);
-
-  // Handlers
   const handleSync = async () => {
     setIsSyncing(true);
     try {
@@ -194,6 +239,8 @@ export const App: React.FC = () => {
       setAudit(res.audit);
       notify(res.message);
       refreshManual();
+      refreshAuto();
+      refreshWeekly();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در به‌روزرسانی از شیت‌ها', true);
     } finally {
@@ -209,6 +256,8 @@ export const App: React.FC = () => {
       if (res.audit.last_settled_date) setTargetDate(res.audit.last_settled_date);
       notify(res.message);
       refreshManual();
+      refreshAuto();
+      refreshWeekly();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در آپلود فایل اکسل', true);
     } finally {
@@ -220,9 +269,12 @@ export const App: React.FC = () => {
     chain_id?: string;
     name?: string;
     method_badge?: string;
+    order_mode?: 'priority' | 'largest_freq';
     min_samples?: number;
+    max_cap?: number | null;
     steps?: ChainStep[];
     reset_defaults?: boolean;
+    delete_chain_id?: string;
   }) => {
     const res = await api.savePriorityChain(payload);
     setChains(res.chains);
@@ -240,7 +292,7 @@ export const App: React.FC = () => {
         walk_forward: !includeToday,
         daily_only: true,
       });
-      notify('خروجی اکسل (.xlsx) با موفقیت دانلود شد.');
+      notify('خروجی اکسل ۳شیته (.xlsx) با موفقیت دانلود شد.');
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در دانلود اکسل', true);
     } finally {
@@ -254,14 +306,18 @@ export const App: React.FC = () => {
     <div dir="rtl" className="min-h-[100dvh] flex flex-col bg-[#F8FAFC] text-slate-900">
       {toast && (
         <div
-          className={`fixed bottom-4 left-4 z-50 max-w-md px-3.5 py-2.5 rounded-lg border shadow-lg text-xs font-semibold flex items-center justify-between gap-3 ${
+          className={`fixed bottom-4 left-4 z-50 max-w-md px-3.5 py-2.5 rounded-lg border shadow-lg text-xs font-bold flex items-center justify-between gap-3 ${
             toast.isError
-              ? 'bg-red-50 border-red-300 text-red-800'
-              : 'bg-white border-blue-300 text-slate-800'
+              ? 'bg-rose-50 border-rose-300 text-rose-800'
+              : 'bg-white border-sky-300 text-slate-800'
           }`}
         >
           <span>{toast.msg}</span>
-          <button type="button" onClick={() => setToast(null)} className="text-slate-400 hover:text-slate-700">
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="text-slate-400 hover:text-slate-700"
+          >
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
@@ -285,10 +341,38 @@ export const App: React.FC = () => {
         activeChain={activeChain}
       />
 
-      <main className="flex-1 max-w-[1640px] mx-auto w-full px-4 py-4 flex flex-col gap-3">
+      <main className="flex-1 max-w-[1640px] mx-auto w-full px-4 py-3 flex flex-col gap-3">
+        {/* 1. Win/Loss Scorecard + Ordered Priority Column Chain Panel */}
+        <PriorityFormulaPanel
+          allColumns={allColumns}
+          chains={chains}
+          activeChain={activeChain}
+          scorecardWindow={weeklyWindow}
+          onChangeScorecardWindow={setWeeklyWindow}
+          scorecardData={weeklyData}
+          minSamples={minSamples}
+          onChangeMinSamples={setMinSamples}
+          onSaveChain={handleSaveChain}
+          onCopyChainToManualFilters={handleCopyChainToManualFilters}
+          onOpenWeeklyTab={() => setActiveTab('weekly')}
+          onNotify={notify}
+        />
+
+        {/* 2. Sticky Target Day & Week Navigation + Live Signal Strip */}
+        <StickyTargetNavBar
+          audit={audit}
+          targetDate={targetDate}
+          onChangeTargetDate={(d) => {
+            setPage(1);
+            setTargetDate(d);
+          }}
+          liveAuto={autoData}
+        />
+
+        {/* 3. Active Mode Content */}
         {activeTab === 'manual' && (
           <ManualDayTab
-            audit={audit}
+            profileId={activeProfileId}
             allColumns={allColumns}
             targetDate={targetDate}
             onChangeTargetDate={(d) => {
@@ -297,6 +381,7 @@ export const App: React.FC = () => {
             }}
             dayFilter={dayFilter}
             onChangeDayFilter={setDayFilter}
+            includeToday={includeToday}
             dateSearch={dateSearch}
             onChangeDateSearch={setDateSearch}
             filters={manualFilters}
@@ -304,10 +389,11 @@ export const App: React.FC = () => {
             extraCols={extraCols}
             onChangeExtraCols={setExtraCols}
             fullColumns={fullColumns}
-            onToggleFullColumns={() => setFullColumns((v) => !v)}
+            onSetFullColumns={setFullColumns}
             page={page}
             onChangePage={setPage}
             data={manualData}
+            onCopyPriorityChainToManual={handleCopyChainToManualFilters}
             onDownloadXlsx={handleDownloadXlsx}
             isDownloading={isDownloading}
             onNotify={(m) => notify(m)}
@@ -316,18 +402,13 @@ export const App: React.FC = () => {
 
         {activeTab === 'auto' && (
           <AutoRunTab
-            audit={audit}
             targetDate={targetDate}
-            onChangeTargetDate={setTargetDate}
-            chains={chains}
-            activeChainId={activeChainId}
-            onSelectChain={(cid) => handleSaveChain({ chain_id: cid })}
-            minSamples={minSamples}
-            onChangeMinSamples={(n) => {
-              setMinSamples(n);
-              if (activeChain) handleSaveChain({ chain_id: activeChain.id, min_samples: n });
+            onChangeTargetDate={(d) => {
+              setPage(1);
+              setTargetDate(d);
             }}
             data={autoData}
+            onCopyToManualFilters={handleCopyChainToManualFilters}
           />
         )}
 
@@ -341,9 +422,10 @@ export const App: React.FC = () => {
             minSamples={minSamples}
             activeChain={activeChain}
             data={weeklyData}
-            onJumpToManualOrAuto={(d) => {
+            onJumpToManualWithDay={(d) => {
               setTargetDate(d);
-              setActiveTab('auto');
+              setPage(1);
+              setActiveTab('manual');
             }}
           />
         )}

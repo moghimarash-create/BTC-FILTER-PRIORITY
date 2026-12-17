@@ -1,20 +1,26 @@
 """
-100% Database-Driven Smart Narrowing Search Engine & Walk-Forward Priority Optimizer.
+100% Database-Driven Smart Narrowing Search Engine, 94-Column Excel AutoFilter Facets & Walk-Forward Priority Optimizer.
 
 Key Guarantees:
   1. Zero external coupling & zero astronomical/regression math — 100% read from 94-col Parquet/DuckDB.
-  2. 100% Trading Day Coverage (Zero Skipped Days):
-     For every target trading day, features of that day are narrowed step-by-step in priority order
-     within actual Excel bounds [max(Excel_Min, val - tol), min(Excel_Max, val + tol)].
-     If any priority column would drop matching neighbors below `min_samples` (e.g. 3 or 5),
-     that step is marked `SKIPPED` and the next priority column is tested.
-  3. Strict Walk-Forward (`norm_date < target_date`) for backtests, weekly tables, and column optimization.
+  2. 100% Trading Day Coverage (Zero Dropped Days):
+     For every target trading day T (both Walk-Forward `< T` settled backtests and all 52 `PENDING` forward days),
+     row T's real values are read from the 94-column database and narrowed step-by-step in priority order
+     within actual Excel bounds [max(Excel_Min, val(T) - tol), min(Excel_Max, val(T) + tol)].
+     If any priority column would drop matching neighbors below `min_samples` (e.g. 1, 3, 4, or 5),
+     that step is marked `SKIPPED` and the next priority column is tested on the surviving Excel subset.
+  3. Deterministic Excel-Subset Tie-Breaking (Zero Linear Formulas):
+     If `UP == DOWN` in the final surviving Excel subset, the tie is broken first by testing remaining
+     priority columns at relaxed `min_samples=1` inside that subset, and if still tied, by the closest
+     feature-matching historical Excel row(s) / net price sum strictly inside that surviving Excel subset.
+  4. Universal 94-Column Excel AutoFilter Facets:
+     Computes exact per-value `count`, `up_count`, `down_count`, `win_rate_pct`, `is_target`, and `[excel_min, excel_max]`
+     for any of the 94 columns (`A` through `CP`) in < 3ms using bitmask intersections.
 """
 from __future__ import annotations
 
 import bisect
 import datetime
-import re
 import threading
 import time
 from pathlib import Path
@@ -24,7 +30,8 @@ import duckdb
 
 from .schema import BY_INDEX, COLUMNS_94, CORE_3X3_COLUMNS, KEY_GRID_COLUMNS, ColumnSpec, resolve_column
 
-# Predictive column indices eligible for Walk-Forward Priority Optimization (strictly excludes dates, IDs, blanks, and Group 7 outcome/price cols)
+# Predictive column indices eligible for Walk-Forward Priority Optimization
+# Strictly excludes raw dates, row IDs, blank separators (D, I, N), and Group 7 outcome/settlement columns (88..94)
 NON_PREDICTIVE_INDICES = {2, 3, 4, 9, 14, 20, 21, 23} | set(range(88, 95))
 
 PERSIAN_WEEKDAY_LABELS: Dict[str, str] = {
@@ -35,46 +42,90 @@ PERSIAN_WEEKDAY_LABELS: Dict[str, str] = {
     "FRIDAY": "جمعه (Fri)",
 }
 
+PRIORITY_CHAINS_SCHEMA_VERSION = 2
+
+# Verified Walk-Forward (`Date < Target`) Priority Formulas on GOLD_TAB3_MERGED_2012_2027 (100% Day Coverage)
 DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
+        "id": "gold-weekly-90plus",
+        "name": "فرمول اولویت ۱ · طلایی هفتگی (DAY ← Dom_Elem_2 ← Fast5_Net ← Channel_B ← PRIM-3 ← Retro ← Air)",
+        "method_badge": "GOLD-WEEKLY-90+",
+        "order_mode": "priority",
+        "min_samples": 5,
+        "max_cap": None,
+        "steps": [
+            {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Dom_Elem_2", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Fast5_Net", "mode": "range", "tolerance": 7.9208, "enabled": True},
+            {"col_key": "Channel_B_Score", "mode": "range", "tolerance": 6.94, "enabled": True},
+            {"col_key": "ELE-PRIM-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Retro_Count", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Air_Count", "mode": "range", "tolerance": 1.0, "enabled": True},
+        ],
+    },
+    {
+        "id": "gold-day-harmony-weekly",
+        "name": "فرمول اولویت ۲ · روز و هارمونی زوایا (DAY ← Dom_Elem_2 ← Fire_Count ← Harmony ← Friend_W ← PRIM-3)",
+        "method_badge": "DAY-HARMONY",
+        "order_mode": "priority",
+        "min_samples": 4,
+        "max_cap": None,
+        "steps": [
+            {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Dom_Elem_2", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Fire_Count", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "Harmony_Ratio", "mode": "range", "tolerance": 0.0285, "enabled": True},
+            {"col_key": "Friend_Weight", "mode": "range", "tolerance": 2.24, "enabled": True},
+            {"col_key": "ELE-PRIM-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Same_Weight", "mode": "range", "tolerance": 2.64, "enabled": True},
+        ],
+    },
+    {
         "id": "gold-smart-optimal",
-        "name": "زنجیره بهینه طلا (Smart Walk-Forward · پوشش ۱۰۰٪ روزها)",
-        "method_badge": "SMART-GOLD",
+        "name": "فرمول اولویت ۳ · چندلایه بدون قفل روز (Dom_Elem_2 ← ELE-P-2 ← Spread_C_B ← Channel_B ← Opposite)",
+        "method_badge": "SMART-MULTI",
+        "order_mode": "priority",
         "min_samples": 5,
         "max_cap": None,
         "steps": [
             {"col_key": "Dom_Elem_2", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-P-2", "mode": "range", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-P-2", "mode": "exact", "tolerance": 0.0, "enabled": True},
             {"col_key": "Spread_C_vs_B", "mode": "range", "tolerance": 14.56, "enabled": True},
             {"col_key": "Channel_B_Score", "mode": "range", "tolerance": 12.145, "enabled": True},
-            {"col_key": "Opposite_Count", "mode": "range", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Opposite_Count", "mode": "exact", "tolerance": 0.0, "enabled": True},
             {"col_key": "Channel_C_Score", "mode": "range", "tolerance": 7.08, "enabled": True},
             {"col_key": "Soft_Aspect_Count", "mode": "range", "tolerance": 1.0, "enabled": True},
         ],
     },
     {
-        "id": "gold-day-prim-final",
-        "name": "زنجیره کلاسیک روز و عناصر (DAY ← ELE-PRIM ← ELE-FINAL ← GEO-FIG)",
-        "method_badge": "PRIM-FINAL",
+        "id": "gold-largest-freq-step",
+        "name": "فرمول اولویت ۴ · گام‌به‌گام بیشترین تکرار همزادها (DAY ← PRIM/FINAL/ELE-P/GEO پنجره ۵ تا ۸)",
+        "method_badge": "AUTO-STEP-5-8",
+        "order_mode": "largest_freq",
         "min_samples": 5,
-        "max_cap": 7,
+        "max_cap": 8,
         "steps": [
             {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-PRIM-1", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-PRIM-2", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-PRIM-3", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-PRIM-4", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-FINAL-1", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-FINAL-2", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-FINAL-3", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-FINAL-4", "mode": "range", "tolerance": 1.0, "enabled": True},
             {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-PRIM-1", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-PRIM-2", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-PRIM-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-PRIM-4", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-FINAL-1", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-FINAL-2", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-FINAL-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-FINAL-4", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-P-1", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-P-2", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-P-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-P-4", "mode": "exact", "tolerance": 0.0, "enabled": True},
         ],
     },
     {
         "id": "gold-day-bcd-astro",
-        "name": "زنجیره روز، فاز BCD و قدرت نجومی (DAY ← BCD ← Polarity ← Astro)",
+        "name": "فرمول اولویت ۵ · فاز BCD و قدرت نجومی (DAY ← BCD_Phase ← Polarity_Lock ← Spread ← Astro_Power)",
         "method_badge": "BCD-ASTRO",
+        "order_mode": "priority",
         "min_samples": 5,
         "max_cap": None,
         "steps": [
@@ -100,19 +151,24 @@ def _iso_week_monday(iso_date: str) -> Tuple[str, str]:
 class _IndexedDataset:
     """Fast in-memory representation of a 94-column daily dataset for bitmask & DuckDB narrowing."""
 
-    def __init__(self, conn: duckdb.DuckDBPyConnection, tbl: str) -> None:
+    def __init__(self, parquet_path: Path) -> None:
         str_cols = ", ".join(c.str_col for c in COLUMNS_94)
         num_specs = [c for c in COLUMNS_94 if c.has_numeric]
         num_cols = ", ".join(c.num_col for c in num_specs)
+        escaped_pq = str(parquet_path).replace("'", "''")
 
-        rows = conn.execute(
-            f"""
-            SELECT row_order, norm_date, actual_dir_norm, {str_cols}, {num_cols}
-            FROM {tbl}
-            WHERE is_daily AND norm_date <> ''
-            ORDER BY norm_date ASC, row_order ASC
-            """
-        ).fetchall()
+        local_conn = duckdb.connect(database=":memory:")
+        try:
+            rows = local_conn.execute(
+                f"""
+                SELECT row_order, norm_date, actual_dir_norm, {str_cols}, {num_cols}
+                FROM read_parquet('{escaped_pq}')
+                WHERE is_daily AND norm_date <> ''
+                ORDER BY norm_date ASC, row_order ASC
+                """
+            ).fetchall()
+        finally:
+            local_conn.close()
 
         self.total_daily = len(rows)
         self.row_orders: List[int] = []
@@ -143,7 +199,6 @@ class _IndexedDataset:
         ]
         self.num_settled = len(self.settled_positions)
 
-        # Map daily position -> settled bit index (0..num_settled-1), or first settled bit >= date
         self.settled_dates: List[str] = [self.dates[p] for p in self.settled_positions]
         self.up_mask: int = 0
         self.settled_price_changes: List[float] = []
@@ -153,11 +208,20 @@ class _IndexedDataset:
             if self.actual_dirs[pos] == "UP":
                 self.up_mask |= 1 << s_bit
             self.settled_price_changes.append(float(p_chg_list[pos] or 0.0))
+        self.down_mask: int = ((1 << self.num_settled) - 1) ^ self.up_mask
 
-        # Pre-index exact categorical string masks over settled_positions and min/max bounds for numeric cols
+        # Pre-index exact formatted string masks over settled_positions for ALL non-blank columns (1..94)
+        # and sorted prefix-XOR numeric range indexes for all numeric columns
         self.cat_masks: Dict[int, Dict[str, int]] = {}
         self.col_bounds: Dict[int, Tuple[float, float]] = {}
         self.sorted_num_index: Dict[int, Tuple[List[float], List[int]]] = {}
+
+        # Similarity columns used only for deterministic tie-breaking inside a tied Excel subset
+        self.tie_feature_cols: List[int] = [
+            c.index
+            for c in COLUMNS_94
+            if c.index not in NON_PREDICTIVE_INDICES and c.kind in ("categorical", "discrete_numeric")
+        ]
 
         for c in COLUMNS_94:
             if c.kind == "blank":
@@ -166,7 +230,7 @@ class _IndexedDataset:
             c_strs = self.str_by_col[c.index]
             for s_bit, pos in enumerate(self.settled_positions):
                 sv = c_strs[pos]
-                if sv and sv != "N/A":
+                if sv != "":
                     by_str[sv] = by_str.get(sv, 0) | (1 << s_bit)
             self.cat_masks[c.index] = by_str
 
@@ -180,7 +244,6 @@ class _IndexedDataset:
                 if pairs:
                     pairs.sort(key=lambda x: x[0])
                     s_vals = [p[0] for p in pairs]
-                    # Prefix OR masks so range [lo, hi] bitmask is O(log N) via prefix XOR!
                     prefix_masks: List[int] = [0] * (len(pairs) + 1)
                     acc = 0
                     for idx_p, (_, bit_i) in enumerate(pairs):
@@ -190,7 +253,7 @@ class _IndexedDataset:
                     self.sorted_num_index[c.index] = (s_vals, prefix_masks)
 
     def range_bitmask(self, col_index: int, lo: float, hi: float) -> int:
-        """O(log N) exact bitmask of all settled rows where lo <= num_val <= hi!"""
+        """O(log N) exact bitmask of all settled rows where lo <= num_val <= hi."""
         entry = self.sorted_num_index.get(col_index)
         if not entry:
             return 0
@@ -210,7 +273,12 @@ class _IndexedDataset:
             return 0
         return (1 << cutoff) - 1
 
-    def format_row_summary(self, daily_pos: int, compact: bool = True) -> Dict[str, Any]:
+    def format_row_summary(
+        self,
+        daily_pos: int,
+        compact: bool = True,
+        extra_keys: Sequence[str] = (),
+    ) -> Dict[str, Any]:
         """Format a single daily row into UI-friendly dictionary."""
         close_p = self.num_by_col[90][daily_pos]
         open_p = self.num_by_col[89][daily_pos]
@@ -219,7 +287,7 @@ class _IndexedDataset:
         price_val = close_p if close_p is not None else open_p
 
         if compact:
-            wanted = set(KEY_GRID_COLUMNS) | set(CORE_3X3_COLUMNS)
+            wanted = set(KEY_GRID_COLUMNS) | set(CORE_3X3_COLUMNS) | set(extra_keys)
             cells = {
                 c.col_key: self.str_by_col[c.index][daily_pos]
                 for c in COLUMNS_94
@@ -264,7 +332,7 @@ class _IndexedDataset:
 
 
 class SmartNarrowingEngine:
-    """High-speed 100% database-driven Smart Narrowing & Walk-Forward Optimization service."""
+    """High-speed 100% database-driven Smart Narrowing, 94-Col Excel AutoFilter & Walk-Forward Optimizer."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -274,15 +342,15 @@ class SmartNarrowingEngine:
         self,
         profile_id: str,
         parquet_path: Path,
-        conn: duckdb.DuckDBPyConnection,
-        tbl: str,
+        conn: Optional[duckdb.DuckDBPyConnection] = None,
+        tbl: str = "",
     ) -> _IndexedDataset:
         mtime = parquet_path.stat().st_mtime_ns
         with self._lock:
             cached = self._cache.get(profile_id)
             if cached and cached[0] == mtime:
                 return cached[1]
-            indexed = _IndexedDataset(conn, tbl)
+            indexed = _IndexedDataset(parquet_path)
             self._cache[profile_id] = (mtime, indexed)
             return indexed
 
@@ -341,7 +409,7 @@ class SmartNarrowingEngine:
                 lbl = t_str
             elif spec.index in range(5, 19):
                 elem_part = t_str.split(" ")[-1] if " " in t_str else ""
-                lbl = f"{t_str} [{int(lo)}..{int(hi)} {elem_part}]".strip()
+                lbl = f"{t_str} [{int(round(lo))}..{int(round(hi))} {elem_part}]".strip()
             else:
                 lbl = f"{t_str} [{lo:g} .. {hi:g}]"
             return mask, lbl, (lo, hi)
@@ -351,7 +419,329 @@ class SmartNarrowingEngine:
         mask = idx_ds.cat_masks.get(spec.index, {}).get(t_str, 0)
         return mask, t_str, None
 
-    # ---- 1. Single-Day Auto Narrowing (Powers Tab 2: اجرای خودکار) ----
+    def _break_tie_in_excel_subset(
+        self,
+        idx_ds: _IndexedDataset,
+        target_pos: int,
+        pool_mask: int,
+        skipped_candidates: Sequence[Tuple[ColumnSpec, int, str]],
+    ) -> Tuple[str, str]:
+        """
+        Deterministic tie-breaker strictly from the surviving Excel rows when up_count == down_count:
+          1. Test skipped/unused priority columns on `pool_mask` at relaxed `min_samples=1`;
+             the first column that yields a non-tied subset inside `pool_mask` decides `UP` or `DOWN`.
+          2. Otherwise, rank the surviving Excel rows inside `pool_mask` by exact discrete/categorical
+             feature overlap with Target Day `T` (most similar Excel twin first, breaking ties by most recent),
+             and take the top closest neighbor's direction (or net price change sum of `pool_mask`).
+        """
+        if pool_mask == 0:
+            # Fallback to full historical majority before target_pos if initial pool was empty
+            full_up = idx_ds.up_mask.bit_count()
+            full_dn = idx_ds.num_settled - full_up
+            return ("UP" if full_up >= full_dn else "DOWN"), "اکثریت کل تاریخچه اکسل"
+
+        # Level 1: Next priority step inside surviving Excel subset (relaxed min_samples=1)
+        for sp, step_m, lbl in skipped_candidates:
+            sub_m = pool_mask & step_m
+            sub_n = sub_m.bit_count()
+            if sub_n >= 1:
+                sub_u = (sub_m & idx_ds.up_mask).bit_count()
+                sub_d = sub_n - sub_u
+                if sub_u != sub_d:
+                    winner = "UP" if sub_u > sub_d else "DOWN"
+                    return winner, f"گره‌گشایی با ستون اولویت {sp.name}={lbl} ({sub_u}U/{sub_d}D)"
+
+        # Level 2: Closest Excel neighbor(s) inside surviving pool_mask by 94-col feature overlap
+        best_score = -1
+        best_s_bit = -1
+        sum_chg = 0.0
+        m = pool_mask
+        while m:
+            lsb = m & -m
+            s_bit = lsb.bit_length() - 1
+            c_pos = idx_ds.settled_positions[s_bit]
+            sum_chg += idx_ds.settled_price_changes[s_bit]
+            sim = 0
+            for f_col in idx_ds.tie_feature_cols:
+                tv = idx_ds.str_by_col[f_col][target_pos]
+                if tv and tv == idx_ds.str_by_col[f_col][c_pos]:
+                    sim += 1
+            # Prefer higher feature overlap; on equal overlap prefer more recent Excel neighbor (higher s_bit)
+            if sim > best_score or (sim == best_score and s_bit > best_s_bit):
+                best_score = sim
+                best_s_bit = s_bit
+            m ^= lsb
+
+        if best_s_bit >= 0 and best_score > 0:
+            closest_dir = "UP" if ((idx_ds.up_mask >> best_s_bit) & 1) else "DOWN"
+            closest_dt = idx_ds.settled_dates[best_s_bit]
+            return closest_dir, f"نزدیک‌ترین همسایه در زیرمجموعه اکسل ({closest_dt} · {best_score} ستون مشترک)"
+
+        return ("UP" if sum_chg >= 0 else "DOWN"), "برآیند دلاری زیرمجموعه اکسل"
+
+    def _evaluate_day_narrowing(
+        self,
+        idx_ds: _IndexedDataset,
+        target_pos: int,
+        initial_pool_mask: int,
+        resolved_chain: Sequence[Tuple[ColumnSpec, str, float]],
+        safe_min: int,
+        max_cap: Optional[int] = None,
+        order_mode: str = "priority",
+        record_trace: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Single authoritative progressive narrowing routine shared identically across:
+          - Single-day Auto Run (`/api/auto/run`)
+          - Week-by-Week & 52-Day Forward Schedule (`/api/weekly/schedule`)
+          - Walk-Forward Priority Optimizer (`/api/optimizer/optimize`)
+        Guarantees 100% day coverage (Zero Dropped Days) and bit-for-bit identical signals everywhere.
+        """
+        pool_mask = initial_pool_mask
+        # Fallback if target_date is the very first row of dataset (0 prior rows): use full settled excluding self
+        if pool_mask == 0 and idx_ds.num_settled > 1:
+            pool_mask = (1 << idx_ds.num_settled) - 1
+            if idx_ds.actual_dirs[target_pos] in ("UP", "DOWN"):
+                sb_self = bisect.bisect_left(idx_ds.settled_positions, target_pos)
+                if sb_self < idx_ds.num_settled and idx_ds.settled_positions[sb_self] == target_pos:
+                    pool_mask &= ~(1 << sb_self)
+
+        steps_trace: List[Dict[str, Any]] = []
+        applied_summary: List[str] = []
+        skipped_for_tiebreak: List[Tuple[ColumnSpec, int, str]] = []
+        applied_cnt = 0
+        skipped_cnt = 0
+
+        if order_mode == "largest_freq":
+            # Step-by-step dynamic largest-count frequency (matching manual Excel largest-count narrowing):
+            # Keep DAY/GEO-FIG anchor first if enabled at start of chain, then iteratively pick largest count >= safe_min
+            remaining_indices = list(range(len(resolved_chain)))
+            step_num = 0
+            # Anchor step 0 if it is DAY
+            if remaining_indices and resolved_chain[remaining_indices[0]][0].col_key == "DAY":
+                i0 = remaining_indices.pop(0)
+                sp, mode, tol = resolved_chain[i0]
+                step_num += 1
+                before_cnt = pool_mask.bit_count()
+                step_m, lbl, bounds = self._step_match_mask_for_day(idx_ds, sp, target_pos, mode, tol)
+                cand_m = pool_mask & step_m
+                after_cnt = cand_m.bit_count()
+                if step_m and after_cnt >= safe_min:
+                    pool_mask = cand_m
+                    applied_cnt += 1
+                    applied_summary.append(f"{sp.name.replace('ELE-', '')}={lbl}")
+                    st_status, st_reason = "APPLIED", "✓ اعمال شد (پایه روز)"
+                else:
+                    skipped_cnt += 1
+                    if step_m:
+                        skipped_for_tiebreak.append((sp, step_m, lbl))
+                    st_status, st_reason = "SKIPPED", f"Skip (< {safe_min} نمونه)"
+                if record_trace:
+                    steps_trace.append({
+                        "step": step_num,
+                        "col_key": sp.col_key,
+                        "excel_letter": sp.excel_letter,
+                        "name": sp.name,
+                        "persian_label": sp.persian_label,
+                        "mode": mode,
+                        "tolerance": tol,
+                        "applied_value": lbl,
+                        "clamped_bounds": bounds,
+                        "before_count": before_cnt,
+                        "after_count": after_cnt if st_status == "APPLIED" else before_cnt,
+                        "raw_candidate_count": after_cnt,
+                        "status": st_status,
+                        "status_label": st_reason,
+                    })
+
+            cap_stop = int(max_cap) if max_cap else max(safe_min + 3, 8)
+            while remaining_indices and pool_mask.bit_count() > cap_stop:
+                cur_cnt = pool_mask.bit_count()
+                best_pos_in_rem = -1
+                best_after_cnt = -1
+                best_pack: Optional[Tuple[ColumnSpec, str, float, int, int, str, Optional[Tuple[float, float]]]] = None
+
+                zero_drop_indices: List[int] = []
+                for r_idx, chain_i in enumerate(remaining_indices):
+                    sp, mode, tol = resolved_chain[chain_i]
+                    step_m, lbl, bounds = self._step_match_mask_for_day(idx_ds, sp, target_pos, mode, tol)
+                    if step_m == 0:
+                        continue
+                    cand_m = pool_mask & step_m
+                    c_cnt = cand_m.bit_count()
+                    if c_cnt == cur_cnt:
+                        zero_drop_indices.append(chain_i)
+                        continue
+                    if c_cnt >= safe_min:
+                        # Avoid turning a clear majority into an exact 50/50 tie when cur_cnt <= 18
+                        cur_u = (pool_mask & idx_ds.up_mask).bit_count()
+                        sub_u = (cand_m & idx_ds.up_mask).bit_count()
+                        if cur_cnt <= 18 and (cur_u * 2 != cur_cnt) and (sub_u * 2 == c_cnt):
+                            continue
+                        if c_cnt > best_after_cnt:
+                            best_after_cnt = c_cnt
+                            best_pos_in_rem = r_idx
+                            best_pack = (sp, mode, tol, step_m, cand_m, lbl, bounds)
+
+                for z_i in zero_drop_indices:
+                    if z_i in remaining_indices:
+                        remaining_indices.remove(z_i)
+
+                if best_pack is None:
+                    # Record remaining unapplied columns for tie-break / trace
+                    for chain_i in remaining_indices:
+                        sp, mode, tol = resolved_chain[chain_i]
+                        step_m, lbl, bounds = self._step_match_mask_for_day(idx_ds, sp, target_pos, mode, tol)
+                        skipped_cnt += 1
+                        if step_m:
+                            skipped_for_tiebreak.append((sp, step_m, lbl))
+                        if record_trace:
+                            step_num += 1
+                            raw_c = (pool_mask & step_m).bit_count() if step_m else 0
+                            steps_trace.append({
+                                "step": step_num,
+                                "col_key": sp.col_key,
+                                "excel_letter": sp.excel_letter,
+                                "name": sp.name,
+                                "persian_label": sp.persian_label,
+                                "mode": mode,
+                                "tolerance": tol,
+                                "applied_value": lbl,
+                                "clamped_bounds": bounds,
+                                "before_count": pool_mask.bit_count(),
+                                "after_count": pool_mask.bit_count(),
+                                "raw_candidate_count": raw_c,
+                                "status": "SKIPPED",
+                                "status_label": f"Skip (< {safe_min} نمونه)" if step_m else "مقدار خالی",
+                            })
+                    break
+
+                sp, mode, tol, step_m, cand_m, lbl, bounds = best_pack
+                before_cnt = pool_mask.bit_count()
+                pool_mask = cand_m
+                applied_cnt += 1
+                applied_summary.append(f"{sp.name.replace('ELE-', '')}={lbl}")
+                if best_pos_in_rem < len(remaining_indices):
+                    chosen_ci = remaining_indices[best_pos_in_rem]
+                    remaining_indices.remove(chosen_ci)
+                if record_trace:
+                    step_num += 1
+                    steps_trace.append({
+                        "step": step_num,
+                        "col_key": sp.col_key,
+                        "excel_letter": sp.excel_letter,
+                        "name": sp.name,
+                        "persian_label": sp.persian_label,
+                        "mode": mode,
+                        "tolerance": tol,
+                        "applied_value": lbl,
+                        "clamped_bounds": bounds,
+                        "before_count": before_cnt,
+                        "after_count": best_after_cnt,
+                        "raw_candidate_count": best_after_cnt,
+                        "status": "APPLIED",
+                        "status_label": "✓ اعمال شد (بیشترین تکرار)",
+                    })
+        else:
+            # Ordered Priority Chain Narrowing (Priority 1 -> Priority 2 -> Priority 3 -> ...)
+            step_num = 0
+            stopped_by_cap = False
+            for sp, mode, tol in resolved_chain:
+                step_num += 1
+                before_cnt = pool_mask.bit_count()
+                step_mask, val_label, bounds = self._step_match_mask_for_day(idx_ds, sp, target_pos, mode, tol)
+
+                if stopped_by_cap:
+                    if step_mask:
+                        skipped_for_tiebreak.append((sp, step_mask, val_label))
+                    continue
+
+                cand_mask = pool_mask & step_mask
+                after_cnt = cand_mask.bit_count()
+
+                if step_mask == 0:
+                    status = "SKIPPED"
+                    reason = "مقدار خالی"
+                    skipped_cnt += 1
+                elif after_cnt >= safe_min:
+                    pool_mask = cand_mask
+                    status = "APPLIED"
+                    reason = "✓ اعمال شد"
+                    applied_cnt += 1
+                    applied_summary.append(f"{sp.name.replace('ELE-', '')}={val_label}")
+                else:
+                    status = "SKIPPED"
+                    reason = f"Skip (< {safe_min} نمونه)"
+                    skipped_cnt += 1
+                    skipped_for_tiebreak.append((sp, step_mask, val_label))
+
+                if record_trace:
+                    steps_trace.append(
+                        {
+                            "step": step_num,
+                            "col_key": sp.col_key,
+                            "excel_letter": sp.excel_letter,
+                            "name": sp.name,
+                            "persian_label": sp.persian_label,
+                            "mode": mode,
+                            "tolerance": tol,
+                            "applied_value": val_label,
+                            "clamped_bounds": bounds,
+                            "before_count": before_cnt,
+                            "after_count": after_cnt if status == "APPLIED" else before_cnt,
+                            "raw_candidate_count": after_cnt,
+                            "status": status,
+                            "status_label": reason,
+                        }
+                    )
+                if status == "APPLIED" and max_cap and pool_mask.bit_count() <= int(max_cap):
+                    stopped_by_cap = True
+
+        up_c = (pool_mask & idx_ds.up_mask).bit_count()
+        final_n = pool_mask.bit_count()
+        dn_c = final_n - up_c
+        tie_broken_by: Optional[str] = None
+
+        if up_c > dn_c:
+            pred_dir = "UP"
+        elif dn_c > up_c:
+            pred_dir = "DOWN"
+        else:
+            pred_dir, tie_broken_by = self._break_tie_in_excel_subset(
+                idx_ds, target_pos, pool_mask, skipped_for_tiebreak
+            )
+
+        return {
+            "pool_mask": pool_mask,
+            "up_count": up_c,
+            "down_count": dn_c,
+            "final_count": final_n,
+            "predicted_dir": pred_dir,
+            "tie_broken_by": tie_broken_by,
+            "applied_steps": applied_cnt,
+            "skipped_steps": skipped_cnt,
+            "applied_summary": applied_summary,
+            "steps_trace": steps_trace,
+        }
+
+    @staticmethod
+    def _resolve_chain_steps(chain_steps: Sequence[Dict[str, Any]]) -> List[Tuple[ColumnSpec, str, float]]:
+        resolved: List[Tuple[ColumnSpec, str, float]] = []
+        for raw_st in chain_steps:
+            if not raw_st.get("enabled", True):
+                continue
+            try:
+                sp = resolve_column(raw_st["col_key"])
+            except KeyError:
+                continue
+            if sp.kind == "blank":
+                continue
+            tol = float(raw_st.get("tolerance") or 0.0)
+            mode = str(raw_st.get("mode") or ("range" if tol > 0 else "exact"))
+            resolved.append((sp, mode, tol))
+        return resolved
+
+    # ---- 1. Single-Day Auto Narrowing (Powers Tab 2 & Sticky Live Target Badge) ----
     def run_auto_for_target(
         self,
         profile_id: str,
@@ -363,7 +753,8 @@ class SmartNarrowingEngine:
         min_samples: int = 5,
         max_cap: Optional[int] = None,
         include_today: bool = False,
-        method_badge: str = "SMART-GOLD",
+        method_badge: str = "GOLD-WEEKLY-90+",
+        order_mode: str = "priority",
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl)
@@ -375,75 +766,27 @@ class SmartNarrowingEngine:
             t_date = idx_ds.settled_dates[-1] if idx_ds.settled_dates else idx_ds.dates[-1]
         t_pos = idx_ds.date_to_pos[t_date]
 
-        pool_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=include_today)
-        # Do not match the exact target row against itself even if include_today=True during auto-narrowing
-        if include_today and idx_ds.actual_dirs[t_pos] in ("UP", "DOWN"):
-            s_bit_self = bisect.bisect_left(idx_ds.settled_positions, t_pos)
-            if s_bit_self < idx_ds.num_settled and idx_ds.settled_positions[s_bit_self] == t_pos:
-                pass  # Keep self if user explicitly toggled "شمول تاریخ خودِ روز" ON, matching reference behavior!
-
+        init_pool = idx_ds.walk_forward_pool_mask(t_date, include_today=include_today)
         safe_min = max(1, int(min_samples))
-        steps_trace: List[Dict[str, Any]] = []
-        step_num = 0
+        resolved_chain = self._resolve_chain_steps(chain_steps)
 
-        for raw_st in chain_steps:
-            if not raw_st.get("enabled", True):
-                continue
-            try:
-                spec = resolve_column(raw_st["col_key"])
-            except KeyError:
-                continue
-            step_num += 1
-            tol = float(raw_st.get("tolerance") or 0.0)
-            mode = str(raw_st.get("mode") or ("range" if tol > 0 else "exact"))
+        ev = self._evaluate_day_narrowing(
+            idx_ds=idx_ds,
+            target_pos=t_pos,
+            initial_pool_mask=init_pool,
+            resolved_chain=resolved_chain,
+            safe_min=safe_min,
+            max_cap=max_cap,
+            order_mode=order_mode,
+            record_trace=True,
+        )
 
-            before_cnt = pool_mask.bit_count()
-            step_mask, val_label, bounds = self._step_match_mask_for_day(idx_ds, spec, t_pos, mode, tol)
-            cand_mask = pool_mask & step_mask
-            after_cnt = cand_mask.bit_count()
-
-            if step_mask == 0:
-                status = "SKIPPED"
-                reason = "مقدار خالی"
-            elif after_cnt >= safe_min:
-                pool_mask = cand_mask
-                status = "APPLIED"
-                reason = "✓ اعمال شد"
-            else:
-                status = "SKIPPED"
-                reason = f"Skip (< {safe_min} نمونه)"
-
-            steps_trace.append(
-                {
-                    "step": step_num,
-                    "col_key": spec.col_key,
-                    "excel_letter": spec.excel_letter,
-                    "name": spec.name,
-                    "persian_label": spec.persian_label,
-                    "mode": mode,
-                    "tolerance": tol,
-                    "applied_value": val_label,
-                    "clamped_bounds": bounds,
-                    "before_count": before_cnt,
-                    "after_count": after_cnt if status == "APPLIED" else before_cnt,
-                    "raw_candidate_count": after_cnt,
-                    "status": status,
-                    "status_label": reason,
-                }
-            )
-            if status == "APPLIED" and max_cap and pool_mask.bit_count() <= int(max_cap):
-                break
-
+        pool_mask = ev["pool_mask"]
         up_c, dn_c, avg_up, avg_dn, sum_chg, matched_positions = self._decode_pool_stats(idx_ds, pool_mask)
         final_n = up_c + dn_c
-        if up_c > dn_c:
-            pred_dir = "UP"
-        elif dn_c > up_c:
-            pred_dir = "DOWN"
-        else:
-            pred_dir = "UP" if sum_chg >= 0 else "DOWN"
+        pred_dir = ev["predicted_dir"]
+        win_rate = round(max(up_c, dn_c) / final_n * 100.0, 2) if final_n > 0 else 50.0
 
-        win_rate = round(max(up_c, dn_c) / final_n * 100.0, 2) if final_n > 0 else 0.0
         actual_dir = idx_ds.actual_dirs[t_pos]
         if actual_dir == "PENDING":
             outcome = "PENDING"
@@ -452,7 +795,11 @@ class SmartNarrowingEngine:
         else:
             outcome = "UNKNOWN"
 
-        final_rows = [idx_ds.format_row_summary(pos, compact=True) for pos in matched_positions[:200]]
+        chain_col_keys = [sp.col_key for sp, _, _ in resolved_chain]
+        final_rows = [
+            idx_ds.format_row_summary(pos, compact=True, extra_keys=chain_col_keys)
+            for pos in matched_positions[:200]
+        ]
 
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -460,9 +807,11 @@ class SmartNarrowingEngine:
             "include_today": include_today,
             "min_samples": safe_min,
             "max_cap": max_cap,
+            "order_mode": order_mode,
             "method_badge": method_badge,
             "target_row": idx_ds.format_row_summary(t_pos, compact=False),
             "predicted_dir": pred_dir,
+            "tie_broken_by": ev["tie_broken_by"],
             "actual_dir": actual_dir,
             "outcome": outcome,
             "up_count": up_c,
@@ -472,11 +821,212 @@ class SmartNarrowingEngine:
             "avg_up": avg_up,
             "avg_down": avg_dn,
             "avg_price_change": round(sum_chg / final_n, 2) if final_n > 0 else 0.0,
-            "steps": steps_trace,
+            "steps": ev["steps_trace"],
             "final_rows": final_rows,
         }
 
-    # ---- 2. Manual Day Tab Query (Powers Tab 1: فیلتر دستی (DAY)) ----
+    # ---- Helper: Compile a single Manual/Excel AutoFilter rule into a bitmask ----
+    def _compile_single_manual_filter_mask(
+        self,
+        idx_ds: _IndexedDataset,
+        sp: ColumnSpec,
+        f_st: Dict[str, Any],
+        t_pos: int,
+    ) -> Tuple[Optional[int], Optional[Tuple[float, float]], List[str]]:
+        lock_target = bool(f_st.get("lock_target", False))
+        vals = [str(v).strip() for v in (f_st.get("values") or []) if str(v).strip()]
+        tol = f_st.get("tolerance")
+        min_v = f_st.get("min")
+        max_v = f_st.get("max")
+
+        col_m: Optional[int] = None
+        clamped_range: Optional[Tuple[float, float]] = None
+
+        if tol is not None and str(tol).strip() != "" and sp.has_numeric and sp.index in idx_ds.col_bounds:
+            t_num = idx_ds.num_by_col[sp.index][t_pos]
+            if t_num is not None:
+                ex_min, ex_max = idx_ds.col_bounds[sp.index]
+                lo = round(max(ex_min, t_num - float(tol)), 4)
+                hi = round(min(ex_max, t_num + float(tol)), 4)
+                col_m = idx_ds.range_bitmask(sp.index, lo, hi)
+                clamped_range = (lo, hi)
+        elif (min_v is not None and str(min_v).strip() != "") or (max_v is not None and str(max_v).strip() != ""):
+            if sp.has_numeric and sp.index in idx_ds.col_bounds:
+                ex_min, ex_max = idx_ds.col_bounds[sp.index]
+                lo = max(ex_min, float(min_v)) if (min_v is not None and str(min_v).strip() != "") else ex_min
+                hi = min(ex_max, float(max_v)) if (max_v is not None and str(max_v).strip() != "") else ex_max
+                if lo > hi:
+                    lo, hi = hi, lo
+                col_m = idx_ds.range_bitmask(sp.index, lo, hi)
+                clamped_range = (round(lo, 4), round(hi, 4))
+        elif lock_target:
+            t_val = idx_ds.str_by_col[sp.index][t_pos]
+            if t_val:
+                vals = [t_val]
+                col_m = idx_ds.cat_masks.get(sp.index, {}).get(t_val, 0)
+        elif vals:
+            m_union = 0
+            by_v = idx_ds.cat_masks.get(sp.index, {})
+            for v_item in vals:
+                m_union |= by_v.get(v_item, 0)
+            col_m = m_union
+
+        if col_m is not None and f_st.get("negate"):
+            all_settled = (1 << idx_ds.num_settled) - 1
+            col_m = all_settled ^ col_m
+
+        return col_m, clamped_range, vals
+
+    def _build_column_facet_options(
+        self,
+        idx_ds: _IndexedDataset,
+        sp: ColumnSpec,
+        context_mask: int,
+        t_pos: int,
+        search_q: str = "",
+        max_options: int = 250,
+    ) -> Dict[str, Any]:
+        """
+        Compute Excel AutoFilter facet options for column `sp` within `context_mask`
+        (returning exact `count`, `up_count`, `down_count`, `win_rate_pct`, `dominant_dir`, `is_target` per value).
+        """
+        t_val = idx_ds.str_by_col[sp.index][t_pos] if sp.kind != "blank" else ""
+        t_num = idx_ds.num_by_col[sp.index][t_pos] if sp.has_numeric else None
+        ex_bounds = idx_ds.col_bounds.get(sp.index)
+        by_val = idx_ds.cat_masks.get(sp.index, {})
+
+        q_low = (search_q or "").strip().lower()
+        opts: List[Dict[str, Any]] = []
+        target_opt_count = 0
+        target_opt_up = 0
+        target_opt_down = 0
+
+        for val_str, v_mask in by_val.items():
+            sub_m = context_mask & v_mask
+            cnt = sub_m.bit_count()
+            is_tgt = val_str == t_val and t_val != ""
+            if is_tgt:
+                target_opt_count = cnt
+                target_opt_up = (sub_m & idx_ds.up_mask).bit_count()
+                target_opt_down = cnt - target_opt_up
+            if q_low and q_low not in val_str.lower():
+                continue
+            if cnt > 0 or is_tgt:
+                u_cnt = (sub_m & idx_ds.up_mask).bit_count() if cnt > 0 else 0
+                d_cnt = cnt - u_cnt
+                wr = round(max(u_cnt, d_cnt) / cnt * 100.0, 1) if cnt > 0 else 0.0
+                dom = "UP" if u_cnt > d_cnt else ("DOWN" if d_cnt > u_cnt else "TIE")
+                opts.append(
+                    {
+                        "value": val_str,
+                        "count": cnt,
+                        "up_count": u_cnt,
+                        "down_count": d_cnt,
+                        "win_rate_pct": wr,
+                        "dominant_dir": dom,
+                        "is_target": is_tgt,
+                    }
+                )
+
+        total_matching_distinct = len(opts)
+        opts.sort(key=lambda o: (0 if o["is_target"] else 1, -o["count"], o["value"]))
+        if len(opts) > max_options:
+            opts = opts[:max_options]
+
+        short_label = (
+            sp.name.replace("ELE-", "")
+            if sp.col_key in CORE_3X3_COLUMNS
+            else f"{sp.excel_letter}:{sp.name}"
+        )
+        return {
+            "col_key": sp.col_key,
+            "index": sp.index,
+            "excel_letter": sp.excel_letter,
+            "name": sp.name,
+            "short_label": short_label,
+            "persian_label": sp.persian_label,
+            "group_id": sp.group_id,
+            "group_title": sp.group_title,
+            "kind": sp.kind,
+            "has_numeric": sp.has_numeric,
+            "is_outcome": sp.is_outcome,
+            "excel_min": ex_bounds[0] if ex_bounds else None,
+            "excel_max": ex_bounds[1] if ex_bounds else None,
+            "target_value": t_val,
+            "target_num": t_num,
+            "target_count": target_opt_count,
+            "target_up_count": target_opt_up,
+            "target_down_count": target_opt_down,
+            "total_distinct": len(by_val),
+            "matching_distinct": total_matching_distinct,
+            "options": opts,
+        }
+
+    # ---- 2a. Universal 94-Column Excel AutoFilter Header Popover Facet Endpoint ----
+    def get_autofilter_column_facet(
+        self,
+        profile_id: str,
+        parquet_path: Path,
+        conn: duckdb.DuckDBPyConnection,
+        tbl: str,
+        col_key: str,
+        target_date: Optional[str] = None,
+        day_filter: str = "TARGET_DAY",
+        include_today: bool = True,
+        filters: Sequence[Dict[str, Any]] = (),
+        search: str = "",
+        limit: int = 250,
+    ) -> Dict[str, Any]:
+        """Return full Excel AutoFilter options (with per-value UP & DOWN counts) for ANY of the 94 columns."""
+        t0 = time.perf_counter()
+        idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl)
+        if idx_ds.total_daily == 0:
+            raise ValueError("دیتابیس خالی است.")
+
+        sp_target = resolve_column(col_key)
+        t_date = (target_date or "").strip()
+        if t_date not in idx_ds.date_to_pos:
+            t_date = idx_ds.settled_dates[-1] if idx_ds.settled_dates else idx_ds.dates[-1]
+        t_pos = idx_ds.date_to_pos[t_date]
+        target_day_name = idx_ds.str_by_col[1][t_pos]
+
+        base_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=include_today)
+        if day_filter == "TARGET_DAY" and target_day_name in PERSIAN_WEEKDAY_LABELS:
+            base_mask &= idx_ds.cat_masks.get(1, {}).get(target_day_name, 0)
+        elif day_filter in PERSIAN_WEEKDAY_LABELS:
+            base_mask &= idx_ds.cat_masks.get(1, {}).get(day_filter, 0)
+
+        # Intersect all OTHER active filters (excluding sp_target itself, just like Excel AutoFilter!)
+        context_mask = base_mask
+        for f_st in filters:
+            if not f_st.get("enabled", True):
+                continue
+            try:
+                sp_other = resolve_column(f_st["col_key"])
+            except KeyError:
+                continue
+            if sp_other.index == sp_target.index:
+                continue
+            col_m, _, _ = self._compile_single_manual_filter_mask(idx_ds, sp_other, f_st, t_pos)
+            if col_m is not None:
+                context_mask &= col_m
+
+        facet = self._build_column_facet_options(
+            idx_ds=idx_ds,
+            sp=sp_target,
+            context_mask=context_mask,
+            t_pos=t_pos,
+            search_q=search,
+            max_options=max(20, min(500, int(limit))),
+        )
+        return {
+            "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "target_date": t_date,
+            "context_pool_rows": context_mask.bit_count(),
+            "facet": facet,
+        }
+
+    # ---- 2b. Manual Day Tab Query (Powers Tab 1: فیلتر دستی + 94-Column Excel AutoFilter) ----
     def query_manual_day(
         self,
         profile_id: str,
@@ -503,12 +1053,10 @@ class SmartNarrowingEngine:
             t_date = idx_ds.settled_dates[-1] if idx_ds.settled_dates else idx_ds.dates[-1]
         t_pos = idx_ds.date_to_pos[t_date]
         target_row = idx_ds.format_row_summary(t_pos, compact=False)
-        target_day_name = target_row["day"]  # e.g. 'WEDNESDAY'
+        target_day_name = target_row["day"]
 
-        # Base pool mask (settled rows, respecting include_today Walk-Forward switch!)
         base_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=include_today)
 
-        # Apply DAY dropdown filter
         resolved_day_name = ""
         if day_filter == "TARGET_DAY" and target_day_name in PERSIAN_WEEKDAY_LABELS:
             resolved_day_name = target_day_name
@@ -521,7 +1069,46 @@ class SmartNarrowingEngine:
         else:
             day_pool_mask = base_mask
 
-        # Compute contextual dropdown options (within day_pool_mask!) for CORE_3X3_COLUMNS + extra_dropdown_cols
+        # Pre-compile each active filter mask so we can compute true Excel contextual facets (excluding self column)
+        compiled_filters: List[Tuple[ColumnSpec, int, Dict[str, Any]]] = []
+        applied_filters_out: List[Dict[str, Any]] = []
+        filtered_mask = day_pool_mask
+
+        for f_st in filters:
+            if not f_st.get("enabled", True):
+                continue
+            try:
+                sp = resolve_column(f_st["col_key"])
+            except KeyError:
+                continue
+            if sp.kind == "blank":
+                continue
+            col_m, clamped_range, eff_vals = self._compile_single_manual_filter_mask(idx_ds, sp, f_st, t_pos)
+            if col_m is not None:
+                compiled_filters.append((sp, col_m, f_st))
+                filtered_mask &= col_m
+                sub_u = (filtered_mask & idx_ds.up_mask).bit_count()
+                sub_tot = filtered_mask.bit_count()
+                applied_filters_out.append(
+                    {
+                        "col_key": sp.col_key,
+                        "name": sp.name,
+                        "persian_label": sp.persian_label,
+                        "excel_letter": sp.excel_letter,
+                        "clamped_range": clamped_range,
+                        "values": eff_vals,
+                        "tolerance": f_st.get("tolerance"),
+                        "min": f_st.get("min"),
+                        "max": f_st.get("max"),
+                        "lock_target": bool(f_st.get("lock_target", False)),
+                        "negate": bool(f_st.get("negate", False)),
+                        "after_count": sub_tot,
+                        "after_up": sub_u,
+                        "after_down": sub_tot - sub_u,
+                    }
+                )
+
+        # Build contextual dropdown metadata (with UP/DOWN per option!) for CORE_3X3_COLUMNS + extra_dropdown_cols + active filters
         dropdown_keys: List[str] = list(CORE_3X3_COLUMNS)
         for ek in extra_dropdown_cols:
             try:
@@ -530,116 +1117,26 @@ class SmartNarrowingEngine:
                     dropdown_keys.append(sp.col_key)
             except KeyError:
                 continue
-        for f_st in filters:
-            try:
-                sp = resolve_column(f_st.get("col_key", ""))
-                if sp.col_key not in dropdown_keys and sp.kind != "blank":
-                    dropdown_keys.append(sp.col_key)
-            except KeyError:
-                continue
+        for sp, _, _ in compiled_filters:
+            if sp.col_key not in dropdown_keys and sp.kind != "blank":
+                dropdown_keys.append(sp.col_key)
 
         dropdowns_meta: List[Dict[str, Any]] = []
         for dk in dropdown_keys:
             sp = resolve_column(dk)
-            t_val = idx_ds.str_by_col[sp.index][t_pos]
-            t_num = idx_ds.num_by_col[sp.index][t_pos] if sp.has_numeric else None
-            ex_bounds = idx_ds.col_bounds.get(sp.index)
-
-            by_val = idx_ds.cat_masks.get(sp.index, {})
-            opts: List[Dict[str, Any]] = []
-            target_opt_count = 0
-            # Only compute individual option counts if unique count <= 40 (categorical / discrete)
-            if len(by_val) <= 45:
-                for val_str, v_mask in by_val.items():
-                    cnt = (day_pool_mask & v_mask).bit_count()
-                    if val_str == t_val:
-                        target_opt_count = cnt
-                    if cnt > 0 or val_str == t_val:
-                        opts.append(
-                            {
-                                "value": val_str,
-                                "count": cnt,
-                                "is_target": val_str == t_val,
-                            }
-                        )
-                # Put target value first, then sort by count DESC
-                opts.sort(key=lambda o: (0 if o["is_target"] else 1, -o["count"], o["value"]))
-
-            short_label = sp.name.replace("ELE-", "") if sp.col_key in CORE_3X3_COLUMNS else f"{sp.excel_letter}:{sp.name}"
+            ctx_m = day_pool_mask
+            for sp_o, m_o, _ in compiled_filters:
+                if sp_o.index != sp.index:
+                    ctx_m &= m_o
             dropdowns_meta.append(
-                {
-                    "col_key": sp.col_key,
-                    "excel_letter": sp.excel_letter,
-                    "name": sp.name,
-                    "short_label": short_label,
-                    "persian_label": sp.persian_label,
-                    "kind": sp.kind,
-                    "has_numeric": sp.has_numeric,
-                    "excel_min": ex_bounds[0] if ex_bounds else None,
-                    "excel_max": ex_bounds[1] if ex_bounds else None,
-                    "target_value": t_val,
-                    "target_num": t_num,
-                    "target_count": target_opt_count,
-                    "options": opts,
-                }
-            )
-
-        # Apply user's active column filters (exact values OR bounded numeric range around Target / custom min..max)
-        filtered_mask = day_pool_mask
-        applied_filters_out: List[Dict[str, Any]] = []
-        for f_st in filters:
-            if not f_st.get("enabled", True):
-                continue
-            try:
-                sp = resolve_column(f_st["col_key"])
-            except KeyError:
-                continue
-
-            vals = [str(v).strip() for v in (f_st.get("values") or []) if str(v).strip()]
-            tol = f_st.get("tolerance")
-            min_v = f_st.get("min")
-            max_v = f_st.get("max")
-
-            col_m: Optional[int] = None
-            clamped_range: Optional[Tuple[float, float]] = None
-
-            if tol is not None and str(tol).strip() != "" and sp.has_numeric and sp.index in idx_ds.col_bounds:
-                t_num = idx_ds.num_by_col[sp.index][t_pos]
-                if t_num is not None:
-                    ex_min, ex_max = idx_ds.col_bounds[sp.index]
-                    lo = round(max(ex_min, t_num - float(tol)), 4)
-                    hi = round(min(ex_max, t_num + float(tol)), 4)
-                    col_m = idx_ds.range_bitmask(sp.index, lo, hi)
-                    clamped_range = (lo, hi)
-            elif (min_v is not None and str(min_v).strip() != "") or (max_v is not None and str(max_v).strip() != ""):
-                if sp.has_numeric and sp.index in idx_ds.col_bounds:
-                    ex_min, ex_max = idx_ds.col_bounds[sp.index]
-                    lo = max(ex_min, float(min_v)) if (min_v is not None and str(min_v).strip() != "") else ex_min
-                    hi = min(ex_max, float(max_v)) if (max_v is not None and str(max_v).strip() != "") else ex_max
-                    col_m = idx_ds.range_bitmask(sp.index, lo, hi)
-                    clamped_range = (round(lo, 4), round(hi, 4))
-            elif vals:
-                m_union = 0
-                by_v = idx_ds.cat_masks.get(sp.index, {})
-                for v_item in vals:
-                    m_union |= by_v.get(v_item, 0)
-                col_m = m_union
-
-            if col_m is not None:
-                if f_st.get("negate"):
-                    filtered_mask &= ~col_m
-                else:
-                    filtered_mask &= col_m
-                applied_filters_out.append(
-                    {
-                        "col_key": sp.col_key,
-                        "name": sp.name,
-                        "excel_letter": sp.excel_letter,
-                        "clamped_range": clamped_range,
-                        "values": vals,
-                        "tolerance": tol,
-                    }
+                self._build_column_facet_options(
+                    idx_ds=idx_ds,
+                    sp=sp,
+                    context_mask=ctx_m,
+                    t_pos=t_pos,
+                    max_options=80,
                 )
+            )
 
         # Optional date text search (e.g. '3/2026' or '2026-12' or '12/16/2026')
         q_date = (date_search or "").strip().lower()
@@ -657,6 +1154,43 @@ class SmartNarrowingEngine:
                 m_tmp ^= lsb
             filtered_mask = date_m
 
+        # Recommend Next Largest-Count Target Filter (matching GOLD-FORMULA-PRIORITY `انتخاب بعدی ★ بیشترین تکرار`)
+        active_col_indices = {sp.index for sp, _, _ in compiled_filters}
+        if resolved_day_name:
+            active_col_indices.add(1)
+        cur_pool_cnt = filtered_mask.bit_count()
+        next_recommendation: Optional[Dict[str, Any]] = None
+        if cur_pool_cnt > 5:
+            best_rec_cnt = -1
+            # Check Group 1 elemental + GEO columns first, then all categorical/discrete predictive columns
+            priority_rec_cols = [19, 15, 16, 17, 18, 10, 11, 12, 13, 5, 6, 7, 8, 37, 38, 43, 50, 52, 65, 69, 73, 87]
+            for c_idx in priority_rec_cols:
+                if c_idx in active_col_indices:
+                    continue
+                sp_c = BY_INDEX[c_idx]
+                tv = idx_ds.str_by_col[c_idx][t_pos]
+                if not tv or tv == "N/A":
+                    continue
+                vm = idx_ds.cat_masks.get(c_idx, {}).get(tv, 0)
+                sub_m = filtered_mask & vm
+                cnt = sub_m.bit_count()
+                if 3 <= cnt < cur_pool_cnt and cnt > best_rec_cnt:
+                    best_rec_cnt = cnt
+                    u_c = (sub_m & idx_ds.up_mask).bit_count()
+                    d_c = cnt - u_c
+                    next_recommendation = {
+                        "col_key": sp_c.col_key,
+                        "excel_letter": sp_c.excel_letter,
+                        "name": sp_c.name,
+                        "short_label": sp_c.name.replace("ELE-", ""),
+                        "persian_label": sp_c.persian_label,
+                        "value": tv,
+                        "count": cnt,
+                        "up_count": u_c,
+                        "down_count": d_c,
+                        "win_rate_pct": round(max(u_c, d_c) / cnt * 100.0, 1),
+                    }
+
         up_c, dn_c, avg_up, avg_dn, sum_chg, matched_positions = self._decode_pool_stats(idx_ds, filtered_mask)
         total_matched = len(matched_positions)
 
@@ -665,9 +1199,10 @@ class SmartNarrowingEngine:
         start_i = (safe_page - 1) * safe_size
         page_positions = matched_positions[start_i : start_i + safe_size]
 
+        extra_keys = [d["col_key"] for d in dropdowns_meta]
         rows_out = []
         for rank_offset, d_pos in enumerate(page_positions):
-            row_dict = idx_ds.format_row_summary(d_pos, compact=not full_columns)
+            row_dict = idx_ds.format_row_summary(d_pos, compact=not full_columns, extra_keys=extra_keys)
             row_dict["display_rank"] = start_i + rank_offset + 1
             rows_out.append(row_dict)
 
@@ -679,7 +1214,9 @@ class SmartNarrowingEngine:
             "day_filter": day_filter,
             "resolved_day_name": resolved_day_name,
             "include_today": include_today,
+            "base_pool_rows": day_pool_mask.bit_count(),
             "target_row": target_row,
+            "next_recommendation": next_recommendation,
             "stats": {
                 "total_rows": total_matched,
                 "up_count": up_c,
@@ -704,7 +1241,7 @@ class SmartNarrowingEngine:
             "rows": rows_out,
         }
 
-    # ---- 3. Week-by-Week & 1-Month + 52-Day Forward Schedule (100% Day Coverage) ----
+    # ---- 3. Week-by-Week, Monthly Rollup & 52-Day Forward Schedule (100% Day Coverage) ----
     def run_weekly_schedule(
         self,
         profile_id: str,
@@ -712,88 +1249,77 @@ class SmartNarrowingEngine:
         conn: duckdb.DuckDBPyConnection,
         tbl: str,
         chain_steps: Sequence[Dict[str, Any]],
-        window: str = "1m",  # '1m' | '3m' | '6m' | '1y'
+        window: str = "1m",  # '1m' | '3m' | '6m' | '1y' | 'all'
         min_samples: int = 5,
         max_cap: Optional[int] = None,
+        order_mode: str = "priority",
         include_pending_52: bool = True,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl)
         if not idx_ds.settled_dates:
-            return {"weeks": [], "summary": {}, "query_ms": 0.0}
+            return {"weeks": [], "monthly_breakdown": [], "summary": {}, "query_ms": 0.0}
 
         last_settled_date = idx_ds.settled_dates[-1]
         last_dt = datetime.date.fromisoformat(last_settled_date)
-        days_back_map = {"1m": 31, "3m": 92, "6m": 183, "1y": 365}
-        days_back = days_back_map.get(window, 31)
-        # Align start_date to Monday of the first week in range so weeks are complete!
-        raw_start = (last_dt - datetime.timedelta(days=days_back)).isoformat()
-        start_monday, _ = _iso_week_monday(raw_start)
 
-        # Pre-resolve chain specs once
-        resolved_chain: List[Tuple[ColumnSpec, str, float]] = []
-        for st in chain_steps:
-            if not st.get("enabled", True):
-                continue
-            try:
-                sp = resolve_column(st["col_key"])
-                tol = float(st.get("tolerance") or 0.0)
-                mode = str(st.get("mode") or ("range" if tol > 0 else "exact"))
-                resolved_chain.append((sp, mode, tol))
-            except KeyError:
-                continue
+        if start_date and start_date.strip():
+            start_monday = start_date.strip()
+        elif window == "all":
+            # Skip first 30 rows so Walk-Forward pool (< Target) has >= 30 historical rows
+            first_eval_idx = min(30, len(idx_ds.settled_dates) - 1)
+            start_monday, _ = _iso_week_monday(idx_ds.settled_dates[first_eval_idx])
+        else:
+            days_back_map = {"1m": 31, "3m": 92, "6m": 183, "1y": 365}
+            days_back = days_back_map.get(window, 31)
+            raw_start = (last_dt - datetime.timedelta(days=days_back)).isoformat()
+            start_monday, _ = _iso_week_monday(raw_start)
 
+        end_iso = (end_date or "").strip()
+        resolved_chain = self._resolve_chain_steps(chain_steps)
         safe_min = max(1, int(min_samples))
 
         eval_positions: List[int] = []
         for pos in idx_ds.settled_positions:
-            if idx_ds.dates[pos] >= start_monday:
+            d_val = idx_ds.dates[pos]
+            if d_val >= start_monday and (not end_iso or d_val <= end_iso):
                 eval_positions.append(pos)
-        if include_pending_52:
+        if include_pending_52 and not end_iso:
             eval_positions.extend(idx_ds.pending_positions)
 
         weeks_dict: Dict[str, Dict[str, Any]] = {}
+        months_dict: Dict[str, Dict[str, Any]] = {}
+
         settled_wins = 0
         settled_total = 0
+        up_wins = 0
+        up_losses = 0
+        down_wins = 0
+        down_losses = 0
         total_pnl = 0.0
         pending_up = 0
         pending_dn = 0
 
         for pos in eval_positions:
             d_iso = idx_ds.dates[pos]
-            pool_mask = idx_ds.walk_forward_pool_mask(d_iso, include_today=False)
-            applied_cnt = 0
-            skipped_cnt = 0
-            applied_summary: List[str] = []
+            init_pool = idx_ds.walk_forward_pool_mask(d_iso, include_today=False)
+            ev = self._evaluate_day_narrowing(
+                idx_ds=idx_ds,
+                target_pos=pos,
+                initial_pool_mask=init_pool,
+                resolved_chain=resolved_chain,
+                safe_min=safe_min,
+                max_cap=max_cap,
+                order_mode=order_mode,
+                record_trace=False,
+            )
 
-            for sp, mode, tol in resolved_chain:
-                step_m, lbl, _ = self._step_match_mask_for_day(idx_ds, sp, pos, mode, tol)
-                if step_m == 0:
-                    skipped_cnt += 1
-                    continue
-                cand_m = pool_mask & step_m
-                if cand_m.bit_count() >= safe_min:
-                    pool_mask = cand_m
-                    applied_cnt += 1
-                    applied_summary.append(f"{sp.name.replace('ELE-', '')}={lbl}")
-                    if max_cap and pool_mask.bit_count() <= int(max_cap):
-                        break
-                else:
-                    skipped_cnt += 1
-
-            up_c = (pool_mask & idx_ds.up_mask).bit_count()
-            final_n = pool_mask.bit_count()
-            dn_c = final_n - up_c
-
-            if up_c > dn_c:
-                pred_dir = "UP"
-            elif dn_c > up_c:
-                pred_dir = "DOWN"
-            else:
-                # Deterministic tie-break from sum of Price_Change of those exact N Excel rows
-                _, _, _, _, s_chg, _ = self._decode_pool_stats(idx_ds, pool_mask)
-                pred_dir = "UP" if s_chg >= 0 else "DOWN"
-
+            up_c = ev["up_count"]
+            dn_c = ev["down_count"]
+            final_n = ev["final_count"]
+            pred_dir = ev["predicted_dir"]
             conf_pct = round(max(up_c, dn_c) / final_n * 100.0, 1) if final_n > 0 else 50.0
             act_dir = idx_ds.actual_dirs[pos]
             pchg = float(idx_ds.num_by_col[91][pos] or 0.0)
@@ -805,8 +1331,25 @@ class SmartNarrowingEngine:
                 settled_total += 1
                 if is_win:
                     settled_wins += 1
+                    if pred_dir == "UP":
+                        up_wins += 1
+                    else:
+                        down_wins += 1
+                else:
+                    if pred_dir == "UP":
+                        up_losses += 1
+                    else:
+                        down_losses += 1
                 day_pnl = pchg if pred_dir == "UP" else -pchg
                 total_pnl += day_pnl
+
+                ym = d_iso[:7]
+                if ym not in months_dict:
+                    months_dict[ym] = {"month": ym, "days": 0, "wins": 0, "losses": 0, "pnl_usd": 0.0}
+                months_dict[ym]["days"] += 1
+                months_dict[ym]["wins"] += 1 if is_win else 0
+                months_dict[ym]["losses"] += 0 if is_win else 1
+                months_dict[ym]["pnl_usd"] = round(months_dict[ym]["pnl_usd"] + day_pnl, 2)
             else:
                 outcome = "PENDING"
                 if pred_dir == "UP":
@@ -822,6 +1365,7 @@ class SmartNarrowingEngine:
                     "total_days": 0,
                     "settled_days": 0,
                     "pending_days": 0,
+                    "dropped_days": 0,
                     "wins": 0,
                     "losses": 0,
                     "win_rate_pct": None,
@@ -845,28 +1389,30 @@ class SmartNarrowingEngine:
                     "date": d_iso,
                     "date_raw": idx_ds.str_by_col[2][pos] or d_iso,
                     "day": idx_ds.str_by_col[1][pos],
+                    "day_persian": PERSIAN_WEEKDAY_LABELS.get(idx_ds.str_by_col[1][pos], idx_ds.str_by_col[1][pos]),
                     "weekday": idx_ds.str_by_col[22][pos],
                     "price": idx_ds.num_by_col[90][pos] or idx_ds.num_by_col[89][pos],
                     "price_change": round(pchg, 2) if act_dir in ("UP", "DOWN") else None,
                     "actual_dir": act_dir,
                     "predicted_dir": pred_dir,
+                    "tie_broken_by": ev["tie_broken_by"],
                     "outcome": outcome,
                     "pnl_usd": round(day_pnl, 2) if act_dir in ("UP", "DOWN") else None,
                     "final_count": final_n,
                     "up_count": up_c,
                     "down_count": dn_c,
                     "confidence_pct": conf_pct,
-                    "applied_steps": applied_cnt,
-                    "skipped_steps": skipped_cnt,
-                    "applied_preview": " · ".join(applied_summary[:4]),
+                    "applied_steps": ev["applied_steps"],
+                    "skipped_steps": ev["skipped_steps"],
+                    "applied_preview": " ➔ ".join(ev["applied_summary"][:5]),
                     "geo_fig": idx_ds.str_by_col[19][pos],
                     "bcd_phase": idx_ds.str_by_col[50][pos],
                 }
             )
 
-        # Finalize week list (newest settled/upcoming ordered clearly)
         weeks_list = sorted(weeks_dict.values(), key=lambda w: w["week_monday"], reverse=True)
         settled_weeks_80_plus = 0
+        settled_weeks_90_plus = 0
         settled_weeks_count = 0
         for idx_w, wk in enumerate(reversed(weeks_list), start=1):
             wk["week_number"] = idx_w
@@ -876,28 +1422,59 @@ class SmartNarrowingEngine:
                 settled_weeks_count += 1
                 if wr >= 80.0:
                     settled_weeks_80_plus += 1
+                if wr >= 90.0:
+                    settled_weeks_90_plus += 1
 
+        monthly_list = []
+        for ym_key in sorted(months_dict.keys(), reverse=True):
+            m_item = months_dict[ym_key]
+            m_item["win_rate_pct"] = round(m_item["wins"] / m_item["days"] * 100.0, 2) if m_item["days"] > 0 else 0.0
+            m_item["net_wins"] = m_item["wins"] - m_item["losses"]
+            monthly_list.append(m_item)
+
+        settled_losses = settled_total - settled_wins
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "window": window,
+            "order_mode": order_mode,
             "min_samples": safe_min,
             "coverage_pct": 100.0,
+            "dropped_days": 0,
+            "start_date": start_monday,
+            "last_settled_date": last_settled_date,
             "summary": {
                 "settled_days": settled_total,
                 "settled_wins": settled_wins,
-                "settled_losses": settled_total - settled_wins,
+                "settled_losses": settled_losses,
+                "net_wins": settled_wins - settled_losses,
+                "dropped_days": 0,
+                "coverage_pct": 100.0,
                 "overall_win_rate_pct": round(settled_wins / settled_total * 100.0, 2) if settled_total > 0 else 0.0,
+                "up_signals": {
+                    "wins": up_wins,
+                    "losses": up_losses,
+                    "total": up_wins + up_losses,
+                    "win_rate_pct": round(up_wins / (up_wins + up_losses) * 100.0, 1) if (up_wins + up_losses) > 0 else 0.0,
+                },
+                "down_signals": {
+                    "wins": down_wins,
+                    "losses": down_losses,
+                    "total": down_wins + down_losses,
+                    "win_rate_pct": round(down_wins / (down_wins + down_losses) * 100.0, 1) if (down_wins + down_losses) > 0 else 0.0,
+                },
                 "total_pnl_usd": round(total_pnl, 2),
                 "settled_weeks_count": settled_weeks_count,
                 "weeks_80_plus": settled_weeks_80_plus,
-                "pending_days": len(idx_ds.pending_positions) if include_pending_52 else 0,
+                "weeks_90_plus": settled_weeks_90_plus,
+                "pending_days": len(idx_ds.pending_positions) if (include_pending_52 and not end_iso) else 0,
                 "pending_up": pending_up,
                 "pending_down": pending_dn,
             },
+            "monthly_breakdown": monthly_list,
             "weeks": weeks_list,
         }
 
-    # ---- 4. Walk-Forward 94-Column Priority Optimizer ----
+    # ---- 4. Walk-Forward 94-Column Priority Column Finder (`optimize_priority_columns`) ----
     def optimize_priority_columns(
         self,
         profile_id: str,
@@ -911,7 +1488,7 @@ class SmartNarrowingEngine:
     ) -> Dict[str, Any]:
         """
         Beam-search Walk-Forward (`Date < Target`) across all predictive columns of the 94-col dataset
-        using O(log N) prefix-XOR range bitmasks. Completes in ~0.8 - 1.5s!
+        using O(log N) prefix-XOR range bitmasks + weekly 80%–90%+ consistency scoring.
         """
         t0 = time.perf_counter()
         idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl)
@@ -926,7 +1503,14 @@ class SmartNarrowingEngine:
         start_s_1m = bisect.bisect_left(idx_ds.settled_dates, d_1m)
         eval_s_bits = list(range(start_s_3m, idx_ds.num_settled))
 
-        # Precompute candidate (col_key, mode, tol, label, {s_bit: match_mask}) using O(log N) range_bitmask!
+        # Map 1m settled bits into ISO weeks for weekly >=80% / >=90% consistency scoring
+        week_groups_1m: Dict[str, List[int]] = {}
+        for sb in range(start_s_1m, idx_ds.num_settled):
+            mon, _ = _iso_week_monday(idx_ds.settled_dates[sb])
+            week_groups_1m.setdefault(mon, []).append(sb)
+        total_weeks_1m = len(week_groups_1m)
+
+        # Precompute candidate (col_key, mode, tol, label, {s_bit: match_mask}) with exact 4-decimal rounding
         candidates: List[Tuple[str, str, float, str, Dict[int, int]]] = []
         for c in COLUMNS_94:
             if c.index in NON_PREDICTIVE_INDICES or c.kind == "blank":
@@ -947,7 +1531,15 @@ class SmartNarrowingEngine:
                 span = mx - mn if mx > mn else 1.0
                 c_nums = idx_ds.num_by_col[c.index]
                 if c.kind == "discrete_numeric" and span <= 30:
-                    tols = [0.0, 1.0, 2.0]
+                    # Include exact string match first (important for ELE-PRIM/FINAL/P!), then ±1, ±2
+                    by_v = idx_ds.cat_masks.get(c.index, {})
+                    c_strs = idx_ds.str_by_col[c.index]
+                    t_masks_exact = {
+                        sb: by_v.get(c_strs[idx_ds.settled_positions[sb]], 0)
+                        for sb in eval_s_bits
+                    }
+                    candidates.append((c.col_key, "exact", 0.0, f"{c.name} (دقیق)", t_masks_exact))
+                    tols = [1.0, 2.0]
                 else:
                     tols = [round(span * f, 4) for f in (0.04, 0.08, 0.14)]
                 for tol in tols:
@@ -957,22 +1549,22 @@ class SmartNarrowingEngine:
                         if nv is None:
                             t_masks[sb] = 0
                         else:
-                            t_masks[sb] = idx_ds.range_bitmask(
-                                c.index,
-                                max(mn, nv - tol),
-                                min(mx, nv + tol),
-                            )
+                            lo = round(max(mn, nv - tol), 4)
+                            hi = round(min(mx, nv + tol), 4)
+                            t_masks[sb] = idx_ds.range_bitmask(c.index, lo, hi)
                     tol_lbl = "دقیق" if tol == 0 else f"±{tol:g}"
                     candidates.append((c.col_key, "range", tol, f"{c.name} ({tol_lbl})", t_masks))
 
-        safe_min = max(2, int(min_samples))
+        safe_min = max(1, int(min_samples))
         safe_depth = max(2, min(8, int(max_steps)))
         actual_is_up = [(idx_ds.up_mask >> sb) & 1 for sb in range(idx_ds.num_settled)]
 
-        def _score_chain(c_idxs: List[int]) -> Tuple[float, float, float, int, int, int, int]:
+        def _score_chain(c_idxs: List[int]) -> Tuple[float, float, float, int, int, int, int, int, int]:
             w1 = n1 = w3 = n3 = 0
+            hit_by_sb: Dict[int, int] = {}
             for sb in eval_s_bits:
                 pool = (1 << sb) - 1
+                skipped_ms: List[int] = []
                 for ci in c_idxs:
                     tm = candidates[ci][4][sb]
                     if not tm:
@@ -980,24 +1572,60 @@ class SmartNarrowingEngine:
                     nxt = pool & tm
                     if nxt.bit_count() >= safe_min:
                         pool = nxt
+                    else:
+                        skipped_ms.append(tm)
                 up_c = (pool & idx_ds.up_mask).bit_count()
-                dn_c = pool.bit_count() - up_c
-                pred = 1 if up_c >= dn_c else 0
+                tot_c = pool.bit_count()
+                dn_c = tot_c - up_c
+                if up_c > dn_c:
+                    pred = 1
+                elif dn_c > up_c:
+                    pred = 0
+                else:
+                    # Match _break_tie_in_excel_subset Level 1 then Level 2
+                    pred = -1
+                    for sm in skipped_ms:
+                        sub_m = pool & sm
+                        sn = sub_m.bit_count()
+                        if sn >= 1:
+                            su = (sub_m & idx_ds.up_mask).bit_count()
+                            sd = sn - su
+                            if su != sd:
+                                pred = 1 if su > sd else 0
+                                break
+                    if pred == -1:
+                        msb = pool.bit_length() - 1
+                        pred = ((idx_ds.up_mask >> msb) & 1) if msb >= 0 else 1
+
                 ok = 1 if pred == actual_is_up[sb] else 0
                 w3 += ok
                 n3 += 1
                 if sb >= start_s_1m:
                     w1 += ok
                     n1 += 1
+                    hit_by_sb[sb] = ok
+
+            w80 = 0
+            w90 = 0
+            for wk_sbs in week_groups_1m.values():
+                if not wk_sbs:
+                    continue
+                wk_wr = sum(hit_by_sb.get(s, 0) for s in wk_sbs) / len(wk_sbs) * 100.0
+                if wk_wr >= 80.0:
+                    w80 += 1
+                if wk_wr >= 90.0:
+                    w90 += 1
+
             a1 = (w1 / n1 * 100.0) if n1 > 0 else 0.0
             a3 = (w3 / n3 * 100.0) if n3 > 0 else 0.0
+            wk_bonus = (w80 / max(1, total_weeks_1m)) * 8.0 + (w90 / max(1, total_weeks_1m)) * 6.0
             if target_window == "1m":
-                blend = a1 * 0.85 + a3 * 0.15
+                blend = a1 * 0.82 + a3 * 0.18 + wk_bonus
             elif target_window == "3m":
-                blend = a1 * 0.30 + a3 * 0.70
+                blend = a1 * 0.30 + a3 * 0.70 + wk_bonus * 0.5
             else:
-                blend = a1 * 0.65 + a3 * 0.35
-            return blend, a1, a3, w1, n1, w3, n3
+                blend = a1 * 0.62 + a3 * 0.38 + wk_bonus
+            return blend, a1, a3, w1, n1, w3, n3, w80, w90
 
         initial_chain: List[int] = []
         if require_day_first:
@@ -1006,11 +1634,11 @@ class SmartNarrowingEngine:
                 initial_chain = [day_ci]
 
         beam: List[Tuple[List[int], float]] = [(initial_chain, 0.0)]
-        best_per_depth: List[Tuple[float, float, float, int, int, int, int, List[int]]] = []
+        best_per_depth: List[Tuple[float, float, float, int, int, int, int, int, int, List[int]]] = []
 
         start_d = len(initial_chain) + 1
         for _depth in range(start_d, safe_depth + 1):
-            nxt_beam: List[Tuple[float, float, float, int, int, int, int, List[int]]] = []
+            nxt_beam: List[Tuple[float, float, float, int, int, int, int, int, int, List[int]]] = []
             for ch, _ in beam:
                 used_cols = {candidates[ci][0] for ci in ch}
                 if "DAY" in used_cols or "Weekday" in used_cols or "Day_Ruler" in used_cols:
@@ -1019,20 +1647,20 @@ class SmartNarrowingEngine:
                     if candidates[ci][0] in used_cols:
                         continue
                     c_ch = ch + [ci]
-                    sc, a1, a3, w1, n1, w3, n3 = _score_chain(c_ch)
-                    nxt_beam.append((sc, a1, a3, w1, n1, w3, n3, c_ch))
+                    sc, a1, a3, w1, n1, w3, n3, w80, w90 = _score_chain(c_ch)
+                    nxt_beam.append((sc, a1, a3, w1, n1, w3, n3, w80, w90, c_ch))
             if not nxt_beam:
                 break
             nxt_beam.sort(key=lambda x: (-x[0], -x[1], -x[2]))
             best_per_depth.extend(nxt_beam[:3])
-            beam = [(x[7], x[0]) for x in nxt_beam[:6]]
+            beam = [(x[9], x[0]) for x in nxt_beam[:6]]
 
-        best_per_depth.sort(key=lambda x: (-x[0], -x[1], -x[2], len(x[7])))
+        best_per_depth.sort(key=lambda x: (-x[0], -x[1], -x[2], len(x[9])))
         top_chains_out: List[Dict[str, Any]] = []
-        seen_sets: List[Tuple[Tuple[str, float], ...]] = []
+        seen_sets: List[Tuple[Tuple[str, str, float], ...]] = []
 
-        for sc, a1, a3, w1, n1, w3, n3, ch in best_per_depth:
-            sig = tuple((candidates[ci][0], candidates[ci][2]) for ci in ch)
+        for _sc, _a1, _a3, _w1, _n1, _w3, _n3, _w80, _w90, ch in best_per_depth:
+            sig = tuple((candidates[ci][0], candidates[ci][1], candidates[ci][2]) for ci in ch)
             if sig in seen_sets:
                 continue
             seen_sets.append(sig)
@@ -1046,16 +1674,29 @@ class SmartNarrowingEngine:
                 }
                 for ci in ch
             ]
+            # Verify exact metrics through run_weekly_schedule so displayed numbers match 100.00%
+            ver_1m = self.run_weekly_schedule(
+                profile_id, parquet_path, conn, tbl, steps_out, window="1m", min_samples=safe_min, include_pending_52=False
+            )["summary"]
+            ver_3m = self.run_weekly_schedule(
+                profile_id, parquet_path, conn, tbl, steps_out, window="3m", min_samples=safe_min, include_pending_52=False
+            )["summary"]
+
             top_chains_out.append(
                 {
                     "rank": len(top_chains_out) + 1,
                     "steps_count": len(steps_out),
-                    "win_rate_1m": round(a1, 2),
-                    "wins_1m": w1,
-                    "days_1m": n1,
-                    "win_rate_3m": round(a3, 2),
-                    "wins_3m": w3,
-                    "days_3m": n3,
+                    "win_rate_1m": ver_1m["overall_win_rate_pct"],
+                    "wins_1m": ver_1m["settled_wins"],
+                    "days_1m": ver_1m["settled_days"],
+                    "weeks_80_plus_1m": ver_1m["weeks_80_plus"],
+                    "weeks_90_plus_1m": ver_1m["weeks_90_plus"],
+                    "total_weeks_1m": ver_1m["settled_weeks_count"],
+                    "pnl_1m_usd": ver_1m["total_pnl_usd"],
+                    "win_rate_3m": ver_3m["overall_win_rate_pct"],
+                    "wins_3m": ver_3m["settled_wins"],
+                    "days_3m": ver_3m["settled_days"],
+                    "pnl_3m_usd": ver_3m["total_pnl_usd"],
                     "coverage_pct": 100.0,
                     "chain_title": " ← ".join(s["label"] for s in steps_out),
                     "steps": steps_out,

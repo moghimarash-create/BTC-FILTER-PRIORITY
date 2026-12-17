@@ -40,6 +40,7 @@ class FilterStepModel(BaseModel):
     min: Optional[float | str] = None
     max: Optional[float | str] = None
     tolerance: Optional[float | str] = None
+    lock_target: bool = False
     negate: bool = False
     enabled: bool = True
 
@@ -56,10 +57,23 @@ class ChainSaveRequest(BaseModel):
     chain_id: Optional[str] = None
     name: Optional[str] = None
     method_badge: Optional[str] = None
+    order_mode: Optional[str] = None
     min_samples: Optional[int] = None
     max_cap: Optional[int] = None
     steps: Optional[List[ChainStepModel]] = None
     reset_defaults: bool = False
+    delete_chain_id: Optional[str] = None
+
+
+class AutoFilterFacetRequest(BaseModel):
+    profile_id: Optional[str] = None
+    col_key: str
+    target_date: Optional[str] = None
+    day_filter: str = "TARGET_DAY"
+    include_today: bool = True
+    filters: List[FilterStepModel] = Field(default_factory=list)
+    search: str = ""
+    limit: int = 250
 
 
 class ManualDayQueryRequest(BaseModel):
@@ -81,6 +95,7 @@ class AutoRunRequest(BaseModel):
     include_today: bool = False
     min_samples: Optional[int] = None
     max_cap: Optional[int] = None
+    order_mode: Optional[str] = None
     method_badge: Optional[str] = None
     steps: Optional[List[ChainStepModel]] = None
 
@@ -90,7 +105,10 @@ class WeeklyScheduleRequest(BaseModel):
     window: str = "1m"
     min_samples: Optional[int] = None
     max_cap: Optional[int] = None
+    order_mode: Optional[str] = None
     include_pending_52: bool = True
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
     steps: Optional[List[ChainStepModel]] = None
 
 
@@ -563,7 +581,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"Invalid export payload: {exc}")
         return api_export_xlsx(parsed)
 
-    # ---- Smart Narrowing Priority Chains, Manual Day Tab, Auto Run, Weekly Schedule & Optimizer ----
+    # ---- Smart Narrowing Priority Chains, 94-Col Excel AutoFilter, Manual Day Tab, Auto Run, Weekly Schedule & Optimizer ----
     @app.get("/api/priority-chains")
     def api_get_priority_chains() -> Dict[str, Any]:
         return {"ok": True, "core_3x3_columns": CORE_3X3_COLUMNS, **storage.load_chains_state()}
@@ -575,22 +593,52 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             chain_id=payload.chain_id,
             name=payload.name,
             method_badge=payload.method_badge,
+            order_mode=payload.order_mode,
             min_samples=payload.min_samples,
             max_cap=payload.max_cap,
             steps=steps_dumped,
             reset_defaults=payload.reset_defaults,
+            delete_chain_id=payload.delete_chain_id,
         )
         return {"ok": True, **state}
+
+    @app.post("/api/autofilter/facet")
+    def api_autofilter_facet(payload: AutoFilterFacetRequest) -> Dict[str, Any]:
+        prof, pq_path = _resolve_active_parquet(payload.profile_id)
+        try:
+            res = smart_engine.get_autofilter_column_facet(
+                profile_id=prof["id"],
+                parquet_path=pq_path,
+                conn=None,
+                tbl="",
+                col_key=payload.col_key,
+                target_date=payload.target_date,
+                day_filter=payload.day_filter,
+                include_today=payload.include_today,
+                filters=[f.model_dump() for f in payload.filters],
+                search=payload.search,
+                limit=payload.limit,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, "profile_id": prof["id"], **res}
+
+    @app.get("/api/autofilter/facet")
+    def api_autofilter_facet_get(q: str = Query(default="{}")) -> Dict[str, Any]:
+        try:
+            parsed = AutoFilterFacetRequest(**json.loads(q))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid autofilter facet payload: {exc}")
+        return api_autofilter_facet(parsed)
 
     @app.post("/api/manual/query")
     def api_manual_day_query(payload: ManualDayQueryRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
-        tbl = engine.ensure_loaded(prof["id"], pq_path)
         res = smart_engine.query_manual_day(
             profile_id=prof["id"],
             parquet_path=pq_path,
-            conn=engine._conn,
-            tbl=tbl,
+            conn=None,
+            tbl="",
             target_date=payload.target_date,
             day_filter=payload.day_filter,
             include_today=payload.include_today,
@@ -614,24 +662,25 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/auto/run")
     def api_auto_run(payload: AutoRunRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
-        tbl = engine.ensure_loaded(prof["id"], pq_path)
         active_chain = storage.load_chains_state()["active_chain"]
         steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else active_chain["steps"]
         min_s = payload.min_samples if payload.min_samples is not None else active_chain.get("min_samples", 5)
         max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
-        badge = payload.method_badge or active_chain.get("method_badge", "SMART-GOLD")
+        ord_m = payload.order_mode or active_chain.get("order_mode", "priority")
+        badge = payload.method_badge or active_chain.get("method_badge", "GOLD-WEEKLY-90+")
 
         res = smart_engine.run_auto_for_target(
             profile_id=prof["id"],
             parquet_path=pq_path,
-            conn=engine._conn,
-            tbl=tbl,
+            conn=None,
+            tbl="",
             target_date=payload.target_date,
             chain_steps=steps,
             min_samples=min_s,
             max_cap=max_c,
             include_today=payload.include_today,
             method_badge=badge,
+            order_mode=ord_m,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -646,22 +695,25 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/weekly/schedule")
     def api_weekly_schedule(payload: WeeklyScheduleRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
-        tbl = engine.ensure_loaded(prof["id"], pq_path)
         active_chain = storage.load_chains_state()["active_chain"]
         steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else active_chain["steps"]
         min_s = payload.min_samples if payload.min_samples is not None else active_chain.get("min_samples", 5)
         max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
+        ord_m = payload.order_mode or active_chain.get("order_mode", "priority")
 
         res = smart_engine.run_weekly_schedule(
             profile_id=prof["id"],
             parquet_path=pq_path,
-            conn=engine._conn,
-            tbl=tbl,
+            conn=None,
+            tbl="",
             chain_steps=steps,
             window=payload.window,
             min_samples=min_s,
             max_cap=max_c,
+            order_mode=ord_m,
             include_pending_52=payload.include_pending_52,
+            start_date=payload.start_date,
+            end_date=payload.end_date,
         )
         return {"ok": True, "profile_id": prof["id"], "chain_name": active_chain["name"], **res}
 
@@ -676,12 +728,11 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/optimizer/optimize")
     def api_optimizer_optimize(payload: OptimizerRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
-        tbl = engine.ensure_loaded(prof["id"], pq_path)
         res = smart_engine.optimize_priority_columns(
             profile_id=prof["id"],
             parquet_path=pq_path,
-            conn=engine._conn,
-            tbl=tbl,
+            conn=None,
+            tbl="",
             min_samples=payload.min_samples,
             max_steps=payload.max_steps,
             require_day_first=payload.require_day_first,

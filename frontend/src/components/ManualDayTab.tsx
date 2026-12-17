@@ -5,27 +5,32 @@ import {
   Columns,
   Copy,
   Download,
-  Plus,
+  Eraser,
+  Filter,
+  Lock,
   Search,
+  Sparkles,
+  Star,
   X,
 } from 'lucide-react';
 import {
   ColumnSchemaItem,
-  DatasetAudit,
   DropdownMeta,
   ManualDayResponse,
   ManualFilterInput,
   RowSummary,
 } from '../types';
+import { ColumnHeaderFilterBtn, ExcelAutoFilterPopover } from './ExcelAutoFilterPopover';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 
 interface Props {
-  audit: DatasetAudit | null;
+  profileId: string;
   allColumns: ColumnSchemaItem[];
   targetDate: string;
   onChangeTargetDate: (date: string) => void;
   dayFilter: string;
   onChangeDayFilter: (day: string) => void;
+  includeToday: boolean;
   dateSearch: string;
   onChangeDateSearch: (q: string) => void;
   filters: ManualFilterInput[];
@@ -33,10 +38,11 @@ interface Props {
   extraCols: string[];
   onChangeExtraCols: (cols: string[]) => void;
   fullColumns: boolean;
-  onToggleFullColumns: () => void;
+  onSetFullColumns: (full: boolean) => void;
   page: number;
   onChangePage: (p: number) => void;
   data: ManualDayResponse | null;
+  onCopyPriorityChainToManual: () => void;
   onDownloadXlsx: () => void;
   isDownloading: boolean;
   onNotify: (msg: string) => void;
@@ -54,13 +60,26 @@ const CORE_9_KEYS = [
   'GEO-FIG',
 ];
 
+const GROUP_SHORT_LABELS: Record<number, string> = {
+  0: 'ستون‌های کلیدی',
+  99: 'همه ۹۴ ستون (A..CP)',
+  1: 'گروه ۱: عناصر و رمل (A..S)',
+  2: 'گروه ۲: تقویم و حاکمان (T..AB)',
+  3: 'گروه ۳: امتیاز عناصر و قطبیت (AC..AQ)',
+  4: 'گروه ۴: کانال‌های BCD و اسپرد (AR..AZ)',
+  5: 'گروه ۵: برهم‌کنش و زوایا (BA..BQ)',
+  6: 'گروه ۶: سیارات سریع/بیرونی (BR..CI)',
+  7: 'گروه ۷: قیمت و تسویه (CJ..CP)',
+};
+
 export const ManualDayTab: React.FC<Props> = ({
-  audit,
+  profileId,
   allColumns,
   targetDate,
   onChangeTargetDate,
   dayFilter,
   onChangeDayFilter,
+  includeToday,
   dateSearch,
   onChangeDateSearch,
   filters,
@@ -68,19 +87,19 @@ export const ManualDayTab: React.FC<Props> = ({
   extraCols,
   onChangeExtraCols,
   fullColumns,
-  onToggleFullColumns,
+  onSetFullColumns,
   page,
   onChangePage,
   data,
+  onCopyPriorityChainToManual,
   onDownloadXlsx,
   isDownloading,
   onNotify,
 }) => {
   const [checkedRows, setCheckedRows] = useState<Record<number, boolean>>({});
-  const [colToAdd, setColToAdd] = useState<string>('');
-
-  const dates = audit?.dates || [];
-  const currentDateIdx = dates.findIndex((d) => d.date === targetDate);
+  const [colSearch94, setColSearch94] = useState<string>('');
+  const [selectedGroupView, setSelectedGroupView] = useState<number>(0); // 0 = compact key cols, 99 = all 94, 1..7 = group
+  const [openAutoFilterCol, setOpenAutoFilterCol] = useState<string | null>(null);
 
   const filterMap = useMemo(() => {
     const m: Record<string, ManualFilterInput> = {};
@@ -90,61 +109,83 @@ export const ManualDayTab: React.FC<Props> = ({
     return m;
   }, [filters]);
 
-  const upsertFilter = (nextItem: ManualFilterInput | null, colKey: string) => {
+  const dropdownByKey = useMemo(() => {
+    const m: Record<string, DropdownMeta> = {};
+    for (const d of data?.dropdowns || []) {
+      m[d.col_key] = d;
+    }
+    return m;
+  }, [data?.dropdowns]);
+
+  const upsertFilter = (colKey: string, nextItem: ManualFilterInput | null) => {
     onChangePage(1);
     const rest = filters.filter((f) => f.col_key !== colKey);
     if (!nextItem) {
       onChangeFilters(rest);
     } else {
       onChangeFilters([...rest, nextItem]);
+      if (!CORE_9_KEYS.includes(colKey) && !extraCols.includes(colKey)) {
+        onChangeExtraCols([...extraCols, colKey]);
+      }
     }
   };
 
-  const handleQuickFillPrim = () => {
+  const handleQuickFillGroup = (group: 'prim' | 'final' | 'ele_p') => {
     if (!data?.target_row) return;
     onChangePage(1);
-    const primKeys = ['ELE-PRIM-1', 'ELE-PRIM-2', 'ELE-PRIM-3', 'ELE-PRIM-4'];
-    const rest = filters.filter((f) => !primKeys.includes(f.col_key));
-    const added: ManualFilterInput[] = primKeys
+    const keys =
+      group === 'prim'
+        ? ['ELE-PRIM-1', 'ELE-PRIM-2', 'ELE-PRIM-3', 'ELE-PRIM-4']
+        : group === 'final'
+        ? ['ELE-FINAL-1', 'ELE-FINAL-2', 'ELE-FINAL-3', 'ELE-FINAL-4']
+        : ['ELE-P-1', 'ELE-P-2', 'ELE-P-3', 'ELE-P-4'];
+    const vals =
+      group === 'prim'
+        ? data.target_row.prim
+        : group === 'final'
+        ? data.target_row.final
+        : data.target_row.ele_p;
+
+    const rest = filters.filter((f) => !keys.includes(f.col_key));
+    const added: ManualFilterInput[] = keys
       .map((k, idx) => ({
         col_key: k,
         mode: 'categorical' as const,
-        values: data.target_row.prim[idx] ? [data.target_row.prim[idx]] : [],
+        values: vals[idx] ? [vals[idx]] : [],
         tolerance: null,
         enabled: true,
       }))
       .filter((f) => f.values.length > 0);
     onChangeFilters([...rest, ...added]);
-  };
-
-  const handleQuickFillFinal = () => {
-    if (!data?.target_row) return;
-    onChangePage(1);
-    const finalKeys = ['ELE-FINAL-1', 'ELE-FINAL-2', 'ELE-FINAL-3', 'ELE-FINAL-4'];
-    const rest = filters.filter((f) => !finalKeys.includes(f.col_key));
-    const added: ManualFilterInput[] = finalKeys
-      .map((k, idx) => ({
-        col_key: k,
-        mode: 'categorical' as const,
-        values: data.target_row.final[idx] ? [data.target_row.final[idx]] : [],
-        tolerance: null,
-        enabled: true,
-      }))
-      .filter((f) => f.values.length > 0);
-    onChangeFilters([...rest, ...added]);
-  };
-
-  const handleAddExtraColumn = (colKey: string) => {
-    if (!colKey) return;
-    if (!extraCols.includes(colKey) && !CORE_9_KEYS.includes(colKey)) {
-      onChangeExtraCols([...extraCols, colKey]);
+    if (group === 'ele_p') {
+      const nextExtra = Array.from(new Set([...extraCols, ...keys]));
+      onChangeExtraCols(nextExtra);
     }
-    setColToAdd('');
+  };
+
+  const handleApplyNextRecommendation = () => {
+    const rec = data?.next_recommendation;
+    if (!rec) return;
+    upsertFilter(rec.col_key, {
+      col_key: rec.col_key,
+      mode: 'categorical',
+      values: [rec.value],
+      enabled: true,
+    });
   };
 
   const handleRemoveExtraColumn = (colKey: string) => {
     onChangeExtraCols(extraCols.filter((k) => k !== colKey));
-    upsertFilter(null, colKey);
+    upsertFilter(colKey, null);
+  };
+
+  const handleSwitchTableGroup = (grpId: number) => {
+    setSelectedGroupView(grpId);
+    if (grpId !== 0 && !fullColumns) {
+      onSetFullColumns(true);
+    } else if (grpId === 0 && fullColumns) {
+      onSetFullColumns(false);
+    }
   };
 
   const checkedList = useMemo(() => {
@@ -175,24 +216,55 @@ export const ManualDayTab: React.FC<Props> = ({
   const coreDropdowns = dropdowns.filter((d) => CORE_9_KEYS.includes(d.col_key));
   const extraDropdowns = dropdowns.filter((d) => !CORE_9_KEYS.includes(d.col_key));
 
-  const addableColumns = useMemo(
-    () =>
-      allColumns.filter(
-        (c) =>
-          c.kind !== 'blank' &&
-          !CORE_9_KEYS.includes(c.col_key) &&
-          !extraCols.includes(c.col_key)
-      ),
-    [allColumns, extraCols]
-  );
+  // Searchable 94-Column Quick AutoFilter Launcher
+  const matching94Cols = useMemo(() => {
+    const nonBlank = allColumns.filter((c) => c.kind !== 'blank');
+    const q = colSearch94.trim().toLowerCase();
+    if (!q) return nonBlank;
+    return nonBlank.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.excel_letter.toLowerCase().includes(q) ||
+        c.persian_label.toLowerCase().includes(q) ||
+        c.col_key.toLowerCase().includes(q)
+    );
+  }, [allColumns, colSearch94]);
+
+  // Visible columns when in 94-column / group mode
+  const visibleFullColumns = useMemo(() => {
+    if (selectedGroupView === 99) return allColumns;
+    if (selectedGroupView >= 1 && selectedGroupView <= 7) {
+      return allColumns.filter((c) => c.group_id === selectedGroupView);
+    }
+    return allColumns;
+  }, [allColumns, selectedGroupView]);
+
+  const describeActiveFilter = (f: ManualFilterInput): string => {
+    const negPrefix = f.negate ? 'NOT ' : '';
+    if (f.lock_target) return `${negPrefix}= ★ TARGET`;
+    if (f.tolerance !== undefined && f.tolerance !== null && String(f.tolerance) !== '') {
+      return `${negPrefix}TARGET ±${f.tolerance}`;
+    }
+    if (
+      (f.min !== undefined && f.min !== null && String(f.min) !== '') ||
+      (f.max !== undefined && f.max !== null && String(f.max) !== '')
+    ) {
+      return `${negPrefix}[${f.min ?? 'Min'} .. ${f.max ?? 'Max'}]`;
+    }
+    if (f.values.length === 1) return `${negPrefix}${f.values[0]}`;
+    if (f.values.length > 1) {
+      const preview = f.values.slice(0, 3).join(' | ');
+      const more = f.values.length > 3 ? ` +${f.values.length - 3}` : '';
+      return `${negPrefix}[${f.values.length}] ${preview}${more}`;
+    }
+    return 'ACTIVE';
+  };
 
   const renderDropdownCard = (dd: DropdownMeta, isRemovable: boolean) => {
     const active = filterMap[dd.col_key];
-    const selectedVal = active?.values?.[0] || '';
-    const activeTol =
-      active?.tolerance !== undefined && active?.tolerance !== null ? String(active.tolerance) : '';
+    const isMulti = (active?.values?.length || 0) > 1;
+    const singleVal = !isMulti && active?.values?.length === 1 ? active.values[0] : '';
     const isActive = Boolean(active);
-
     const clampedInfo = data?.applied_filters?.find((af) => af.col_key === dd.col_key)?.clamped_range;
 
     return (
@@ -200,95 +272,70 @@ export const ManualDayTab: React.FC<Props> = ({
         key={dd.col_key}
         className={`flex flex-col gap-1.5 p-2.5 rounded-lg border transition ${
           isActive
-            ? 'bg-amber-50/70 border-amber-300'
-            : 'bg-white border-[#E2E8F0]'
+            ? 'bg-amber-50/80 border-amber-300 shadow-2xs'
+            : 'bg-white border-slate-200 hover:border-slate-300'
         }`}
       >
-        {/* Label row: <SHORT_LABEL> ★ <TARGET_VAL> (<COUNT>) */}
+        {/* Top Row: Column Short Label + ★ Target Value (UP/DN) + Excel AutoFilter Popover Button */}
         <div className="flex items-center justify-between gap-1">
-          <span
-            className={`text-[11px] ltr-num font-semibold truncate ${
-              isActive ? 'text-amber-800' : 'text-slate-600'
-            }`}
-            title={`${dd.excel_letter}:${dd.name} — ${dd.persian_label}`}
-          >
-            {dd.short_label}{' '}
-            {dd.target_value ? (
-              <span className="text-amber-600 font-bold">
-                ★ {dd.target_value}
-                {dd.options.length > 0 ? ` (${dd.target_count})` : ''}
-              </span>
-            ) : null}
-          </span>
+          <div className="min-w-0 flex items-center gap-1 flex-wrap">
+            <span
+              dir="ltr"
+              className={`text-[11px] font-mono font-extrabold ${
+                isActive ? 'text-amber-950' : 'text-slate-700'
+              }`}
+              title={`${dd.excel_letter}:${dd.name} — ${dd.persian_label}`}
+            >
+              <span className="text-sky-700 mr-0.5">{dd.excel_letter}:</span>
+              {dd.short_label.includes(':') ? dd.name : dd.short_label}
+            </span>
+
+            {dd.target_value && (
+              <button
+                type="button"
+                onClick={() =>
+                  upsertFilter(dd.col_key, {
+                    col_key: dd.col_key,
+                    mode: 'categorical',
+                    values: [dd.target_value],
+                    lock_target: true,
+                    enabled: true,
+                  })
+                }
+                title="کلیک برای قفل فوری روی مقدار روز هدف ★"
+                className="inline-flex items-center gap-1 rounded bg-amber-100 hover:bg-amber-200 border border-amber-300 px-1.5 py-0.2 font-mono text-[10px] font-bold text-amber-950 transition"
+                dir="ltr"
+              >
+                <span>★ {dd.target_value}</span>
+                <span className="text-emerald-700">{dd.target_up_count ?? 0}U</span>
+                <span className="text-slate-400">/</span>
+                <span className="text-rose-700">{dd.target_down_count ?? 0}D</span>
+              </button>
+            )}
+          </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            {/* Numeric Bounded Range around Target Day ([Target - Δ, Target + Δ] clamped to Excel Min..Max) */}
-            {dd.has_numeric && dd.target_num !== null && (
-              <select
-                aria-label={`دامنه ${dd.name}`}
-                value={activeTol}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  if (v === '') {
-                    upsertFilter(null, dd.col_key);
-                  } else {
-                    upsertFilter(
-                      {
-                        col_key: dd.col_key,
-                        mode: 'range',
-                        values: [],
-                        tolerance: Number(v),
-                        enabled: true,
-                      },
-                      dd.col_key
-                    );
-                  }
-                }}
-                className={`h-6 rounded border text-[10px] ltr-num px-1 focus:outline-none ${
-                  activeTol !== ''
-                    ? 'border-blue-400 bg-blue-50 text-blue-800 font-bold'
-                    : 'border-slate-200 bg-slate-50 text-slate-500'
-                }`}
-                title="فیلتر در بازه عددی اطراف مقدار روز هدف [Target - دامنه , Target + دامنه] مقید به کران واقعی اکسل"
-              >
-                <option value="">± دامنه</option>
-                {dd.kind === 'discrete_numeric' ? (
-                  <>
-                    <option value="0">دقیق (±0)</option>
-                    <option value="1">±1</option>
-                    <option value="2">±2</option>
-                    <option value="3">±3</option>
-                  </>
-                ) : (
-                  (() => {
-                    const span =
-                      dd.excel_max !== null && dd.excel_min !== null
-                        ? Math.max(0.01, dd.excel_max - dd.excel_min)
-                        : 10;
-                    const t1 = Number((span * 0.03).toFixed(3));
-                    const t2 = Number((span * 0.06).toFixed(3));
-                    const t3 = Number((span * 0.1).toFixed(3));
-                    const t4 = Number((span * 0.15).toFixed(3));
-                    return (
-                      <>
-                        <option value="0">دقیق (±0)</option>
-                        <option value={String(t1)}>±{t1} (3%)</option>
-                        <option value={String(t2)}>±{t2} (6%)</option>
-                        <option value={String(t3)}>±{t3} (10%)</option>
-                        <option value={String(t4)}>±{t4} (15%)</option>
-                      </>
-                    );
-                  })()
-                )}
-              </select>
-            )}
+            <button
+              type="button"
+              data-testid={`open-autofilter-${dd.col_key}`}
+              onClick={() => setOpenAutoFilterCol(dd.col_key)}
+              className={`h-6 px-1.5 rounded border text-[10px] font-bold flex items-center gap-1 transition ${
+                isActive
+                  ? 'bg-sky-700 text-white border-sky-700'
+                  : 'bg-slate-50 hover:bg-sky-50 text-slate-700 border-slate-300'
+              }`}
+              title="بازکردن دراپ‌داون کامل Excel AutoFilter (جستجو، تیک چندمقداری با UP/DOWN و بازه عددی اکسل)"
+            >
+              <Filter className="h-2.5 w-2.5" />
+              <span>AutoFilter</span>
+            </button>
 
             {isRemovable && (
               <button
                 type="button"
                 onClick={() => handleRemoveExtraColumn(dd.col_key)}
-                className="p-0.5 rounded hover:bg-red-100 text-slate-400 hover:text-red-600"
-                title="حذف ستون از پنل فیلتر"
+                className="p-0.5 rounded hover:bg-rose-100 text-slate-400 hover:text-rose-600"
+                title="حذف کارت از پنل سریع"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -296,100 +343,73 @@ export const ManualDayTab: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Categorical / Discrete Dropdown OR Custom Numeric Range Inputs */}
-        {dd.options.length > 0 ? (
+        {/* Bottom Control: Fast Dropdown with UP/DOWN counts per option OR Active Multi/Range Summary Button */}
+        {isActive && (isMulti || active?.mode === 'range' || active?.negate) ? (
+          <div className="flex items-center justify-between gap-1.5 h-8 rounded border border-amber-400 bg-white px-2 text-xs">
+            <button
+              type="button"
+              onClick={() => setOpenAutoFilterCol(dd.col_key)}
+              dir="ltr"
+              className="font-mono font-bold text-amber-950 truncate flex-1 text-left"
+            >
+              {describeActiveFilter(active!)}
+              {clampedInfo ? ` [${clampedInfo[0]}..${clampedInfo[1]}]` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => upsertFilter(dd.col_key, null)}
+              className="text-rose-600 hover:text-rose-800 font-extrabold px-1"
+              title="پاک‌کردن فیلتر این ستون"
+            >
+              ×
+            </button>
+          </div>
+        ) : dd.options.length > 0 && (dd.total_distinct ?? dd.options.length) <= 80 ? (
           <select
-            value={selectedVal}
+            dir="ltr"
+            value={singleVal}
             onChange={(e) => {
               const val = e.target.value;
               if (!val) {
-                upsertFilter(null, dd.col_key);
+                upsertFilter(dd.col_key, null);
               } else {
-                upsertFilter(
-                  {
-                    col_key: dd.col_key,
-                    mode: 'categorical',
-                    values: [val],
-                    tolerance: null,
-                    enabled: true,
-                  },
-                  dd.col_key
-                );
+                upsertFilter(dd.col_key, {
+                  col_key: dd.col_key,
+                  mode: 'categorical',
+                  values: [val],
+                  tolerance: null,
+                  enabled: true,
+                });
               }
             }}
-            className={`h-8 rounded border text-xs ltr-num px-2 focus:outline-none focus:ring-1 focus:ring-blue-500 ${
-              selectedVal
-                ? 'border-amber-400 bg-amber-50 text-amber-950 font-semibold'
+            className={`h-8 rounded border text-xs font-mono px-2 focus:outline-none focus:ring-1 focus:ring-sky-600 ${
+              singleVal
+                ? 'border-amber-400 bg-white text-amber-950 font-bold'
                 : 'border-slate-300 bg-white text-slate-800'
             }`}
           >
-            <option value="">— همه —</option>
+            <option value="">— همه مقادیر ({dd.options.length}) —</option>
             {dd.options.map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {opt.is_target ? '★ ' : ''}
-                {opt.value} ({opt.count})
+                {opt.value} — UP {opt.up_count} / DN {opt.down_count} ({opt.win_rate_pct}% · N={opt.count})
               </option>
             ))}
           </select>
         ) : (
-          <div className="flex items-center gap-1.5">
-            <input
-              type="number"
-              step="any"
-              placeholder={dd.excel_min !== null ? `Min (${dd.excel_min})` : 'Min'}
-              value={active?.min ?? ''}
-              onChange={(e) => {
-                const mn = e.target.value;
-                const mx = active?.max ?? '';
-                if (mn === '' && mx === '') upsertFilter(null, dd.col_key);
-                else
-                  upsertFilter(
-                    {
-                      col_key: dd.col_key,
-                      mode: 'range',
-                      values: [],
-                      min: mn,
-                      max: mx,
-                      tolerance: null,
-                      enabled: true,
-                    },
-                    dd.col_key
-                  );
-              }}
-              className="w-1/2 h-8 rounded border border-slate-300 bg-white px-2 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-blue-500"
-            />
-            <input
-              type="number"
-              step="any"
-              placeholder={dd.excel_max !== null ? `Max (${dd.excel_max})` : 'Max'}
-              value={active?.max ?? ''}
-              onChange={(e) => {
-                const mx = e.target.value;
-                const mn = active?.min ?? '';
-                if (mn === '' && mx === '') upsertFilter(null, dd.col_key);
-                else
-                  upsertFilter(
-                    {
-                      col_key: dd.col_key,
-                      mode: 'range',
-                      values: [],
-                      min: mn,
-                      max: mx,
-                      tolerance: null,
-                      enabled: true,
-                    },
-                    dd.col_key
-                  );
-              }}
-              className="w-1/2 h-8 rounded border border-slate-300 bg-white px-2 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-blue-500"
-            />
-          </div>
-        )}
-
-        {clampedInfo && (
-          <div className="text-[10px] text-blue-700 ltr-num font-medium">
-            بازه اکسل: [{clampedInfo[0]} .. {clampedInfo[1]}]
-          </div>
+          <button
+            type="button"
+            onClick={() => setOpenAutoFilterCol(dd.col_key)}
+            className="h-8 rounded border border-slate-300 bg-white hover:bg-slate-50 px-2.5 text-xs text-slate-700 flex items-center justify-between font-mono"
+            dir="ltr"
+          >
+            <span>
+              {dd.excel_min !== null && dd.excel_max !== null
+                ? `Range [${dd.excel_min} .. ${dd.excel_max}]`
+                : `${dd.total_distinct ?? dd.options.length} values`}
+            </span>
+            <span className="text-[11px] font-sans text-sky-700 font-bold">انتخاب در AutoFilter ▼</span>
+          </button>
         )}
       </div>
     );
@@ -397,304 +417,440 @@ export const ManualDayTab: React.FC<Props> = ({
 
   return (
     <div className="flex flex-col gap-3">
-      {/* 1. Target Day Selector & Inline Quick Stats Bar */}
-      <div className="flex flex-wrap items-center gap-2.5 p-3 bg-white border border-[#E2E8F0] rounded-lg shadow-sm">
-        {/* Target Date Picker + Prev/Next */}
-        <div className="flex items-center gap-1.5">
-          <span className="text-[11px] text-slate-500 font-medium">تاریخ هدف:</span>
-          <button
-            type="button"
-            disabled={currentDateIdx <= 0}
-            onClick={() => currentDateIdx > 0 && onChangeTargetDate(dates[currentDateIdx - 1].date)}
-            className="h-8 w-7 rounded border border-slate-300 bg-white hover:bg-slate-50 flex items-center justify-center text-slate-600 disabled:opacity-40"
-            title="روز معاملاتی قبل"
-          >
-            <ChevronRight className="h-3.5 w-3.5" />
-          </button>
-          <input
-            id="manual-target-date"
-            type="date"
-            min={audit?.min_date || '2012-01-09'}
-            max={audit?.max_date || '2027-02-26'}
-            value={targetDate}
-            onChange={(e) => e.target.value && onChangeTargetDate(e.target.value)}
-            className="h-8 rounded border border-slate-300 bg-white px-2 text-xs ltr-num font-semibold text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
-          />
-          <button
-            type="button"
-            disabled={currentDateIdx === -1 || currentDateIdx >= dates.length - 1}
-            onClick={() =>
-              currentDateIdx >= 0 &&
-              currentDateIdx < dates.length - 1 &&
-              onChangeTargetDate(dates[currentDateIdx + 1].date)
-            }
-            className="h-8 w-7 rounded border border-slate-300 bg-white hover:bg-slate-50 flex items-center justify-center text-slate-600 disabled:opacity-40"
-            title="روز معاملاتی بعد"
-          >
-            <ChevronLeft className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        {/* DAY Dropdown: روز: ★ ... (هدف) */}
-        <div className="flex items-center gap-1.5">
-          <span className="text-[11px] text-slate-500 font-medium">روز:</span>
-          <select
-            id="day-filter-select"
-            value={dayFilter}
-            onChange={(e) => {
-              onChangePage(1);
-              onChangeDayFilter(e.target.value);
-            }}
-            className="h-8 rounded border border-slate-300 bg-white px-2 text-xs font-medium text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
-          >
-            <option value="TARGET_DAY">
-              ★ {data?.target_day_persian || 'روز هدف'} (هدف)
-            </option>
-            <option value="ALL">— همه روزهای هفته —</option>
-            <option value="MONDAY">دوشنبه (Mon)</option>
-            <option value="TUESDAY">سه‌شنبه (Tue)</option>
-            <option value="WEDNESDAY">چهارشنبه (Wed)</option>
-            <option value="THURSDAY">پنجشنبه (Thu)</option>
-            <option value="FRIDAY">جمعه (Fri)</option>
-          </select>
-        </div>
-
-        {/* Date Search Input: مثلاً 3/2026 */}
-        <div className="relative min-w-[145px]">
-          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
-          <input
-            id="date-search-input"
-            type="text"
-            dir="ltr"
-            value={dateSearch}
-            onChange={(e) => {
-              onChangePage(1);
-              onChangeDateSearch(e.target.value);
-            }}
-            placeholder="مثلاً 3/2026"
-            className="h-8 w-full rounded border border-slate-300 bg-white pl-8 pr-2.5 ltr-num text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-500"
-          />
-        </div>
-
-        <div className="h-5 w-px bg-slate-200 hidden md:block" />
-
-        {/* Exact Inline Stats: UP X (AVG ...) / DOWN Y (AVG ...) | N ردیف */}
-        {stats && (
-          <div className="flex flex-wrap items-center gap-1.5 ltr-num text-xs">
-            <span className="text-emerald-700 font-bold">UP {stats.up_count}</span>
-            <span className="text-slate-400 text-[11px]">
-              (AVG {stats.avg_up >= 0 ? `+${stats.avg_up}` : stats.avg_up})
-            </span>
-            <span className="text-slate-300 mx-0.5">/</span>
-            <span className="text-red-600 font-bold">DOWN {stats.down_count}</span>
-            <span className="text-slate-400 text-[11px]">(AVG {stats.avg_down})</span>
-            <span className="text-slate-300 mx-0.5">|</span>
-            <span className="text-slate-700 font-semibold" dir="rtl">
-              <span className="ltr-num">{stats.total_rows.toLocaleString()}</span> ردیف
-            </span>
-            {stats.total_rows > 0 && (
-              <span
-                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                  stats.dominant_dir === 'UP'
-                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                    : stats.dominant_dir === 'DOWN'
-                    ? 'bg-red-50 text-red-700 border border-red-200'
-                    : 'bg-slate-100 text-slate-600'
-                }`}
-              >
-                {stats.win_rate_pct}% {stats.dominant_dir}
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* Quick-Fill Target Buttons (PRIM amber, FINAL blue, Reset red) */}
-        <div className="flex flex-wrap items-center gap-1.5 mr-auto">
-          <button
-            id="quick-fill-prim-btn"
-            type="button"
-            onClick={handleQuickFillPrim}
-            className="h-7 px-2.5 rounded-md border border-amber-300 bg-white hover:bg-amber-50 text-amber-700 text-[11px] font-semibold shadow-sm transition"
-          >
-            مقادیر PRIM هدف
-          </button>
-          <button
-            id="quick-fill-final-btn"
-            type="button"
-            onClick={handleQuickFillFinal}
-            className="h-7 px-2.5 rounded-md border border-blue-300 bg-white hover:bg-blue-50 text-blue-700 text-[11px] font-semibold shadow-sm transition"
-          >
-            مقادیر FINAL هدف
-          </button>
-          {filters.length > 0 && (
-            <button
-              id="clear-manual-filters-btn"
-              type="button"
-              onClick={() => {
-                onChangePage(1);
-                onChangeFilters([]);
-              }}
-              className="h-7 px-2.5 rounded-md border border-red-200 bg-white hover:bg-red-50 text-red-600 text-[11px] font-semibold shadow-sm transition"
-            >
-              پاک‌کردن فیلترها ({filters.length})
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* 2. Clean 3x3 Dropdown Filter Grid + Any of 94 Columns Selector */}
-      <div className="p-3 bg-slate-100/75 border border-[#E2E8F0] rounded-lg shadow-sm space-y-2.5">
-        {/* Core 3x3 Grid (PRIM-1..4, FINAL-1..4, GEO-FIG) */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-          {coreDropdowns.map((dd) => renderDropdownCard(dd, false))}
-          {extraDropdowns.map((dd) => renderDropdownCard(dd, true))}
-        </div>
-
-        {/* Add Any of 94 Columns (A..CP) Bar */}
-        <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-semibold text-slate-600 flex items-center gap-1">
-              <Plus className="h-3.5 w-3.5 text-blue-600" />
-              افزودن فیلتر از سایر ۹۴ ستون دیتابیس (A تا CP):
-            </span>
+      {/* 1. Manual Mode Helper Controls Card (matching GOLD-FORMULA-PRIORITY FormulaPriorityTab) */}
+      <section className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-xs space-y-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* DAY Filter */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-xs text-slate-500 font-medium">روز:</span>
             <select
-              id="add-94col-filter-select"
-              value={colToAdd}
-              onChange={(e) => handleAddExtraColumn(e.target.value)}
-              className="h-7 rounded border border-slate-300 bg-white px-2 text-xs text-slate-700 focus:outline-none focus:ring-1 focus:ring-blue-500 max-w-xs"
+              id="day-filter-select"
+              value={dayFilter}
+              onChange={(e) => {
+                onChangePage(1);
+                onChangeDayFilter(e.target.value);
+              }}
+              className="h-8 rounded-md border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-1 focus:ring-sky-600"
             >
-              <option value="">— انتخاب ستون از A تا CP —</option>
-              {addableColumns.map((c) => (
-                <option key={c.col_key} value={c.col_key}>
-                  {c.excel_letter} · {c.name} ({c.persian_label})
-                </option>
-              ))}
+              <option value="TARGET_DAY">
+                ★ {data?.target_day_persian || 'روز هدف'} (هدف)
+              </option>
+              <option value="ALL">همه روزهای هفته (ALL)</option>
+              <option value="MONDAY">دوشنبه (Mon)</option>
+              <option value="TUESDAY">سه‌شنبه (Tue)</option>
+              <option value="WEDNESDAY">چهارشنبه (Wed)</option>
+              <option value="THURSDAY">پنجشنبه (Thu)</option>
+              <option value="FRIDAY">جمعه (Fri)</option>
             </select>
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              id="toggle-94cols-table-btn"
-              type="button"
-              onClick={onToggleFullColumns}
-              className={`h-7 px-2.5 rounded border text-[11px] font-medium flex items-center gap-1 transition ${
-                fullColumns
-                  ? 'bg-blue-600 text-white border-blue-600'
-                  : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
-              }`}
+          {/* Date Search Input */}
+          <div className="relative min-w-[165px]">
+            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400 pointer-events-none" />
+            <input
+              id="date-search-input"
+              type="text"
+              dir="ltr"
+              value={dateSearch}
+              onChange={(e) => {
+                onChangePage(1);
+                onChangeDateSearch(e.target.value);
+              }}
+              placeholder="فیلتر تاریخ (مثلاً 2026-11)"
+              className="h-8 w-full rounded-md border border-slate-300 bg-white pl-8 pr-2.5 font-mono text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-sky-600"
+            />
+          </div>
+
+          {/* Live UP / DOWN + AVG-UP / AVG-DOWN Strip */}
+          {stats && (
+            <div
+              dir="ltr"
+              className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-50 border border-slate-200 px-3 py-1.5 font-mono text-xs"
             >
-              <Columns className="h-3 w-3" />
-              <span>{fullColumns ? 'نمایش همه ۹۴ ستون فعال' : 'نمایش همه ۹۴ ستون در جدول'}</span>
+              <ResultBadge dir={stats.dominant_dir === 'NEUTRAL' ? 'PENDING' : stats.dominant_dir} />
+              <span className="text-emerald-700 font-extrabold">UP {stats.up_count}</span>
+              <span className="text-slate-400 text-[11px]">
+                (AVG <b className="text-emerald-800">+{stats.avg_up}</b>)
+              </span>
+              <span className="text-slate-300">|</span>
+              <span className="text-rose-600 font-extrabold">DOWN {stats.down_count}</span>
+              <span className="text-slate-400 text-[11px]">
+                (AVG <b className="text-rose-700">{stats.avg_down}</b>)
+              </span>
+              <span className="text-slate-300">|</span>
+              <span className="text-slate-800 font-bold" dir="rtl">
+                <b className="font-mono">{stats.total_rows.toLocaleString()}</b> از{' '}
+                <span className="font-mono text-slate-500">
+                  {(data?.base_pool_rows ?? 0).toLocaleString()}
+                </span>{' '}
+                ردیف
+              </span>
+              {stats.total_rows > 0 && (
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${
+                    stats.dominant_dir === 'UP'
+                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                      : stats.dominant_dir === 'DOWN'
+                      ? 'bg-rose-100 text-rose-800 border border-rose-300'
+                      : 'bg-slate-200 text-slate-700'
+                  }`}
+                >
+                  {stats.win_rate_pct}%
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* One-Click Narrowing Helper Buttons (matching FormulaPriorityTab) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {data?.next_recommendation && (
+              <button
+                id="btn-apply-next-largest"
+                type="button"
+                onClick={handleApplyNextRecommendation}
+                className="h-7 px-2.5 rounded-md bg-amber-500 hover:bg-amber-600 text-slate-950 text-[11px] font-extrabold flex items-center gap-1 shadow-2xs"
+                title="اعمال خودکار ستونی که بیشترین تکرار همزاد را با روز هدف در استخر فعلی دارد"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>انتخاب بعدی بیشترین تکرار ★</span>
+                <span dir="ltr" className="font-mono">
+                  {data.next_recommendation.short_label}={data.next_recommendation.value} (
+                  {data.next_recommendation.up_count}U/{data.next_recommendation.down_count}D · N=
+                  {data.next_recommendation.count})
+                </span>
+              </button>
+            )}
+
+            <button
+              id="btn-apply-priority-chain-to-manual"
+              type="button"
+              onClick={onCopyPriorityChainToManual}
+              className="h-7 px-2.5 rounded-md border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-[11px] font-bold"
+            >
+              ⚡ اعمال پله‌های فرمول اولویت فعال
             </button>
+
+            <button
+              id="quick-fill-prim-btn"
+              type="button"
+              onClick={() => handleQuickFillGroup('prim')}
+              className="h-7 px-2.5 rounded-md border border-amber-300 bg-white hover:bg-amber-50 text-amber-800 text-[11px] font-mono font-bold"
+            >
+              PRIM هدف ★
+            </button>
+
+            <button
+              id="quick-fill-final-btn"
+              type="button"
+              onClick={() => handleQuickFillGroup('final')}
+              className="h-7 px-2.5 rounded-md border border-sky-300 bg-white hover:bg-sky-50 text-sky-800 text-[11px] font-mono font-bold"
+            >
+              FINAL هدف ★
+            </button>
+
+            <button
+              id="quick-fill-elep-btn"
+              type="button"
+              onClick={() => handleQuickFillGroup('ele_p')}
+              className="h-7 px-2.5 rounded-md border border-teal-300 bg-white hover:bg-teal-50 text-teal-800 text-[11px] font-mono font-bold"
+            >
+              ELE-P هدف ★
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {filters.length > 0 && (
+              <button
+                id="clear-manual-filters-btn"
+                type="button"
+                onClick={() => {
+                  onChangePage(1);
+                  onChangeFilters([]);
+                }}
+                className="h-7 px-2.5 rounded-md border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-extrabold flex items-center gap-1"
+              >
+                <Eraser className="h-3 w-3" />
+                <span>پاک‌کردن فیلترها ({filters.length})</span>
+              </button>
+            )}
 
             <button
               id="export-xlsx-manual-btn"
               type="button"
               onClick={onDownloadXlsx}
               disabled={isDownloading}
-              className="h-7 px-2.5 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[11px] font-semibold flex items-center gap-1 transition disabled:opacity-50"
+              className="h-7 px-2.5 rounded-md border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[11px] font-bold flex items-center gap-1 disabled:opacity-50"
             >
               <Download className="h-3 w-3" />
               <span>{isDownloading ? '...' : 'دانلود اکسل (.xlsx)'}</span>
             </button>
           </div>
         </div>
-      </div>
 
-      {/* 3. Main Data Table with Pinned TARGET Row */}
-      <div className="rounded-lg border border-[#E2E8F0] overflow-x-auto shadow-sm bg-white">
-        {!fullColumns ? (
+        {/* Active Progressive Filter Funnel Chips */}
+        {(data?.applied_filters?.length || 0) > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+            <span className="text-[11px] font-bold text-slate-500">قیف فیلترهای فعال اکسل:</span>
+            {data!.applied_filters.map((af, idx) => {
+              const rawF = filterMap[af.col_key];
+              return (
+                <span
+                  key={`${af.col_key}-${idx}`}
+                  dir="ltr"
+                  className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 text-amber-300 px-2 py-0.5 font-mono text-[11px] font-bold"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setOpenAutoFilterCol(af.col_key)}
+                    className="hover:underline flex items-center gap-1"
+                    title="کلیک برای ویرایش فیلتر این ستون"
+                  >
+                    {af.lock_target && <Lock className="h-2.5 w-2.5 text-amber-400" />}
+                    <span>
+                      {af.excel_letter}:{af.name} = {rawF ? describeActiveFilter(rawF) : ''}
+                    </span>
+                    <span className="text-[10px] text-emerald-300">
+                      ({af.after_up ?? 0}U/{af.after_down ?? 0}D)
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => upsertFilter(af.col_key, null)}
+                    className="text-rose-300 hover:text-white font-extrabold"
+                    title="حذف فیلتر"
+                  >
+                    ×
+                  </button>
+                </span>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* 2. Core 3x3 Faceted AutoFilter Cards + Universal 94-Column Excel AutoFilter Picker */}
+      <section className="rounded-xl border border-slate-200 bg-slate-50/85 p-3 shadow-2xs space-y-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          {coreDropdowns.map((dd) => renderDropdownCard(dd, false))}
+          {extraDropdowns.map((dd) => renderDropdownCard(dd, true))}
+        </div>
+
+        {/* Universal 94-Column AutoFilter Launcher Bar */}
+        <div className="pt-2.5 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-extrabold text-slate-800 flex items-center gap-1">
+              <Filter className="h-3.5 w-3.5 text-sky-700" />
+              <span>فیلتر مستقیم Excel AutoFilter روی هر ۹۴ ستون (A تا CP):</span>
+            </span>
+
+            <input
+              id="search-94col-input"
+              type="text"
+              value={colSearch94}
+              onChange={(e) => setColSearch94(e.target.value)}
+              placeholder="جستجوی نام یا حرف ستون (مثلاً BCD، AX، Spread)..."
+              className="h-7 w-52 rounded border border-slate-300 bg-white px-2 text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-sky-600"
+            />
+
+            <select
+              id="open-94col-autofilter-select"
+              value=""
+              onChange={(e) => {
+                const ck = e.target.value;
+                if (!ck) return;
+                if (!CORE_9_KEYS.includes(ck) && !extraCols.includes(ck)) {
+                  onChangeExtraCols([...extraCols, ck]);
+                }
+                setOpenAutoFilterCol(ck);
+              }}
+              className="h-7 rounded border border-sky-300 bg-white px-2 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-1 focus:ring-sky-600 max-w-xs"
+            >
+              <option value="">
+                — انتخاب ستون برای بازکردن AutoFilter ({matching94Cols.length} ستون) —
+              </option>
+              {matching94Cols.map((c) => {
+                const tVal = targetRow?.cells?.[c.col_key] ?? '';
+                return (
+                  <option key={c.col_key} value={c.col_key}>
+                    {c.excel_letter} · {c.name} — {c.persian_label}
+                    {tVal ? ` (★ ${tVal})` : ''}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
+          {/* Table Column Group View Switcher (Compact vs All 94 Cols vs Group 1..7) */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Columns className="h-3.5 w-3.5 text-slate-500" />
+            <select
+              id="table-column-group-select"
+              value={selectedGroupView}
+              onChange={(e) => handleSwitchTableGroup(Number(e.target.value))}
+              className="h-7 rounded border border-slate-300 bg-white px-2 text-xs font-bold text-slate-800 focus:outline-none focus:ring-1 focus:ring-sky-600"
+            >
+              {[0, 99, 1, 2, 3, 4, 5, 6, 7].map((gid) => (
+                <option key={gid} value={gid}>
+                  نمایش جدول: {GROUP_SHORT_LABELS[gid]}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      </section>
+
+      {/* 3. Main Excel Data Table with AutoFilter Buttons on EVERY Column Header & Pinned TARGET ★ Row */}
+      <section className="rounded-xl border border-slate-200 overflow-x-auto shadow-xs bg-white">
+        {selectedGroupView === 0 ? (
           <table className="w-full text-right text-xs border-collapse" dir="rtl">
-            <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-200 text-slate-500 ltr-num text-[10px] font-semibold uppercase tracking-wide">
+            <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-200 text-slate-600 font-mono text-[10px] font-bold uppercase">
               <tr>
-                <th className="px-2 py-2.5 w-8 text-center" />
-                <th className="px-2 py-2.5 w-14 text-center">#</th>
-                <th className="px-2.5 py-2.5 text-right">DATE</th>
-                <th className="px-2.5 py-2.5 text-right">DAY</th>
-                <th className="px-2.5 py-2.5 text-right">PRICE</th>
-                <th className="px-2.5 py-2.5 text-center">RESULT</th>
-                <th className="px-2 py-2.5 text-center">PRIM-1</th>
-                <th className="px-2 py-2.5 text-center">PRIM-2</th>
-                <th className="px-2 py-2.5 text-center">PRIM-3</th>
-                <th className="px-2 py-2.5 text-center">PRIM-4</th>
-                <th className="px-2 py-2.5 text-center">FINAL-1</th>
-                <th className="px-2 py-2.5 text-center">FINAL-2</th>
-                <th className="px-2 py-2.5 text-center">FINAL-3</th>
-                <th className="px-2 py-2.5 text-center">FINAL-4</th>
-                <th className="px-2.5 py-2.5 text-center">GEO-FIG</th>
-                {extraDropdowns.map((ed) => (
-                  <th key={ed.col_key} className="px-2.5 py-2.5 text-center text-blue-700">
-                    {ed.excel_letter}:{ed.name}
+                <th className="px-2 py-2 w-8 text-center" />
+                <th className="px-2 py-2 w-14 text-center">#</th>
+                <th className="px-2 py-2 text-right">
+                  <ColumnHeaderFilterBtn
+                    label="DATE"
+                    excelLetter="U"
+                    colKey="Date"
+                    activeFilter={filterMap['Date']}
+                    onOpen={setOpenAutoFilterCol}
+                    align="right"
+                  />
+                </th>
+                <th className="px-2 py-2 text-right">
+                  <ColumnHeaderFilterBtn
+                    label="DAY"
+                    excelLetter="A"
+                    colKey="DAY"
+                    activeFilter={filterMap['DAY']}
+                    onOpen={setOpenAutoFilterCol}
+                    align="right"
+                  />
+                </th>
+                <th className="px-2 py-2 text-right">
+                  <ColumnHeaderFilterBtn
+                    label="PRICE"
+                    excelLetter="CL"
+                    colKey="Close_Price"
+                    activeFilter={filterMap['Close_Price']}
+                    onOpen={setOpenAutoFilterCol}
+                    align="right"
+                  />
+                </th>
+                <th className="px-2 py-2 text-center">
+                  <ColumnHeaderFilterBtn
+                    label="RESULT"
+                    excelLetter="CO"
+                    colKey="Actual_Dir"
+                    activeFilter={filterMap['Actual_Dir']}
+                    onOpen={setOpenAutoFilterCol}
+                  />
+                </th>
+                {[1, 2, 3, 4].map((idx) => (
+                  <th key={`hp-${idx}`} className="px-1.5 py-2 text-center">
+                    <ColumnHeaderFilterBtn
+                      label={`PRIM-${idx}`}
+                      colKey={`ELE-PRIM-${idx}`}
+                      activeFilter={filterMap[`ELE-PRIM-${idx}`]}
+                      onOpen={setOpenAutoFilterCol}
+                    />
                   </th>
                 ))}
-                <th className="px-2.5 py-2.5 text-center text-emerald-700">AVG-UP</th>
-                <th className="px-2.5 py-2.5 text-center text-red-600">AVG-DOWN</th>
+                {[1, 2, 3, 4].map((idx) => (
+                  <th key={`hf-${idx}`} className="px-1.5 py-2 text-center">
+                    <ColumnHeaderFilterBtn
+                      label={`FINAL-${idx}`}
+                      colKey={`ELE-FINAL-${idx}`}
+                      activeFilter={filterMap[`ELE-FINAL-${idx}`]}
+                      onOpen={setOpenAutoFilterCol}
+                    />
+                  </th>
+                ))}
+                <th className="px-2 py-2 text-center">
+                  <ColumnHeaderFilterBtn
+                    label="GEO-FIG"
+                    excelLetter="S"
+                    colKey="GEO-FIG"
+                    activeFilter={filterMap['GEO-FIG']}
+                    onOpen={setOpenAutoFilterCol}
+                  />
+                </th>
+                {extraDropdowns.map((ed) => (
+                  <th key={ed.col_key} className="px-2 py-2 text-center">
+                    <ColumnHeaderFilterBtn
+                      label={ed.name}
+                      excelLetter={ed.excel_letter}
+                      colKey={ed.col_key}
+                      activeFilter={filterMap[ed.col_key]}
+                      onOpen={setOpenAutoFilterCol}
+                    />
+                  </th>
+                ))}
+                <th className="px-2 py-2 text-center text-emerald-700">AVG-UP</th>
+                <th className="px-2 py-2 text-center text-rose-600">AVG-DOWN</th>
               </tr>
             </thead>
 
             <tbody>
-              {/* Pinned TARGET Row */}
+              {/* Pinned Highlighted TARGET ★ Row */}
               {targetRow && (
-                <>
-                  <tr className="bg-amber-50/90 border-b border-amber-200">
-                    <td className="px-2 py-2 text-center" />
-                    <td className="px-2 py-2 text-center">
-                      <span className="inline-block bg-amber-200 text-amber-900 text-[10px] font-extrabold px-1.5 py-0.5 rounded ltr-num">
-                        TARGET
-                      </span>
+                <tr className="bg-amber-50/90 border-b-2 border-amber-300">
+                  <td className="px-2 py-2 text-center">
+                    <Star className="h-3.5 w-3.5 inline fill-amber-400 text-amber-600" />
+                  </td>
+                  <td className="px-2 py-2 text-center">
+                    <span className="inline-block bg-amber-300/90 text-amber-950 font-mono text-[10px] font-extrabold px-1.5 py-0.5 rounded">
+                      TARGET ★
+                    </span>
+                  </td>
+                  <td className="px-2.5 py-2 ltr-num text-[12px] font-bold text-slate-900 whitespace-nowrap">
+                    {targetRow.date_raw || targetRow.date}
+                  </td>
+                  <td className="px-2.5 py-2 ltr-num text-[11px] font-semibold text-slate-700 whitespace-nowrap">
+                    {targetRow.day}
+                  </td>
+                  <td className="px-2.5 py-2 ltr-num text-[12px] font-semibold text-slate-800 whitespace-nowrap">
+                    {formatPrice(targetRow.price)}
+                  </td>
+                  <td className="px-2.5 py-2 text-center">
+                    <ResultBadge dir={targetRow.actual_dir} />
+                  </td>
+                  {targetRow.prim.map((v, idx) => (
+                    <td key={`tp-${idx}`} className="px-2 py-2 text-center">
+                      <ElementCell
+                        value={v}
+                        highlight={Boolean(filterMap[`ELE-PRIM-${idx + 1}`])}
+                      />
                     </td>
-                    <td className="px-2.5 py-2 ltr-num text-[12px] font-bold text-slate-900 whitespace-nowrap">
-                      {targetRow.date_raw || targetRow.date}
+                  ))}
+                  {targetRow.final.map((v, idx) => (
+                    <td key={`tf-${idx}`} className="px-2 py-2 text-center">
+                      <ElementCell
+                        value={v}
+                        highlight={Boolean(filterMap[`ELE-FINAL-${idx + 1}`])}
+                      />
                     </td>
-                    <td className="px-2.5 py-2 ltr-num text-[11px] font-medium text-slate-600 whitespace-nowrap">
-                      {targetRow.day}
+                  ))}
+                  <td className="px-2.5 py-2 text-center ltr-num text-[12px] font-extrabold tracking-widest text-violet-700">
+                    {targetRow.geo_fig || '—'}
+                  </td>
+                  {extraDropdowns.map((ed) => (
+                    <td
+                      key={`te-${ed.col_key}`}
+                      className="px-2.5 py-2 text-center ltr-num text-[11px] font-bold text-sky-900"
+                    >
+                      {targetRow.cells[ed.col_key] || '—'}
                     </td>
-                    <td className="px-2.5 py-2 ltr-num text-[12px] font-semibold text-slate-800 whitespace-nowrap">
-                      {formatPrice(targetRow.price)}
-                    </td>
-                    <td className="px-2.5 py-2 text-center">
-                      <ResultBadge dir={targetRow.actual_dir} />
-                    </td>
-                    {targetRow.prim.map((v, idx) => (
-                      <td key={`tp-${idx}`} className="px-2 py-2 text-center">
-                        <ElementCell
-                          value={v}
-                          highlight={Boolean(filterMap[`ELE-PRIM-${idx + 1}`])}
-                        />
-                      </td>
-                    ))}
-                    {targetRow.final.map((v, idx) => (
-                      <td key={`tf-${idx}`} className="px-2 py-2 text-center">
-                        <ElementCell
-                          value={v}
-                          highlight={Boolean(filterMap[`ELE-FINAL-${idx + 1}`])}
-                        />
-                      </td>
-                    ))}
-                    <td className="px-2.5 py-2 text-center ltr-num text-[12px] font-bold tracking-widest text-violet-700">
-                      {targetRow.geo_fig || '—'}
-                    </td>
-                    {extraDropdowns.map((ed) => (
-                      <td
-                        key={`te-${ed.col_key}`}
-                        className="px-2.5 py-2 text-center ltr-num text-[11px] font-bold text-blue-800"
-                      >
-                        {targetRow.cells[ed.col_key] || '—'}
-                      </td>
-                    ))}
-                    <td className="px-2.5 py-2 text-center ltr-num text-[12px] font-bold text-emerald-700">
-                      {stats ? (stats.avg_up >= 0 ? `+${stats.avg_up}` : stats.avg_up) : '—'}
-                    </td>
-                    <td className="px-2.5 py-2 text-center ltr-num text-[12px] font-bold text-red-600">
-                      {stats ? stats.avg_down : '—'}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td colSpan={17 + extraDropdowns.length} className="p-0">
-                      <div className="h-0.5 bg-amber-200" />
-                    </td>
-                  </tr>
-                </>
+                  ))}
+                  <td className="px-2.5 py-2 text-center ltr-num text-[12px] font-bold text-emerald-700">
+                    {stats ? (stats.avg_up >= 0 ? `+${stats.avg_up}` : stats.avg_up) : '—'}
+                  </td>
+                  <td className="px-2.5 py-2 text-center ltr-num text-[12px] font-bold text-rose-600">
+                    {stats ? stats.avg_down : '—'}
+                  </td>
+                </tr>
               )}
 
               {/* Historical Filtered Rows */}
@@ -704,7 +860,7 @@ export const ManualDayTab: React.FC<Props> = ({
                     colSpan={17 + extraDropdowns.length}
                     className="py-8 text-center text-slate-400 text-xs"
                   >
-                    هیچ ردیفی یافت نشد.
+                    هیچ ردیفی با ترکیب فیلترهای فعلی یافت نشد.
                   </td>
                 </tr>
               ) : (
@@ -713,7 +869,7 @@ export const ManualDayTab: React.FC<Props> = ({
                   return (
                     <tr
                       key={row.row_order}
-                      className="border-b border-slate-100 hover:bg-slate-50/90 transition-colors"
+                      className="border-b border-slate-100 hover:bg-sky-50/40 transition-colors"
                     >
                       <td className="px-2 py-2 text-center">
                         <input
@@ -725,18 +881,18 @@ export const ManualDayTab: React.FC<Props> = ({
                               [row.row_order]: !prev[row.row_order],
                             }))
                           }
-                          className="h-3.5 w-3.5 rounded border-slate-300 accent-blue-600 cursor-pointer"
+                          className="h-3.5 w-3.5 rounded border-slate-300 accent-sky-700 cursor-pointer"
                         />
                       </td>
                       <td className="px-2 py-2 text-center text-slate-400 text-[11px] ltr-num">
                         {row.row_order}
                       </td>
-                      <td className="px-2.5 py-2 ltr-num text-[12px] whitespace-nowrap text-slate-800 font-medium">
+                      <td className="px-2.5 py-2 ltr-num text-[12px] whitespace-nowrap text-slate-800 font-semibold">
                         <button
                           type="button"
                           onClick={() => onChangeTargetDate(row.date)}
-                          className="hover:text-blue-600 hover:underline"
-                          title="انتخاب به عنوان روز هدف"
+                          className="hover:text-sky-700 hover:underline"
+                          title="کلیک برای انتخاب به عنوان روز هدف ★"
                         >
                           {row.date_raw || row.date}
                         </button>
@@ -744,7 +900,7 @@ export const ManualDayTab: React.FC<Props> = ({
                       <td className="px-2.5 py-2 ltr-num text-[11px] text-slate-500 whitespace-nowrap">
                         {row.day}
                       </td>
-                      <td className="px-2.5 py-2 ltr-num text-[12px] text-slate-600 whitespace-nowrap">
+                      <td className="px-2.5 py-2 ltr-num text-[12px] text-slate-700 whitespace-nowrap">
                         {formatPrice(row.price)}
                       </td>
                       <td className="px-2.5 py-2 text-center">
@@ -760,7 +916,7 @@ export const ManualDayTab: React.FC<Props> = ({
                           <ElementCell value={v} />
                         </td>
                       ))}
-                      <td className="px-2.5 py-2 text-center ltr-num text-[12px] tracking-widest text-violet-700">
+                      <td className="px-2.5 py-2 text-center ltr-num text-[12px] font-bold tracking-widest text-violet-700">
                         {row.geo_fig || '—'}
                       </td>
                       {extraDropdowns.map((ed) => (
@@ -771,12 +927,12 @@ export const ManualDayTab: React.FC<Props> = ({
                           {row.cells[ed.col_key] || '—'}
                         </td>
                       ))}
-                      <td className="px-2.5 py-2 text-center text-slate-300 text-[11px] ltr-num">
+                      <td className="px-2.5 py-2 text-center text-emerald-700 text-[11px] ltr-num font-semibold">
                         {row.actual_dir === 'UP' && row.price_change !== null
                           ? `+${row.price_change.toFixed(1)}`
                           : ''}
                       </td>
-                      <td className="px-2.5 py-2 text-center text-slate-300 text-[11px] ltr-num">
+                      <td className="px-2.5 py-2 text-center text-rose-600 text-[11px] ltr-num font-semibold">
                         {row.actual_dir === 'DOWN' && row.price_change !== null
                           ? row.price_change.toFixed(1)
                           : ''}
@@ -788,34 +944,45 @@ export const ManualDayTab: React.FC<Props> = ({
             </tbody>
           </table>
         ) : (
-          /* All 94 Columns (A..CP) Full Excel View */
+          /* Full 94-Column (A..CP) or Group 1..7 Excel Sheet View — Every Header Has Clickable Excel AutoFilter! */
           <table className="w-full text-right text-xs border-collapse" dir="rtl">
-            <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-200 text-slate-600 ltr-num text-[10px] font-semibold">
+            <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-200 text-slate-600 font-mono text-[10px] font-semibold">
               <tr>
                 <th className="px-2 py-2 text-center border-l border-slate-200">#</th>
-                {allColumns.map((col) => (
+                {visibleFullColumns.map((col) => (
                   <th
                     key={col.col_key}
-                    className="px-2.5 py-2 whitespace-nowrap border-l border-slate-200"
+                    className="px-2 py-2 whitespace-nowrap border-l border-slate-200"
                   >
-                    <span className="text-blue-600 font-bold mr-1">{col.excel_letter}</span>
-                    {col.name}
+                    {col.kind === 'blank' ? (
+                      <span className="text-slate-300">{col.excel_letter}</span>
+                    ) : (
+                      <ColumnHeaderFilterBtn
+                        label={col.name}
+                        excelLetter={col.excel_letter}
+                        colKey={col.col_key}
+                        activeFilter={filterMap[col.col_key]}
+                        onOpen={setOpenAutoFilterCol}
+                      />
+                    )}
                   </th>
                 ))}
               </tr>
             </thead>
-            <tbody>
+            <tbody className="divide-y divide-slate-100">
               {targetRow && (
-                <tr className="bg-amber-50 border-b-2 border-amber-200 font-semibold">
+                <tr className="bg-amber-50/95 border-b-2 border-amber-300 font-bold">
                   <td className="px-2 py-1.5 text-center border-l border-amber-200">
-                    <span className="bg-amber-200 text-amber-900 text-[10px] font-bold px-1.5 py-0.5 rounded ltr-num">
-                      TARGET
+                    <span className="bg-amber-300 text-amber-950 text-[10px] px-1.5 py-0.5 rounded font-mono">
+                      TARGET ★
                     </span>
                   </td>
-                  {allColumns.map((col) => (
+                  {visibleFullColumns.map((col) => (
                     <td
-                      key={`t94-${col.col_key}`}
-                      className="px-2.5 py-1.5 whitespace-nowrap ltr-num text-[11px] border-l border-amber-100"
+                      key={`tf94-${col.col_key}`}
+                      className={`px-2.5 py-1.5 ltr-num whitespace-nowrap border-l border-amber-100 ${
+                        filterMap[col.col_key] ? 'bg-amber-200/60 text-slate-950' : ''
+                      }`}
                     >
                       {targetRow.cells[col.col_key] || ''}
                     </td>
@@ -823,20 +990,18 @@ export const ManualDayTab: React.FC<Props> = ({
                 </tr>
               )}
               {(data?.rows || []).map((row) => (
-                <tr key={row.row_order} className="border-b border-slate-100 hover:bg-slate-50">
-                  <td className="px-2 py-1.5 text-center text-slate-400 ltr-num text-[11px] border-l border-slate-100">
+                <tr key={row.row_order} className="hover:bg-sky-50/40">
+                  <td className="px-2 py-1.5 text-center ltr-num text-slate-400 border-l border-slate-100">
                     {row.row_order}
                   </td>
-                  {allColumns.map((col) => (
+                  {visibleFullColumns.map((col) => (
                     <td
-                      key={`r94-${row.row_order}-${col.col_key}`}
-                      className="px-2.5 py-1.5 whitespace-nowrap ltr-num text-[11px] text-slate-700 border-l border-slate-100"
+                      key={`rf94-${row.row_order}-${col.col_key}`}
+                      className={`px-2.5 py-1.5 ltr-num whitespace-nowrap border-l border-slate-100 ${
+                        filterMap[col.col_key] ? 'bg-sky-50/60 font-semibold text-slate-900' : 'text-slate-700'
+                      }`}
                     >
-                      {col.col_key === 'Actual_Dir' ? (
-                        <ResultBadge dir={row.actual_dir} />
-                      ) : (
-                        row.cells[col.col_key] || ''
-                      )}
+                      {row.cells[col.col_key] || ''}
                     </td>
                   ))}
                 </tr>
@@ -844,48 +1009,71 @@ export const ManualDayTab: React.FC<Props> = ({
             </tbody>
           </table>
         )}
-      </div>
+      </section>
 
-      {/* 4. Bottom Copy & Pagination Bar (matching reference footer) */}
-      {data?.pagination && (
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-4">
+      {/* 4. Bottom Pagination & Copy Selected Rows */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 px-1">
+        <div className="flex items-center gap-2">
+          <span className="ltr-num">
+            {data?.pagination.from_row ?? 0}–{data?.pagination.to_row ?? 0}
+          </span>
+          <span>از</span>
+          <span className="ltr-num font-bold text-slate-700">
+            {(data?.pagination.total_rows ?? 0).toLocaleString()}
+          </span>
+          <span>ردیف تسویه‌شده اکسل</span>
+          <span className="text-[11px] text-slate-400 ltr-num">({data?.query_ms ?? 0} ms)</span>
+
+          {checkedList.length > 0 && (
+            <button
+              type="button"
+              onClick={handleCopyChecked}
+              className="h-7 px-2.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 flex items-center gap-1 font-medium mr-2"
+            >
+              <Copy className="h-3 w-3" />
+              <span>کپی انتخابی ({checkedList.length})</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
-            disabled={checkedList.length === 0}
-            onClick={handleCopyChecked}
-            className="h-8 px-3 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium flex items-center gap-1.5 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+            disabled={page <= 1}
+            onClick={() => onChangePage(page - 1)}
+            className="h-7 px-2.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-40 flex items-center gap-1"
           >
-            <Copy className="h-3.5 w-3.5 text-slate-500" />
-            <span>کپی تیک‌خورده‌ها ({checkedList.length})</span>
+            <ChevronRight className="h-3.5 w-3.5" />
+            <span>قبلی</span>
           </button>
-
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-slate-500 ltr-num">
-              {data.pagination.from_row}–{data.pagination.to_row} از{' '}
-              {data.pagination.total_rows.toLocaleString()}
-            </span>
-            <button
-              type="button"
-              disabled={page <= 1}
-              onClick={() => onChangePage(page - 1)}
-              className="h-8 px-3 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-45"
-            >
-              قبلی
-            </button>
-            <span className="text-xs ltr-num w-14 text-center text-slate-600 font-semibold">
-              {data.pagination.page} / {data.pagination.total_pages}
-            </span>
-            <button
-              type="button"
-              disabled={page >= data.pagination.total_pages}
-              onClick={() => onChangePage(page + 1)}
-              className="h-8 px-3 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-45"
-            >
-              بعدی
-            </button>
-          </div>
+          <span className="px-2 ltr-num font-semibold text-slate-700">
+            {data?.pagination.page ?? 1} / {data?.pagination.total_pages ?? 1}
+          </span>
+          <button
+            type="button"
+            disabled={!data || page >= data.pagination.total_pages}
+            onClick={() => onChangePage(page + 1)}
+            className="h-7 px-2.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-40 flex items-center gap-1"
+          >
+            <span>بعدی</span>
+            <ChevronLeft className="h-3.5 w-3.5" />
+          </button>
         </div>
-      )}
+      </div>
+
+      {/* Universal 94-Column Excel AutoFilter Modal Popover */}
+      <ExcelAutoFilterPopover
+        isOpen={Boolean(openAutoFilterCol)}
+        colKey={openAutoFilterCol}
+        profileId={profileId}
+        targetDate={targetDate}
+        dayFilter={dayFilter}
+        includeToday={includeToday}
+        allFilters={filters}
+        initialFacet={openAutoFilterCol ? dropdownByKey[openAutoFilterCol] || null : null}
+        onApplyFilter={(ck, nextF) => upsertFilter(ck, nextF)}
+        onClose={() => setOpenAutoFilterCol(null)}
+      />
     </div>
   );
 };

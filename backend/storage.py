@@ -214,16 +214,44 @@ class StorageManager:
             else:
                 self._write_json_atomic(self.formulas_file, DEFAULT_SAVED_FORMULAS)
 
-        # Seed priority_chains.json
+        # Seed or auto-upgrade priority_chains.json (preserving any user custom-* chains across deploys!)
+        from .smart_narrowing import DEFAULT_PRIORITY_CHAINS, PRIORITY_CHAINS_SCHEMA_VERSION
         if not self.chains_file.exists():
-            from .smart_narrowing import DEFAULT_PRIORITY_CHAINS
             self._write_json_atomic(
                 self.chains_file,
                 {
+                    "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
                     "active_chain_id": DEFAULT_PRIORITY_CHAINS[0]["id"],
                     "chains": DEFAULT_PRIORITY_CHAINS,
                 },
             )
+        else:
+            try:
+                with open(self.chains_file, "r", encoding="utf-8") as f:
+                    c_state = json.load(f)
+                if int(c_state.get("schema_version", 1)) < PRIORITY_CHAINS_SCHEMA_VERSION:
+                    custom_chains = [
+                        c for c in (c_state.get("chains") or [])
+                        if str(c.get("id", "")).startswith("custom-")
+                    ]
+                    merged = list(DEFAULT_PRIORITY_CHAINS) + custom_chains
+                    self._write_json_atomic(
+                        self.chains_file,
+                        {
+                            "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                            "active_chain_id": DEFAULT_PRIORITY_CHAINS[0]["id"],
+                            "chains": merged,
+                        },
+                    )
+            except Exception:
+                self._write_json_atomic(
+                    self.chains_file,
+                    {
+                        "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                        "active_chain_id": DEFAULT_PRIORITY_CHAINS[0]["id"],
+                        "chains": DEFAULT_PRIORITY_CHAINS,
+                    },
+                )
 
     @staticmethod
     def _write_json_atomic(target: Path, data: Any) -> None:
@@ -420,6 +448,9 @@ class StorageManager:
         with open(self.chains_file, "r", encoding="utf-8") as f:
             state = json.load(f)
         chains = state.get("chains") or DEFAULT_PRIORITY_CHAINS
+        for ch in chains:
+            if "order_mode" not in ch:
+                ch["order_mode"] = "priority"
         active_id = state.get("active_chain_id") or chains[0]["id"]
         active_chain = next((c for c in chains if c["id"] == active_id), chains[0])
         return {
@@ -433,31 +464,56 @@ class StorageManager:
         chain_id: Optional[str] = None,
         name: Optional[str] = None,
         method_badge: Optional[str] = None,
+        order_mode: Optional[str] = None,
         min_samples: Optional[int] = None,
         max_cap: Optional[int] = None,
         steps: Optional[List[Dict[str, Any]]] = None,
         reset_defaults: bool = False,
+        delete_chain_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         import copy
-        from .smart_narrowing import DEFAULT_PRIORITY_CHAINS
+        from .smart_narrowing import DEFAULT_PRIORITY_CHAINS, PRIORITY_CHAINS_SCHEMA_VERSION
 
         if reset_defaults:
             fresh = copy.deepcopy(DEFAULT_PRIORITY_CHAINS)
             self._write_json_atomic(
                 self.chains_file,
-                {"active_chain_id": fresh[0]["id"], "chains": fresh},
+                {
+                    "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                    "active_chain_id": fresh[0]["id"],
+                    "chains": fresh,
+                },
             )
             return self.load_chains_state()
 
         state = self.load_chains_state()
         chains: List[Dict[str, Any]] = state["chains"]
 
-        if chain_id and steps is None and name is None and min_samples is None:
-            # Pure switch active chain
+        if delete_chain_id:
+            if len(chains) > 1:
+                chains = [c for c in chains if c["id"] != delete_chain_id]
+            next_active = state["active_chain_id"]
+            if not any(c["id"] == next_active for c in chains):
+                next_active = chains[0]["id"]
+            self._write_json_atomic(
+                self.chains_file,
+                {
+                    "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                    "active_chain_id": next_active,
+                    "chains": chains,
+                },
+            )
+            return self.load_chains_state()
+
+        if chain_id and steps is None and name is None and min_samples is None and order_mode is None and max_cap is None:
             if any(c["id"] == chain_id for c in chains):
                 self._write_json_atomic(
                     self.chains_file,
-                    {"active_chain_id": chain_id, "chains": chains},
+                    {
+                        "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                        "active_chain_id": chain_id,
+                        "chains": chains,
+                    },
                 )
                 return self.load_chains_state()
 
@@ -468,10 +524,12 @@ class StorageManager:
                 existing["name"] = name
             if method_badge is not None:
                 existing["method_badge"] = method_badge
+            if order_mode is not None:
+                existing["order_mode"] = order_mode
             if min_samples is not None:
                 existing["min_samples"] = int(min_samples)
-            if "max_cap" in ({"max_cap": max_cap} if max_cap is not None else {}):
-                existing["max_cap"] = int(max_cap) if max_cap else None
+            if max_cap is not None:
+                existing["max_cap"] = int(max_cap) if int(max_cap) > 0 else None
             if steps is not None:
                 existing["steps"] = steps
         else:
@@ -479,8 +537,9 @@ class StorageManager:
                 0,
                 {
                     "id": cid,
-                    "name": name or "زنجیره بهینه سفارشی",
-                    "method_badge": method_badge or "OPTIMIZED",
+                    "name": name or "فرمول اولویت سفارشی",
+                    "method_badge": method_badge or "CUSTOM-PRIO",
+                    "order_mode": order_mode or "priority",
                     "min_samples": int(min_samples or 5),
                     "max_cap": int(max_cap) if max_cap else None,
                     "steps": steps or [],
@@ -489,7 +548,11 @@ class StorageManager:
 
         self._write_json_atomic(
             self.chains_file,
-            {"active_chain_id": cid, "chains": chains},
+            {
+                "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                "active_chain_id": cid,
+                "chains": chains,
+            },
         )
         return self.load_chains_state()
 

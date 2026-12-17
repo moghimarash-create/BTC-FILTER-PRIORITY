@@ -1,5 +1,14 @@
 import React, { useState } from 'react';
-import { CalendarDays, CheckCircle2, Clock, Eye, X, XCircle } from 'lucide-react';
+import {
+  CalendarDays,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Filter,
+  ShieldCheck,
+  XCircle,
+} from 'lucide-react';
 import { api } from '../api';
 import { AutoRunResponse, PriorityChain, WeeklyScheduleResponse } from '../types';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
@@ -13,7 +22,7 @@ interface Props {
   minSamples: number;
   activeChain: PriorityChain | null;
   data: WeeklyScheduleResponse | null;
-  onJumpToManualOrAuto: (date: string) => void;
+  onJumpToManualWithDay: (date: string) => void;
 }
 
 export const WeeklyScheduleTab: React.FC<Props> = ({
@@ -25,12 +34,21 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
   minSamples,
   activeChain,
   data,
-  onJumpToManualOrAuto,
+  onJumpToManualWithDay,
 }) => {
-  const [drilldown, setDrilldown] = useState<AutoRunResponse | null>(null);
+  const [expandedDate, setExpandedDate] = useState<string | null>(null);
+  const [drillCache, setDrillCache] = useState<Record<string, AutoRunResponse>>({});
   const [loadingDay, setLoadingDay] = useState<string | null>(null);
+  const [showMonthlyRollup, setShowMonthlyRollup] = useState<boolean>(false);
 
-  const handleInspectDayRows = async (dateStr: string) => {
+  const handleToggleDayInline = async (dateStr: string) => {
+    if (expandedDate === dateStr) {
+      setExpandedDate(null);
+      return;
+    }
+    setExpandedDate(dateStr);
+    if (drillCache[dateStr]) return;
+
     setLoadingDay(dateStr);
     try {
       const res = await api.runAutoNarrowing({
@@ -38,57 +56,65 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
         target_date: dateStr,
         include_today: false,
         min_samples: minSamples,
+        max_cap: activeChain?.max_cap ?? null,
+        order_mode: activeChain?.order_mode || 'priority',
         steps: activeChain?.steps,
         method_badge: activeChain?.method_badge,
       });
-      setDrilldown(res);
+      setDrillCache((prev) => ({ ...prev, [dateStr]: res }));
     } finally {
       setLoadingDay(null);
     }
   };
 
+  // Clear cached drilldown when chain or minSamples changes
+  React.useEffect(() => {
+    setDrillCache({});
+  }, [activeChain, minSamples]);
+
   const summary = data?.summary;
+  const monthly = data?.monthly_breakdown || [];
 
   return (
-    <div className="flex flex-col gap-4 mt-1">
-      {/* Top Summary & Window Controls */}
-      <div className="p-3.5 bg-white border border-[#E2E8F0] rounded-lg shadow-sm flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5 text-xs">
-          <div className="flex items-center gap-1.5 font-bold text-slate-800">
-            <CalendarDays className="h-4 w-4 text-blue-600" />
-            <span>گزارش هفته‌به‌هفته Walk-Forward (Date &lt; Target)</span>
+    <div className="flex flex-col gap-3">
+      {/* Top Weekly Breakdown Controls & Zero-Dropped-Days Audit Bar */}
+      <section className="p-3.5 bg-white border border-slate-200 rounded-xl shadow-xs flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex items-center gap-1.5 font-extrabold text-slate-900">
+            <CalendarDays className="h-4 w-4 text-sky-700" />
+            <span>کارنامه هفته‌به‌هفته و روزبه‌روز (Walk-Forward Date &lt; Target)</span>
           </div>
 
-          <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-bold text-[11px]">
-            پوشش روزها: ۱۰۰٪ (بدون حذف هیچ روزی)
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-300 font-extrabold text-[11px]">
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+            <span>پوشش ۱۰۰٪ روزهای هفته (۰ روز حذف‌شده)</span>
           </span>
 
           {summary && (
             <>
-              <span className="px-2.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold ltr-num">
-                برد کل: {summary.settled_wins}/{summary.settled_days} ({summary.overall_win_rate_pct}%)
+              <span className="px-2.5 py-0.5 rounded bg-slate-900 text-amber-300 font-mono font-extrabold">
+                {summary.settled_wins}/{summary.settled_days} WIN ({summary.overall_win_rate_pct}%)
               </span>
-              <span className="px-2.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 font-semibold">
-                هفته‌های بالای ۸۰٪:{' '}
-                <strong className="ltr-num text-emerald-700">
-                  {summary.weeks_80_plus} از {summary.settled_weeks_count}
-                </strong>
+
+              <span className="px-2.5 py-0.5 rounded bg-amber-50 text-amber-950 border border-amber-300 font-bold">
+                هفته‌های ≥۸۰٪:{' '}
+                <b className="font-mono text-emerald-700">
+                  {summary.weeks_80_plus}/{summary.settled_weeks_count}
+                </b>
+                {summary.weeks_90_plus !== undefined && (
+                  <span>
+                    {' '}
+                    · هفته‌های ≥۹۰٪: <b className="font-mono text-emerald-800">{summary.weeks_90_plus}</b>
+                  </span>
+                )}
               </span>
-              <span
-                className={`px-2.5 py-0.5 rounded font-bold ltr-num border ${
-                  summary.total_pnl_usd >= 0
-                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                    : 'bg-red-50 text-red-700 border-red-200'
-                }`}
-              >
-                برآیند دلاری: {summary.total_pnl_usd >= 0 ? '+' : ''}${summary.total_pnl_usd.toFixed(1)}
-              </span>
+
               {includePending52 && (
-                <span className="px-2.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
+                <span className="px-2.5 py-0.5 rounded bg-sky-50 text-sky-900 border border-sky-200 font-bold">
                   ۵۲ روز پیش‌رو:{' '}
-                  <strong className="ltr-num">
+                  <b className="font-mono">
                     {summary.pending_up} UP / {summary.pending_down} DOWN
-                  </strong>
+                  </b>
                 </span>
               )}
             </>
@@ -102,14 +128,16 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
               { id: '3m', label: '۳ ماه اخیر' },
               { id: '6m', label: '۶ ماه اخیر' },
               { id: '1y', label: '۱ سال اخیر' },
+              { id: 'all', label: 'کل تاریخچه' },
             ].map((w) => (
               <button
                 key={w.id}
+                id={`weekly-window-${w.id}`}
                 type="button"
                 onClick={() => onChangeWindowRange(w.id)}
-                className={`px-2.5 py-1 font-medium transition ${
+                className={`px-2.5 py-1 font-bold transition ${
                   windowRange === w.id
-                    ? 'bg-blue-600 text-white'
+                    ? 'bg-sky-700 text-white'
                     : 'bg-white text-slate-600 hover:bg-slate-50'
                 }`}
               >
@@ -118,19 +146,67 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
             ))}
           </div>
 
-          <label className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1">
+          {monthly.length > 1 && (
+            <button
+              type="button"
+              onClick={() => setShowMonthlyRollup((v) => !v)}
+              className="h-7 px-2.5 rounded-md border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-700"
+            >
+              {showMonthlyRollup ? 'بستن خلاصه ماهانه' : `خلاصه ماه‌به‌ماه (${monthly.length})`}
+            </button>
+          )}
+
+          <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1">
             <input
               type="checkbox"
               checked={includePending52}
               onChange={onTogglePending52}
-              className="accent-blue-600"
+              className="accent-sky-700"
             />
-            <span>نمایش ۵۲ روز پیش‌رو (تا 2027-02-26)</span>
+            <span>۵۲ روز PENDING آینده</span>
           </label>
         </div>
-      </div>
+      </section>
 
-      {/* Week-by-Week Cards */}
+      {/* Optional Month-by-Month Rollup Table */}
+      {showMonthlyRollup && monthly.length > 0 && (
+        <section className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-xs">
+          <table className="w-full text-xs font-mono" dir="ltr">
+            <thead className="bg-slate-100 border-b border-slate-200 text-slate-600 text-[10px] font-bold">
+              <tr>
+                <th className="px-3 py-2 text-left">MONTH</th>
+                <th className="px-3 py-2 text-center">TRADING DAYS</th>
+                <th className="px-3 py-2 text-center text-emerald-700">WIN</th>
+                <th className="px-3 py-2 text-center text-rose-600">LOSS</th>
+                <th className="px-3 py-2 text-center">WIN RATE %</th>
+                <th className="px-3 py-2 text-right">NET PNL ($)</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {monthly.map((m) => (
+                <tr key={m.month} className="hover:bg-slate-50">
+                  <td className="px-3 py-1.5 font-bold text-slate-900">{m.month}</td>
+                  <td className="px-3 py-1.5 text-center">{m.days} (100%)</td>
+                  <td className="px-3 py-1.5 text-center font-bold text-emerald-700">{m.wins}</td>
+                  <td className="px-3 py-1.5 text-center font-bold text-rose-600">{m.losses}</td>
+                  <td className="px-3 py-1.5 text-center font-extrabold text-slate-900">
+                    {m.win_rate_pct}%
+                  </td>
+                  <td
+                    className={`px-3 py-1.5 text-right font-bold ${
+                      m.pnl_usd >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                    }`}
+                  >
+                    {m.pnl_usd >= 0 ? '+' : ''}${m.pnl_usd.toFixed(1)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {/* Week-by-Week Cards with Click-to-Expand Inline Day Narrowing & Excel Rows */}
       <div className="space-y-3">
         {(data?.weeks || []).map((wk) => {
           const isPurePending = wk.settled_days === 0 && wk.pending_days > 0;
@@ -138,49 +214,52 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
           return (
             <div
               key={wk.week_monday}
-              className="bg-white border border-[#E2E8F0] rounded-lg shadow-sm overflow-hidden"
+              className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden"
             >
               {/* Week Header */}
               <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2.5">
-                  <span className="px-2 py-0.5 rounded bg-blue-600 text-white font-bold text-[11px]">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="px-2 py-0.5 rounded bg-slate-900 text-amber-300 font-bold text-[11px]">
                     هفته {wk.week_number}
                   </span>
-                  <span className="ltr-num font-semibold text-slate-700">
+                  <span dir="ltr" className="font-mono font-bold text-slate-800">
                     {wk.week_monday} → {wk.week_friday}
                   </span>
-                  <span className="text-slate-400 text-[11px]">
-                    ({wk.total_days} روز معاملاتی کامل)
+                  <span className="text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2 py-0.2 text-[10px] font-bold">
+                    {wk.total_days} از {wk.total_days} روز پوشش داده شده (بدون حذف)
                   </span>
                 </div>
 
                 <div className="flex items-center gap-2">
                   {isPurePending ? (
-                    <span className="px-2.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold text-[11px]">
+                    <span className="px-2.5 py-0.5 rounded bg-sky-100 text-sky-900 border border-sky-300 font-bold text-[11px]">
                       هفته پیش‌رو ({wk.pending_days} روز PENDING)
                     </span>
                   ) : (
                     <>
                       <span
-                        className={`px-2.5 py-0.5 rounded font-bold ltr-num ${
-                          (wr || 0) >= 80
-                            ? 'bg-emerald-100 text-emerald-800 ring-1 ring-emerald-300'
+                        className={`px-2.5 py-0.5 rounded font-mono font-extrabold ${
+                          (wr || 0) >= 90
+                            ? 'bg-emerald-600 text-white shadow-2xs'
+                            : (wr || 0) >= 80
+                            ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
                             : (wr || 0) >= 60
-                            ? 'bg-blue-50 text-blue-800 border border-blue-200'
-                            : 'bg-amber-50 text-amber-800 border border-amber-200'
+                            ? 'bg-sky-50 text-sky-900 border border-sky-200'
+                            : 'bg-amber-50 text-amber-900 border border-amber-200'
                         }`}
                       >
-                        {wk.wins} از {wk.settled_days} برد ({wr}%)
+                        {wk.wins}/{wk.settled_days} برد ({wr}%)
                       </span>
                       <span
-                        className={`ltr-num font-bold ${
-                          wk.pnl_usd >= 0 ? 'text-emerald-700' : 'text-red-600'
+                        dir="ltr"
+                        className={`font-mono font-extrabold ${
+                          wk.pnl_usd >= 0 ? 'text-emerald-700' : 'text-rose-600'
                         }`}
                       >
                         {wk.pnl_usd >= 0 ? '+' : ''}${wk.pnl_usd.toFixed(1)}
                       </span>
                       {wk.pending_days > 0 && (
-                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-semibold">
+                        <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-900 text-[11px] font-bold">
                           +{wk.pending_days} PENDING
                         </span>
                       )}
@@ -189,97 +268,231 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* Daily Rows inside Week */}
+              {/* Daily Rows inside Week (Click any row to expand exact Excel rows & narrowing path inline!) */}
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-right" dir="rtl">
-                  <thead className="bg-slate-50/60 border-b border-slate-100 text-slate-500 text-[10px] font-semibold">
+                  <thead className="bg-slate-50/70 border-b border-slate-100 text-slate-500 text-[10px] font-bold">
                     <tr>
-                      <th className="px-3 py-2">تاریخ</th>
-                      <th className="px-3 py-2">روز هفته</th>
-                      <th className="px-3 py-2">قیمت</th>
-                      <th className="px-3 py-2 text-center">سیگنال مدل</th>
-                      <th className="px-3 py-2 text-center">تسویه واقعی</th>
-                      <th className="px-3 py-2 text-center">نتیجه روز</th>
-                      <th className="px-3 py-2 text-center">همسایه‌های اکسل (UP/DN)</th>
-                      <th className="px-3 py-2">ستون‌های اعمال‌شده (Smart Narrowing)</th>
-                      <th className="px-3 py-2 text-center">ردیف‌های اکسل</th>
+                      <th className="px-3 py-2">تاریخ (کلیک = بازکردن ردیف‌های اکسل)</th>
+                      <th className="px-2.5 py-2">روز هفته</th>
+                      <th className="px-2.5 py-2">قیمت و تغییر</th>
+                      <th className="px-2.5 py-2 text-center">سیگنال اکسل</th>
+                      <th className="px-2.5 py-2 text-center">تسویه واقعی</th>
+                      <th className="px-2.5 py-2 text-center">نتیجه</th>
+                      <th className="px-2.5 py-2 text-center">زیرمجموعه اکسل (UP/DN)</th>
+                      <th className="px-3 py-2">مسیر باریک‌سازی اعمال‌شده</th>
+                      <th className="px-2.5 py-2 text-center">عملیات</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {wk.days.map((d) => (
-                      <tr key={d.date} className="hover:bg-slate-50/80">
-                        <td className="px-3 py-2 ltr-num font-bold text-slate-800 whitespace-nowrap">
-                          {d.date}
-                        </td>
-                        <td className="px-3 py-2 ltr-num text-[11px] text-slate-500 whitespace-nowrap">
-                          {d.day}
-                        </td>
-                        <td className="px-3 py-2 ltr-num text-slate-700 whitespace-nowrap">
-                          {formatPrice(d.price)}
-                          {d.price_change !== null && (
-                            <span
-                              className={`text-[10px] ml-1.5 font-semibold ${
-                                d.price_change >= 0 ? 'text-emerald-600' : 'text-red-600'
-                              }`}
+                    {wk.days.map((d) => {
+                      const isExpanded = expandedDate === d.date;
+                      const detail = drillCache[d.date];
+                      return (
+                        <React.Fragment key={d.date}>
+                          <tr
+                            onClick={() => handleToggleDayInline(d.date)}
+                            className={`cursor-pointer transition-colors ${
+                              isExpanded ? 'bg-amber-50/80' : 'hover:bg-sky-50/50'
+                            }`}
+                          >
+                            <td className="px-3 py-2 font-mono font-bold text-slate-900 whitespace-nowrap">
+                              <span className="inline-flex items-center gap-1">
+                                {isExpanded ? (
+                                  <ChevronUp className="h-3.5 w-3.5 text-sky-700" />
+                                ) : (
+                                  <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                                )}
+                                <span>{d.date}</span>
+                              </span>
+                            </td>
+                            <td className="px-2.5 py-2 text-[11px] text-slate-600 whitespace-nowrap">
+                              {d.day_persian || d.day}
+                            </td>
+                            <td className="px-2.5 py-2 font-mono text-slate-700 whitespace-nowrap" dir="ltr">
+                              {formatPrice(d.price)}
+                              {d.price_change !== null && (
+                                <span
+                                  className={`text-[10px] ml-1.5 font-bold ${
+                                    d.price_change >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                                  }`}
+                                >
+                                  ({d.price_change >= 0 ? '+' : ''}
+                                  {d.price_change}$)
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-2.5 py-2 text-center">
+                              <ResultBadge dir={d.predicted_dir} />
+                            </td>
+                            <td className="px-2.5 py-2 text-center">
+                              <ResultBadge dir={d.actual_dir} />
+                            </td>
+                            <td className="px-2.5 py-2 text-center">
+                              {d.outcome === 'WIN' && (
+                                <span className="inline-flex items-center gap-1 text-emerald-700 font-mono font-extrabold text-[11px]">
+                                  <CheckCircle2 className="h-3.5 w-3.5" /> WIN
+                                </span>
+                              )}
+                              {d.outcome === 'LOSS' && (
+                                <span className="inline-flex items-center gap-1 text-rose-600 font-mono font-extrabold text-[11px]">
+                                  <XCircle className="h-3.5 w-3.5" /> LOSS
+                                </span>
+                              )}
+                              {d.outcome === 'PENDING' && (
+                                <span className="inline-flex items-center gap-1 text-sky-700 font-mono font-bold text-[11px]">
+                                  <Clock className="h-3.5 w-3.5" /> PENDING
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-2.5 py-2 text-center font-mono whitespace-nowrap" dir="ltr">
+                              <b className="text-slate-900">{d.final_count}</b>{' '}
+                              <span className="text-[11px] text-slate-500">
+                                ({d.up_count}U/{d.down_count}D · {d.confidence_pct}%)
+                              </span>
+                            </td>
+                            <td
+                              dir="ltr"
+                              className="px-3 py-2 font-mono text-[11px] text-slate-600 max-w-xs truncate"
+                              title={d.applied_preview}
                             >
-                              ({d.price_change >= 0 ? '+' : ''}
-                              {d.price_change})
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-3 py-2 text-center">
-                          <ResultBadge dir={d.predicted_dir} />
-                        </td>
-                        <td className="px-3 py-2 text-center">
-                          <ResultBadge dir={d.actual_dir} />
-                        </td>
-                        <td className="px-3 py-2 text-center">
-                          {d.outcome === 'WIN' && (
-                            <span className="inline-flex items-center gap-1 text-emerald-700 font-bold text-[11px] ltr-num">
-                              <CheckCircle2 className="h-3.5 w-3.5" /> WIN
-                            </span>
-                          )}
-                          {d.outcome === 'LOSS' && (
-                            <span className="inline-flex items-center gap-1 text-red-600 font-bold text-[11px] ltr-num">
-                              <XCircle className="h-3.5 w-3.5" /> LOSS
-                            </span>
-                          )}
-                          {d.outcome === 'PENDING' && (
-                            <span className="inline-flex items-center gap-1 text-amber-700 font-semibold text-[11px] ltr-num">
-                              <Clock className="h-3.5 w-3.5" /> PENDING
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-3 py-2 text-center ltr-num whitespace-nowrap">
-                          <strong className="text-slate-800">{d.final_count}</strong>{' '}
-                          <span className="text-[11px] text-slate-500">
-                            ({d.up_count}U / {d.down_count}D · {d.confidence_pct}%)
-                          </span>
-                        </td>
-                        <td className="px-3 py-2 ltr-num text-[11px] text-slate-600 max-w-xs truncate">
-                          {d.applied_preview || '—'}
-                        </td>
-                        <td className="px-3 py-2 text-center whitespace-nowrap">
-                          <div className="flex items-center justify-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => handleInspectDayRows(d.date)}
-                              className="px-2 py-1 rounded border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-semibold inline-flex items-center gap-1"
+                              {d.applied_preview || '—'}
+                            </td>
+                            <td
+                              className="px-2.5 py-2 text-center whitespace-nowrap"
+                              onClick={(e) => e.stopPropagation()}
                             >
-                              <Eye className="h-3 w-3" />
-                              <span>{loadingDay === d.date ? '...' : `مشاهده (${d.final_count})`}</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onJumpToManualOrAuto(d.date)}
-                              className="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 text-[11px]"
-                            >
-                              اجرای خودکار
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                              <button
+                                type="button"
+                                onClick={() => onJumpToManualWithDay(d.date)}
+                                className="px-2 py-1 rounded border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-[11px] font-bold inline-flex items-center gap-1"
+                              >
+                                <Filter className="h-3 w-3" />
+                                <span>فیلتر دستی ★</span>
+                              </button>
+                            </td>
+                          </tr>
+
+                          {/* Inline Expanded Narrowing Steps & Exact Excel Rows for Day T */}
+                          {isExpanded && (
+                            <tr className="bg-slate-50/95">
+                              <td colSpan={9} className="p-3 border-b-2 border-amber-300 space-y-3">
+                                {loadingDay === d.date && !detail ? (
+                                  <div className="py-4 text-center text-xs text-slate-500">
+                                    در حال استخراج مسیر باریک‌سازی و ردیف‌های اکسل روز {d.date}...
+                                  </div>
+                                ) : detail ? (
+                                  <div className="space-y-2.5">
+                                    {/* Step pills summary */}
+                                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                      <span className="font-extrabold text-slate-800">
+                                        مسیر پله‌به‌پله اکسل ({d.date}):
+                                      </span>
+                                      {detail.steps.map((s) => (
+                                        <span
+                                          key={s.step}
+                                          dir="ltr"
+                                          className={`px-2 py-0.5 rounded border font-mono ${
+                                            s.status === 'APPLIED'
+                                              ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold'
+                                              : 'bg-white border-slate-200 text-slate-400 line-through'
+                                          }`}
+                                          title={s.status_label}
+                                        >
+                                          #{s.step} {s.excel_letter}:{s.name}={s.applied_value} (
+                                          {s.before_count}➔{s.after_count})
+                                        </span>
+                                      ))}
+                                      {detail.tie_broken_by && (
+                                        <span className="px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-950 font-bold">
+                                          {detail.tie_broken_by}
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    {/* Exact Filtered Excel Rows Mini-Grid */}
+                                    <div className="rounded-lg border border-slate-200 bg-white overflow-x-auto max-h-64">
+                                      <table className="w-full text-[11px] text-right" dir="rtl">
+                                        <thead className="bg-slate-100 border-b border-slate-200 font-mono text-[10px] text-slate-600 sticky top-0">
+                                          <tr>
+                                            <th className="px-2 py-1.5 text-center">#</th>
+                                            <th className="px-2 py-1.5">DATE</th>
+                                            <th className="px-2 py-1.5">DAY</th>
+                                            <th className="px-2 py-1.5">PRICE</th>
+                                            <th className="px-2 py-1.5">Δ USD</th>
+                                            <th className="px-2 py-1.5 text-center">RESULT</th>
+                                            <th className="px-2 py-1.5 text-center">PRIM-1..4</th>
+                                            <th className="px-2 py-1.5 text-center">FINAL-1..4</th>
+                                            <th className="px-2 py-1.5 text-center">GEO-FIG</th>
+                                            <th className="px-2 py-1.5 text-center">BCD</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                          {detail.final_rows.map((r) => (
+                                            <tr key={r.row_order} className="hover:bg-slate-50">
+                                              <td className="px-2 py-1 text-center font-mono text-slate-400">
+                                                {r.row_order}
+                                              </td>
+                                              <td className="px-2 py-1 font-mono font-bold text-slate-800">
+                                                {r.date}
+                                              </td>
+                                              <td className="px-2 py-1 font-mono text-slate-500">
+                                                {r.day}
+                                              </td>
+                                              <td className="px-2 py-1 font-mono">
+                                                {formatPrice(r.price)}
+                                              </td>
+                                              <td
+                                                dir="ltr"
+                                                className={`px-2 py-1 font-mono font-bold ${
+                                                  (r.price_change || 0) >= 0
+                                                    ? 'text-emerald-700'
+                                                    : 'text-rose-600'
+                                                }`}
+                                              >
+                                                {r.price_change !== null
+                                                  ? `${r.price_change >= 0 ? '+' : ''}${r.price_change.toFixed(1)}`
+                                                  : '—'}
+                                              </td>
+                                              <td className="px-2 py-1 text-center">
+                                                <ResultBadge dir={r.actual_dir} />
+                                              </td>
+                                              <td className="px-2 py-1 text-center whitespace-nowrap">
+                                                {r.prim.map((v, i) => (
+                                                  <span key={i} className="inline-block mx-0.5">
+                                                    <ElementCell value={v} />
+                                                  </span>
+                                                ))}
+                                              </td>
+                                              <td className="px-2 py-1 text-center whitespace-nowrap">
+                                                {r.final.map((v, i) => (
+                                                  <span key={i} className="inline-block mx-0.5">
+                                                    <ElementCell value={v} />
+                                                  </span>
+                                                ))}
+                                              </td>
+                                              <td className="px-2 py-1 text-center font-mono font-bold text-violet-700">
+                                                {r.geo_fig}
+                                              </td>
+                                              <td
+                                                dir="ltr"
+                                                className="px-2 py-1 text-center font-mono font-bold text-sky-800"
+                                              >
+                                                {r.cells?.BCD_Phase || '—'}
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  </div>
+                                ) : null}
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -287,127 +500,6 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
           );
         })}
       </div>
-
-      {/* Modal: Exact Filtered Excel Rows & Narrowing Steps for Inspected Day */}
-      {drilldown && (
-        <div
-          dir="rtl"
-          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
-        >
-          <div className="w-full max-w-5xl bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden max-h-[86vh] flex flex-col">
-            <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="font-bold text-slate-800">
-                  جزئیات باریک‌سازی و ردیف‌های اکسل فیلترشده برای روز:
-                </span>
-                <span className="ltr-num font-extrabold text-blue-700">
-                  {drilldown.target_date}
-                </span>
-                <ResultBadge dir={drilldown.predicted_dir} />
-                <span className="ltr-num text-slate-600">
-                  (UP {drilldown.up_count} / DOWN {drilldown.down_count} | {drilldown.final_count}{' '}
-                  ردیف نهایی)
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDrilldown(null)}
-                className="p-1 rounded hover:bg-slate-200 text-slate-500"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="p-4 overflow-y-auto space-y-4">
-              <div className="rounded border border-slate-200 overflow-hidden">
-                <table className="w-full text-xs" dir="rtl">
-                  <thead className="bg-slate-100 border-b border-slate-200 text-slate-500">
-                    <tr>
-                      <th className="px-2.5 py-1.5 text-right">مرحله</th>
-                      <th className="px-2.5 py-1.5 text-right">ستون</th>
-                      <th className="px-2.5 py-1.5 text-right">مقدار / بازه</th>
-                      <th className="px-2.5 py-1.5 text-center">قبل</th>
-                      <th className="px-2.5 py-1.5 text-center">بعد</th>
-                      <th className="px-2.5 py-1.5 text-center">وضعیت</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {drilldown.steps.map((s) => (
-                      <tr key={s.step}>
-                        <td className="px-2.5 py-1.5 ltr-num">{s.step}</td>
-                        <td className="px-2.5 py-1.5 ltr-num font-semibold">{s.name}</td>
-                        <td className="px-2.5 py-1.5 ltr-num text-blue-700">{s.applied_value}</td>
-                        <td className="px-2.5 py-1.5 text-center ltr-num">{s.before_count}</td>
-                        <td className="px-2.5 py-1.5 text-center ltr-num font-bold">
-                          {s.after_count}
-                        </td>
-                        <td className="px-2.5 py-1.5 text-center">
-                          <span
-                            className={
-                              s.status === 'APPLIED' ? 'text-emerald-600 font-semibold' : 'text-amber-600'
-                            }
-                          >
-                            {s.status_label}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="rounded border border-slate-200 overflow-x-auto">
-                <table className="w-full text-xs text-right" dir="rtl">
-                  <thead className="bg-slate-100 border-b border-slate-200 text-slate-500 ltr-num text-[10px]">
-                    <tr>
-                      <th className="px-2 py-1.5 text-center">#</th>
-                      <th className="px-2 py-1.5">DATE</th>
-                      <th className="px-2 py-1.5">DAY</th>
-                      <th className="px-2 py-1.5">PRICE</th>
-                      <th className="px-2 py-1.5 text-center">RESULT</th>
-                      <th className="px-2 py-1.5 text-center">PRIM-1..4</th>
-                      <th className="px-2 py-1.5 text-center">FINAL-1..4</th>
-                      <th className="px-2 py-1.5 text-center">GEO-FIG</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {drilldown.final_rows.map((r) => (
-                      <tr key={r.row_order}>
-                        <td className="px-2 py-1.5 text-center ltr-num text-slate-400">
-                          {r.row_order}
-                        </td>
-                        <td className="px-2 py-1.5 ltr-num font-medium">{r.date}</td>
-                        <td className="px-2 py-1.5 ltr-num text-slate-500">{r.day}</td>
-                        <td className="px-2 py-1.5 ltr-num">{formatPrice(r.price)}</td>
-                        <td className="px-2 py-1.5 text-center">
-                          <ResultBadge dir={r.actual_dir} />
-                        </td>
-                        <td className="px-2 py-1.5 text-center space-x-2 space-x-reverse">
-                          {r.prim.map((v, i) => (
-                            <span key={i} className="inline-block mx-1">
-                              <ElementCell value={v} />
-                            </span>
-                          ))}
-                        </td>
-                        <td className="px-2 py-1.5 text-center">
-                          {r.final.map((v, i) => (
-                            <span key={i} className="inline-block mx-1">
-                              <ElementCell value={v} />
-                            </span>
-                          ))}
-                        </td>
-                        <td className="px-2 py-1.5 text-center ltr-num text-violet-700 font-semibold">
-                          {r.geo_fig}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };
