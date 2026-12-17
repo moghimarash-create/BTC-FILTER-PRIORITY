@@ -1,0 +1,38 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    font-family: 'Vazirmatn', system-ui, -apple-system, sans-serif;
+    background-color: #070a10;
+    color: #f1f5f9;
+  }
+
+  /* Ensure numeric inputs & code chips always render cleanly LTR with tabular alignment */
+  .ltr-code {
+    direction: ltr;
+    unicode-bidi: isolate;
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Custom subtle scrollbars for dense 94-column grid and checkbox lists */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0c111b;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #25344f;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3b4f73;
+}

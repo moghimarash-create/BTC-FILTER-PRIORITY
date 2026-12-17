@@ -1,0 +1,287 @@
+"""Comprehensive Pytest suite for GOLD-FILTER-PRIORITY (94-Col 100% Database-Driven Engine)."""
+from __future__ import annotations
+
+import decimal
+import io
+import math
+import shutil
+from pathlib import Path
+
+import openpyxl
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.main import create_app
+from backend.safe_json import SafeJSONResponse, sanitize_for_json
+from backend.schema import (
+    COLUMNS_94,
+    clean_numeric_value,
+    index_to_excel_letter,
+    normalize_date_str,
+    resolve_column,
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture()
+def client(tmp_path: Path) -> TestClient:
+    data_dir = tmp_path / "app_data"
+    app = create_app(data_dir=data_dir)
+    return TestClient(app)
+
+
+def test_zero_external_coupling() -> None:
+    """Ensure zero code references or imports to ASTRO-FORMULA-UNIFIED or astro computation libs."""
+    for py_file in (PROJECT_ROOT / "backend").glob("*.py"):
+        content = py_file.read_text(encoding="utf-8")
+        assert "ASTRO-FORMULA-UNIFIED" not in content
+        assert "swisseph" not in content
+        assert "ephem" not in content
+
+
+def test_94_column_schema_exact_structure() -> None:
+    assert len(COLUMNS_94) == 94
+    assert index_to_excel_letter(1) == "A"
+    assert index_to_excel_letter(19) == "S"
+    assert index_to_excel_letter(26) == "Z"
+    assert index_to_excel_letter(27) == "AA"
+    assert index_to_excel_letter(50) == "AX"
+    assert index_to_excel_letter(93) == "CO"
+    assert index_to_excel_letter(94) == "CP"
+
+    assert resolve_column(4).name == "BLANK_D"
+    assert resolve_column(9).name == "BLANK_I"
+    assert resolve_column(14).name == "BLANK_N"
+    assert resolve_column("S").name == "GEO-FIG"
+    assert resolve_column("AX").name == "BCD_Phase"
+    assert resolve_column("DATE").index == 2
+    assert resolve_column("Date").index == 21
+    assert resolve_column("CO").name == "Actual_Dir"
+    assert resolve_column("CP").name == "Twin_Result"
+
+
+def test_numeric_and_date_normalizers() -> None:
+    assert clean_numeric_value("$2,650.75") == 2650.75
+    assert clean_numeric_value("+$18.40") == 18.4
+    assert clean_numeric_value("-6.218") == -6.218
+    assert clean_numeric_value("75.6%") == 75.6
+    assert clean_numeric_value("N/A") is None
+    assert clean_numeric_value("") is None
+
+    assert normalize_date_str("2026-12-16", "12/16/2026") == "2026-12-16"
+    assert normalize_date_str("", "1/9/2012") == "2012-01-09"
+
+
+def test_safe_json_response_nan_inf_protection() -> None:
+    payload = {
+        "nan_val": math.nan,
+        "pos_inf": math.inf,
+        "neg_inf": -math.inf,
+        "dec_nan": decimal.Decimal("NaN"),
+        "dec_ok": decimal.Decimal("19.85"),
+        "nested": [1.5, float("inf")],
+    }
+    cleaned = sanitize_for_json(payload)
+    assert cleaned["nan_val"] is None
+    assert cleaned["pos_inf"] is None
+    assert cleaned["neg_inf"] is None
+    assert cleaned["dec_nan"] is None
+    assert cleaned["dec_ok"] == 19.85
+    assert cleaned["nested"] == [1.5, None]
+
+    resp = SafeJSONResponse(content=payload)
+    assert b"NaN" not in resp.body
+    assert b"Infinity" not in resp.body
+
+
+def test_health_and_exact_gold_row_counts(client: TestClient) -> None:
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    ds = body["dataset"]
+    assert ds["columns_count"] == 94
+    assert ds["total_rows"] == 4704
+    assert ds["daily_rows"] == 3914
+    assert ds["weekly_monthly_rows"] == 790
+    assert ds["settled_rows"] == 3862
+    assert ds["up_rows"] == 2004
+    assert ds["down_rows"] == 1858
+    assert ds["pending_rows"] == 52
+    assert ds["min_date"] == "2012-01-09"
+    assert ds["max_date"] == "2027-02-26"
+    assert ds["last_settled_date"] == "2026-12-16"
+    assert ds["first_pending_date"] == "2026-12-17"
+
+
+def test_formatted_string_preservation_in_columns(client: TestClient) -> None:
+    res = client.get("/api/workbench/columns?target_date=2012-01-10&daily_only=true")
+    assert res.status_code == 200
+    cols = {c["col_key"]: c for c in res.json()["columns"]}
+
+    geo_opts = [o["value"] for o in cols["GEO-FIG"]["options"]]
+    assert "0000" in geo_opts
+    assert "0100" in geo_opts
+    assert "0011" in geo_opts
+
+    bcd_opts = [o["value"] for o in cols["BCD_Phase"]["options"]]
+    assert "+-+" in bcd_opts
+    assert "---" in bcd_opts
+
+    prim_opts = [o["value"] for o in cols["ELE-PRIM-2"]["options"]]
+    assert "8 AIR" in prim_opts
+
+
+def test_priority_funnel_kpis_and_walk_forward(client: TestClient) -> None:
+    filters = [
+        {"id": "s1", "col_key": "ELE-FINAL-4", "mode": "categorical", "values": ["2 EARTH"], "enabled": True, "negate": False},
+        {"id": "s2", "col_key": "Channel_C_Sign", "mode": "categorical", "values": ["-"], "enabled": True, "negate": False},
+        {"id": "s3", "col_key": "Hard_Soft_Regime", "mode": "categorical", "values": ["BALANCED"], "enabled": True, "negate": False},
+    ]
+    r_full = client.post(
+        "/api/workbench/query",
+        json={"filters": filters, "target_date": "2026-12-16", "walk_forward": False, "daily_only": True},
+    ).json()
+    assert r_full["ok"] is True
+    assert r_full["baseline"]["settled_count"] == 3862
+    assert len(r_full["funnel"]) == 3
+    # Funnel strictly narrows monotonically
+    n0 = r_full["baseline"]["settled_count"]
+    n1 = r_full["funnel"][0]["stats"]["settled_count"]
+    n2 = r_full["funnel"][1]["stats"]["settled_count"]
+    n3 = r_full["funnel"][2]["stats"]["settled_count"]
+    assert n0 >= n1 >= n2 >= n3
+    assert n3 == 27
+    assert r_full["kpis"]["full_history"]["up_count"] == 25
+    assert r_full["kpis"]["full_history"]["down_count"] == 2
+    assert r_full["kpis"]["full_history"]["win_rate_pct"] == 92.59
+    assert r_full["kpis"]["full_history"]["dominant_dir"] == "UP"
+
+    # Toggle step 3 OFF temporarily: final KPI should match step 2!
+    filters_s3_off = [filters[0], filters[1], {**filters[2], "enabled": False}]
+    r_off = client.post(
+        "/api/workbench/query",
+        json={"filters": filters_s3_off, "target_date": "2026-12-16", "walk_forward": False, "daily_only": True},
+    ).json()
+    assert r_off["kpis"]["full_history"]["settled_count"] == n2
+
+    # Walk-Forward strictly excludes rows >= 2020-01-01
+    r_wf = client.post(
+        "/api/workbench/query",
+        json={"filters": [], "target_date": "2020-01-01", "walk_forward": True, "daily_only": True},
+    ).json()
+    assert r_wf["baseline"]["settled_count"] < 3862
+    for row in r_wf["grid"]["rows"]:
+        if row["actual_dir"] != "PENDING":
+            assert row["norm_date"] <= "2020-01-01"
+
+
+def test_scanner_matches_workbench_exact_sql(client: TestClient) -> None:
+    scan_res = client.post(
+        "/api/scanner/scan",
+        json={
+            "target_date": "2026-12-16",
+            "min_win_rate": 80.0,
+            "min_samples": 15,
+            "max_combo_size": 3,
+            "walk_forward": True,
+            "daily_only": True,
+        },
+    ).json()
+    assert scan_res["ok"] is True
+    assert len(scan_res["rules"]) >= 1
+    top = scan_res["rules"][0]
+
+    # Verify top discovered rule produces 100% identical numbers when applied in workbench!
+    wb_res = client.post(
+        "/api/workbench/query",
+        json={
+            "filters": top["filters"],
+            "target_date": "2026-12-16",
+            "walk_forward": True,
+            "daily_only": True,
+        },
+    ).json()
+    fh = wb_res["kpis"]["full_history"]
+    assert fh["settled_count"] == top["settled_count"]
+    assert fh["up_count"] == top["up_count"]
+    assert fh["down_count"] == top["down_count"]
+    assert fh["win_rate_pct"] == top["win_rate_pct"]
+    assert fh["dominant_dir"] == top["dominant_dir"]
+    assert wb_res["target_audit"]["matches_active_filter"] is True
+
+
+def test_formula_bank_and_52_day_pending_radar(client: TestClient) -> None:
+    res = client.get("/api/formulas").json()
+    assert res["ok"] is True
+    assert res["radar_summary"]["total_pending_days"] == 52
+    assert res["radar_summary"]["date_from"] == "2026-12-17"
+    assert res["radar_summary"]["date_to"] == "2027-02-26"
+    assert res["radar_summary"]["active_signal_days"] >= 5
+
+    # Add a new custom formula and verify count increments
+    initial_len = len(res["formulas"])
+    add_res = client.post(
+        "/api/formulas",
+        json={
+            "name": "فرمول تست رمل 0100",
+            "description": "تست واحد",
+            "filters": [{"col_key": "GEO-FIG", "mode": "categorical", "values": ["0100"], "enabled": True, "negate": False}],
+        },
+    )
+    assert add_res.status_code == 200
+    after = client.get("/api/formulas").json()
+    assert len(after["formulas"]) == initial_len + 1
+
+
+def test_3sheet_xlsx_export_and_custom_profile_upload(client: TestClient) -> None:
+    exp_res = client.post(
+        "/api/export/xlsx",
+        json={
+            "filters": [{"col_key": "GEO-FIG", "mode": "categorical", "values": ["0100"], "enabled": True, "negate": False}],
+            "target_date": "2026-12-16",
+            "walk_forward": False,
+            "daily_only": True,
+        },
+    )
+    assert exp_res.status_code == 200
+    wb = openpyxl.load_workbook(io.BytesIO(exp_res.content), data_only=True)
+    assert wb.sheetnames == ["Summary_And_Funnel", "Filtered_Rows_94Cols", "Pending_52Days_Radar"]
+
+    ws2 = wb["Filtered_Rows_94Cols"]
+    assert ws2.max_column == 94
+    assert ws2.max_row > 10
+    # Verify leading zero in GEO-FIG (column 19 / S) is preserved verbatim as '0100'
+    geo_val = ws2.cell(row=2, column=19).value
+    assert geo_val == "0100"
+
+    # Now create a second profile (SILVER) and upload Filtered_Rows_94Cols workbook to it!
+    wb_upload = openpyxl.Workbook()
+    ws_up = wb_upload.active
+    ws_up.title = "SILVER_TAB"
+    for row in ws2.iter_rows(values_only=True):
+        ws_up.append(list(row))
+    upload_buf = io.BytesIO()
+    wb_upload.save(upload_buf)
+    upload_bytes = upload_buf.getvalue()
+
+    p_res = client.post(
+        "/api/profiles",
+        json={
+            "name": "SILVER (XAGUSD · 94 Cols)",
+            "symbol": "XAGUSD",
+            "spreadsheet_url": "1G83p-Ar9YnrrQmVcXiG_uQxvpM__hFg5CMoyzA44QHU",
+            "sheet_tab": "SILVER_TAB",
+            "auto_sync": False,
+        },
+    ).json()
+    assert p_res["ok"] is True
+    silver_id = p_res["profile"]["id"]
+
+    up_res = client.post(
+        f"/api/datasets/{silver_id}/upload",
+        files={"file": ("silver_sample.xlsx", upload_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    ).json()
+    assert up_res["ok"] is True
+    assert up_res["audit"]["total_rows"] == ws2.max_row - 1

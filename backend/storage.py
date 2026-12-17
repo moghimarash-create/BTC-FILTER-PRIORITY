@@ -1,0 +1,392 @@
+"""Persistent profile, dataset Parquet path, and Priority Formula Bank storage manager."""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SEEDS_DIR = PROJECT_ROOT / "seeds"
+
+
+def resolve_data_dir() -> Path:
+    """
+    Use DATA_DIR env var if set, else /app/data when running in container (/app writable),
+    else <PROJECT_ROOT>/data for local dev/pytest.
+    """
+    env_dir = os.environ.get("DATA_DIR", "").strip()
+    if env_dir:
+        p = Path(env_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    app_dir = Path("/app")
+    if app_dir.exists() and os.access(app_dir, os.W_OK):
+        p = app_dir / "data"
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    p = PROJECT_ROOT / "data"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+DEFAULT_GOLD_PROFILE: Dict[str, Any] = {
+    "id": "gold",
+    "name": "GOLD (XAUUSD · 94 Cols)",
+    "symbol": "XAUUSD",
+    "spreadsheet_url": "https://docs.google.com/spreadsheets/d/1G83p-Ar9YnrrQmVcXiG_uQxvpM__hFg5CMoyzA44QHU/edit?gid=192258515#gid=192258515",
+    "spreadsheet_id": "1G83p-Ar9YnrrQmVcXiG_uQxvpM__hFg5CMoyzA44QHU",
+    "sheet_tab": "GOLD_TAB3_MERGED_2012_2027",
+    "gid": "192258515",
+    "is_default": True,
+    "created_at": "2026-12-17T00:00:00+00:00",
+    "last_synced_at": "2026-12-17T05:30:00+00:00",
+    "last_sync_source": "seed_parquet",
+}
+
+
+# Authentic 80%+ - 100% Gold formulas discovered directly from GOLD_TAB3_MERGED_2012_2027 (3,862 settled rows)
+DEFAULT_SAVED_FORMULAS: List[Dict[str, Any]] = [
+    {
+        "id": "gold-prio-1",
+        "priority": 1,
+        "name": "اولویت ۱ · قفل نزولی ۱۰۰٪ هوا-خاک و ۲ سیاره برگشتی",
+        "description": "ELE-PRIM-2 = 5 AIR + ELE-PRIM-4 = 9 EARTH + Retro_Count = 2 (100% DOWN · 16/16)",
+        "enabled": True,
+        "expected_dir": "DOWN",
+        "filters": [
+            {"col_key": "ELE-PRIM-2", "mode": "categorical", "values": ["5 AIR"], "negate": False, "enabled": True},
+            {"col_key": "ELE-PRIM-4", "mode": "categorical", "values": ["9 EARTH"], "negate": False, "enabled": True},
+            {"col_key": "Retro_Count", "mode": "categorical", "values": ["2"], "negate": False, "enabled": True},
+        ],
+        "created_at": "2026-12-17T05:30:00+00:00",
+    },
+    {
+        "id": "gold-prio-2",
+        "priority": 2,
+        "name": "اولویت ۲ · جهش صعودی ۹۳.۸٪ آتش اولیه ۶ و زوایای سخت",
+        "description": "ELE-PRIM-1 = 6 FIRE + Hard_Soft_Regime = HARD_DOMINANT + Venus_Pol = - (93.75% UP)",
+        "enabled": True,
+        "expected_dir": "UP",
+        "filters": [
+            {"col_key": "ELE-PRIM-1", "mode": "categorical", "values": ["6 FIRE"], "negate": False, "enabled": True},
+            {"col_key": "Hard_Soft_Regime", "mode": "categorical", "values": ["HARD_DOMINANT"], "negate": False, "enabled": True},
+            {"col_key": "Venus_Pol", "mode": "categorical", "values": ["-"], "negate": False, "enabled": True},
+        ],
+        "created_at": "2026-12-17T05:30:00+00:00",
+    },
+    {
+        "id": "gold-prio-3",
+        "priority": 3,
+        "name": "اولویت ۳ · صعودی ۹۲.۶٪ خاک نهایی ۲ و کانال C منفی متعادل",
+        "description": "ELE-FINAL-4 = 2 EARTH + Channel_C_Sign = - + Hard_Soft_Regime = BALANCED (92.59% UP · N=27)",
+        "enabled": True,
+        "expected_dir": "UP",
+        "filters": [
+            {"col_key": "ELE-FINAL-4", "mode": "categorical", "values": ["2 EARTH"], "negate": False, "enabled": True},
+            {"col_key": "Channel_C_Sign", "mode": "categorical", "values": ["-"], "negate": False, "enabled": True},
+            {"col_key": "Hard_Soft_Regime", "mode": "categorical", "values": ["BALANCED"], "negate": False, "enabled": True},
+        ],
+        "created_at": "2026-12-17T05:30:00+00:00",
+    },
+    {
+        "id": "gold-prio-4",
+        "priority": 4,
+        "name": "اولویت ۴ · صعودی ۹۳.۸٪ سه‌شنبه متعادل با ۳ برگشتی",
+        "description": "Weekday = TUE + Fast5_Polarity = BALANCED + Retro_Count = 3 (93.75% UP)",
+        "enabled": True,
+        "expected_dir": "UP",
+        "filters": [
+            {"col_key": "Weekday", "mode": "categorical", "values": ["TUE"], "negate": False, "enabled": True},
+            {"col_key": "Fast5_Polarity", "mode": "categorical", "values": ["BALANCED"], "negate": False, "enabled": True},
+            {"col_key": "Retro_Count", "mode": "categorical", "values": ["3"], "negate": False, "enabled": True},
+        ],
+        "created_at": "2026-12-17T05:30:00+00:00",
+    },
+    {
+        "id": "gold-prio-5",
+        "priority": 5,
+        "name": "اولویت ۵ · صعودی ۹۳.۸٪ حاکم خاکی و قدرت نجومی EXTREME",
+        "description": "ELE-PRIM-4 = 5 EARTH + Ruler_Elem = Earth + Astro_Power_Tier = EXTREME (93.75% UP)",
+        "enabled": True,
+        "expected_dir": "UP",
+        "filters": [
+            {"col_key": "ELE-PRIM-4", "mode": "categorical", "values": ["5 EARTH"], "negate": False, "enabled": True},
+            {"col_key": "Ruler_Elem", "mode": "categorical", "values": ["Earth"], "negate": False, "enabled": True},
+            {"col_key": "Astro_Power_Tier", "mode": "categorical", "values": ["EXTREME"], "negate": False, "enabled": True},
+        ],
+        "created_at": "2026-12-17T05:30:00+00:00",
+    },
+    {
+        "id": "gold-prio-6",
+        "priority": 6,
+        "name": "اولویت ۶ · صعودی ۹۰.۰٪ پنج‌شنبه خاک ۳ و آتش دوم",
+        "description": "Weekday = THU + ELE-FINAL-4 = 3 EARTH + Dom_Elem_2 = Fire (90.0% UP · N=20)",
+        "enabled": True,
+        "expected_dir": "UP",
+        "filters": [
+            {"col_key": "Weekday", "mode": "categorical", "values": ["THU"], "negate": False, "enabled": True},
+            {"col_key": "ELE-FINAL-4", "mode": "categorical", "values": ["3 EARTH"], "negate": False, "enabled": True},
+            {"col_key": "Dom_Elem_2", "mode": "categorical", "values": ["Fire"], "negate": False, "enabled": True},
+        ],
+        "created_at": "2026-12-17T05:30:00+00:00",
+    },
+    {
+        "id": "gold-prio-7",
+        "priority": 7,
+        "name": "اولویت ۷ · نزولی ۹۰.۰٪ هم‌عنصر ۴ با ۵ سیاره سریع هوایی",
+        "description": "Same_Count = 4 + Hard_Soft_Regime = BALANCED + Fast5_Dom_Elem = Air (90.0% DOWN · N=20)",
+        "enabled": True,
+        "expected_dir": "DOWN",
+        "filters": [
+            {"col_key": "Same_Count", "mode": "categorical", "values": ["4"], "negate": False, "enabled": True},
+            {"col_key": "Hard_Soft_Regime", "mode": "categorical", "values": ["BALANCED"], "negate": False, "enabled": True},
+            {"col_key": "Fast5_Dom_Elem", "mode": "categorical", "values": ["Air"], "negate": False, "enabled": True},
+        ],
+        "created_at": "2026-12-17T05:30:00+00:00",
+    },
+    {
+        "id": "gold-prio-8",
+        "priority": 8,
+        "name": "اولویت ۸ · نزولی ۸۹.۵٪ خلأ آب و آتش با خاک اولیه ۹",
+        "description": "ELE-P-3 = 0 WATER + ELE-FINAL-1 = 0 FIRE + ELE-PRIM-4 = 9 EARTH (89.47% DOWN · N=19)",
+        "enabled": True,
+        "expected_dir": "DOWN",
+        "filters": [
+            {"col_key": "ELE-P-3", "mode": "categorical", "values": ["0 WATER"], "negate": False, "enabled": True},
+            {"col_key": "ELE-FINAL-1", "mode": "categorical", "values": ["0 FIRE"], "negate": False, "enabled": True},
+            {"col_key": "ELE-PRIM-4", "mode": "categorical", "values": ["9 EARTH"], "negate": False, "enabled": True},
+        ],
+        "created_at": "2026-12-17T05:30:00+00:00",
+    },
+]
+
+
+class StorageManager:
+    """Manages persistent JSON configs and Parquet dataset files under DATA_DIR (/app/data)."""
+
+    def __init__(self, data_dir: Optional[Path] = None) -> None:
+        self.data_dir = data_dir or resolve_data_dir()
+        self.datasets_dir = self.data_dir / "datasets"
+        self.profiles_file = self.data_dir / "profiles.json"
+        self.formulas_file = self.data_dir / "saved_formulas.json"
+        self.ensure_initialized()
+
+    def ensure_initialized(self) -> None:
+        self.datasets_dir.mkdir(parents=True, exist_ok=True)
+
+        # Seed gold.parquet from seeds/gold.parquet if missing on persistent volume
+        gold_parquet = self.parquet_path("gold")
+        seed_parquet = SEEDS_DIR / "gold.parquet"
+        if not gold_parquet.exists() and seed_parquet.exists():
+            shutil.copy2(seed_parquet, gold_parquet)
+
+        # Seed profiles.json
+        if not self.profiles_file.exists():
+            self._write_json_atomic(
+                self.profiles_file,
+                {
+                    "active_profile_id": "gold",
+                    "profiles": [DEFAULT_GOLD_PROFILE],
+                },
+            )
+
+        # Seed saved_formulas.json
+        if not self.formulas_file.exists():
+            seed_formulas_path = SEEDS_DIR / "saved_formulas.json"
+            if seed_formulas_path.exists():
+                shutil.copy2(seed_formulas_path, self.formulas_file)
+            else:
+                self._write_json_atomic(self.formulas_file, DEFAULT_SAVED_FORMULAS)
+
+    @staticmethod
+    def _write_json_atomic(target: Path, data: Any) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, target)
+
+    def parquet_path(self, profile_id: str) -> Path:
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", profile_id.strip().lower())
+        return self.datasets_dir / f"{safe_id}.parquet"
+
+    # ---- Profiles ----
+    def load_profiles_state(self) -> Dict[str, Any]:
+        self.ensure_initialized()
+        with open(self.profiles_file, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        profiles = state.get("profiles") or [DEFAULT_GOLD_PROFILE]
+        active_id = state.get("active_profile_id") or profiles[0]["id"]
+        if not any(p["id"] == active_id for p in profiles):
+            active_id = profiles[0]["id"]
+        for p in profiles:
+            p["has_parquet"] = self.parquet_path(p["id"]).exists()
+        return {"active_profile_id": active_id, "profiles": profiles}
+
+    def get_profile(self, profile_id: Optional[str] = None) -> Dict[str, Any]:
+        state = self.load_profiles_state()
+        pid = profile_id or state["active_profile_id"]
+        for p in state["profiles"]:
+            if p["id"] == pid:
+                return p
+        raise KeyError(f"پروفایل داده '{pid}' یافت نشد.")
+
+    def set_active_profile(self, profile_id: str) -> Dict[str, Any]:
+        state = self.load_profiles_state()
+        if not any(p["id"] == profile_id for p in state["profiles"]):
+            raise KeyError(f"پروفایل داده '{profile_id}' وجود ندارد.")
+        state["active_profile_id"] = profile_id
+        self._write_json_atomic(self.profiles_file, state)
+        return self.load_profiles_state()
+
+    def upsert_profile(
+        self,
+        name: str,
+        spreadsheet_url: str,
+        sheet_tab: str,
+        profile_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+        gid: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from .ingestion import parse_spreadsheet_id_and_gid
+
+        spreadsheet_id, resolved_gid = parse_spreadsheet_id_and_gid(spreadsheet_url, gid)
+        state = self.load_profiles_state()
+        profiles = state["profiles"]
+
+        if profile_id:
+            slug = re.sub(r"[^a-zA-Z0-9_-]", "_", profile_id.strip().lower())
+        else:
+            base = re.sub(r"[^a-zA-Z0-9]+", "_", (symbol or name).strip().lower()).strip("_") or "dataset"
+            slug = base
+            counter = 2
+            while any(p["id"] == slug for p in profiles):
+                slug = f"{base}_{counter}"
+                counter += 1
+
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        existing = next((p for p in profiles if p["id"] == slug), None)
+        if existing:
+            existing["name"] = name.strip()
+            existing["symbol"] = (symbol or existing.get("symbol") or slug.upper()).strip()
+            existing["spreadsheet_url"] = spreadsheet_url.strip()
+            existing["spreadsheet_id"] = spreadsheet_id
+            existing["sheet_tab"] = sheet_tab.strip()
+            existing["gid"] = resolved_gid
+        else:
+            existing = {
+                "id": slug,
+                "name": name.strip(),
+                "symbol": (symbol or slug.upper()).strip(),
+                "spreadsheet_url": spreadsheet_url.strip(),
+                "spreadsheet_id": spreadsheet_id,
+                "sheet_tab": sheet_tab.strip(),
+                "gid": resolved_gid,
+                "is_default": False,
+                "created_at": now_iso,
+                "last_synced_at": None,
+                "last_sync_source": None,
+            }
+            profiles.append(existing)
+
+        state["active_profile_id"] = slug
+        self._write_json_atomic(self.profiles_file, state)
+        existing["has_parquet"] = self.parquet_path(slug).exists()
+        return existing
+
+    def update_profile_sync_meta(self, profile_id: str, source: str) -> None:
+        state = self.load_profiles_state()
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        for p in state["profiles"]:
+            if p["id"] == profile_id:
+                p["last_synced_at"] = now_iso
+                p["last_sync_source"] = source
+                break
+        self._write_json_atomic(self.profiles_file, state)
+
+    def delete_profile(self, profile_id: str) -> Dict[str, Any]:
+        if profile_id == "gold":
+            raise ValueError("پروفایل پیش‌فرض GOLD قابل حذف نیست.")
+        state = self.load_profiles_state()
+        state["profiles"] = [p for p in state["profiles"] if p["id"] != profile_id]
+        if state["active_profile_id"] == profile_id:
+            state["active_profile_id"] = "gold"
+        self._write_json_atomic(self.profiles_file, state)
+        pq_path = self.parquet_path(profile_id)
+        if pq_path.exists():
+            pq_path.unlink()
+        return self.load_profiles_state()
+
+    # ---- Priority Formula Bank ----
+    def load_formulas(self) -> List[Dict[str, Any]]:
+        self.ensure_initialized()
+        with open(self.formulas_file, "r", encoding="utf-8") as f:
+            items = json.load(f)
+        items.sort(key=lambda x: int(x.get("priority", 999)))
+        for idx, item in enumerate(items, start=1):
+            item["priority"] = idx
+        return items
+
+    def save_formulas(self, formulas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        for idx, item in enumerate(formulas, start=1):
+            item["priority"] = idx
+        self._write_json_atomic(self.formulas_file, formulas)
+        return formulas
+
+    def add_formula(
+        self,
+        name: str,
+        filters: List[Dict[str, Any]],
+        description: str = "",
+        expected_dir: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        formulas = self.load_formulas()
+        new_item = {
+            "id": f"formula-{uuid.uuid4().hex[:8]}",
+            "priority": len(formulas) + 1,
+            "name": name.strip() or f"فرمول اولویت {len(formulas) + 1}",
+            "description": description.strip(),
+            "enabled": True,
+            "expected_dir": expected_dir,
+            "filters": filters,
+            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        formulas.append(new_item)
+        self.save_formulas(formulas)
+        return new_item
+
+    def update_formula(self, formula_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
+        formulas = self.load_formulas()
+        target = next((f for f in formulas if f["id"] == formula_id), None)
+        if not target:
+            raise KeyError(f"فرمول '{formula_id}' یافت نشد.")
+        for k in ("name", "description", "enabled", "expected_dir", "filters"):
+            if k in patch and patch[k] is not None:
+                target[k] = patch[k]
+        self.save_formulas(formulas)
+        return target
+
+    def delete_formula(self, formula_id: str) -> List[Dict[str, Any]]:
+        formulas = [f for f in self.load_formulas() if f["id"] != formula_id]
+        return self.save_formulas(formulas)
+
+    def reorder_formulas(self, ordered_ids: List[str]) -> List[Dict[str, Any]]:
+        formulas = self.load_formulas()
+        by_id = {f["id"]: f for f in formulas}
+        reordered: List[Dict[str, Any]] = []
+        for fid in ordered_ids:
+            if fid in by_id:
+                reordered.append(by_id.pop(fid))
+        for remaining in formulas:
+            if remaining["id"] in by_id:
+                reordered.append(remaining)
+        return self.save_formulas(reordered)
+
+    def reset_default_formulas(self) -> List[Dict[str, Any]]:
+        import copy
+        return self.save_formulas(copy.deepcopy(DEFAULT_SAVED_FORMULAS))
