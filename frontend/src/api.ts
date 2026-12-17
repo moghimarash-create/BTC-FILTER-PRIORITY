@@ -1,11 +1,14 @@
 import {
-  ColumnMeta,
+  AutoRunResponse,
+  ChainStep,
+  ColumnSchemaItem,
   DatasetAudit,
   DatasetProfile,
-  FilterStep,
-  FormulasAndRadarResponse,
-  ScannerRule,
-  WorkbenchQueryResponse,
+  ManualDayResponse,
+  ManualFilterInput,
+  OptimizerResponse,
+  PriorityChain,
+  WeeklyScheduleResponse,
 } from './types';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -25,6 +28,14 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getSchema(): Promise<{
+    ok: boolean;
+    columns_count: number;
+    columns: ColumnSchemaItem[];
+  }> {
+    return requestJson('/api/schema');
+  },
+
   getProfiles(): Promise<{
     ok: boolean;
     active_profile_id: string;
@@ -52,7 +63,6 @@ export const api = {
     symbol?: string;
     spreadsheet_url: string;
     sheet_tab: string;
-    gid?: string;
     auto_sync?: boolean;
   }): Promise<{
     ok: boolean;
@@ -102,124 +112,91 @@ export const api = {
     });
   },
 
-  getWorkbenchColumns(params: {
-    profile_id: string;
-    target_date?: string;
-    daily_only: boolean;
+  getPriorityChains(): Promise<{
+    ok: boolean;
+    core_3x3_columns: string[];
+    active_chain_id: string;
+    active_chain: PriorityChain;
+    chains: PriorityChain[];
+  }> {
+    return requestJson('/api/priority-chains');
+  },
+
+  savePriorityChain(payload: {
+    chain_id?: string;
+    name?: string;
+    method_badge?: string;
+    min_samples?: number;
+    max_cap?: number | null;
+    steps?: ChainStep[];
+    reset_defaults?: boolean;
   }): Promise<{
     ok: boolean;
-    profile: DatasetProfile;
-    key_grid_columns: string[];
-    columns: ColumnMeta[];
-    query_ms: number;
+    active_chain_id: string;
+    active_chain: PriorityChain;
+    chains: PriorityChain[];
   }> {
-    const q = new URLSearchParams({
-      profile_id: params.profile_id,
-      daily_only: String(params.daily_only),
-    });
-    if (params.target_date) q.set('target_date', params.target_date);
-    return requestJson(`/api/workbench/columns?${q.toString()}`);
-  },
-
-  queryWorkbench(payload: {
-    profile_id: string;
-    filters: FilterStep[];
-    target_date?: string;
-    walk_forward: boolean;
-    daily_only: boolean;
-    include_pending_in_grid: boolean;
-    page: number;
-    page_size: number;
-    sort_by: string;
-    sort_dir: 'ASC' | 'DESC';
-    search_text: string;
-    full_columns: boolean;
-  }): Promise<WorkbenchQueryResponse> {
-    const encoded = encodeURIComponent(JSON.stringify(payload));
-    return requestJson(`/api/workbench/query?q=${encoded}`);
-  },
-
-  scanRules(payload: {
-    profile_id: string;
-    target_date: string;
-    min_win_rate: number;
-    min_samples: number;
-    max_combo_size: number;
-    walk_forward: boolean;
-    daily_only: boolean;
-    direction_filter: string;
-    limit?: number;
-  }): Promise<{
-    ok: boolean;
-    target_date: string;
-    candidate_features_count: number;
-    total_matching_rules: number;
-    rules: ScannerRule[];
-    query_ms: number;
-  }> {
-    const encoded = encodeURIComponent(JSON.stringify(payload));
-    return requestJson(`/api/scanner/scan?q=${encoded}`);
-  },
-
-  getFormulasAndRadar(params: {
-    profile_id: string;
-    walk_forward: boolean;
-    target_date?: string;
-    daily_only: boolean;
-  }): Promise<FormulasAndRadarResponse> {
-    const q = new URLSearchParams({
-      profile_id: params.profile_id,
-      walk_forward: String(params.walk_forward),
-      daily_only: String(params.daily_only),
-    });
-    if (params.target_date) q.set('target_date', params.target_date);
-    return requestJson(`/api/formulas?${q.toString()}`);
-  },
-
-  createFormula(payload: {
-    name: string;
-    description?: string;
-    expected_dir?: string;
-    filters: FilterStep[];
-  }): Promise<{ ok: boolean }> {
-    return requestJson('/api/formulas', {
+    return requestJson('/api/priority-chains', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
-  updateFormula(
-    id: string,
-    patch: { enabled?: boolean; name?: string; description?: string }
-  ): Promise<{ ok: boolean }> {
-    return requestJson(`/api/formulas/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(patch),
-    });
+  queryManualDay(payload: {
+    profile_id: string;
+    target_date?: string;
+    day_filter: string;
+    include_today: boolean;
+    filters: ManualFilterInput[];
+    date_search: string;
+    page: number;
+    page_size: number;
+    full_columns: boolean;
+    extra_dropdown_cols: string[];
+  }): Promise<ManualDayResponse> {
+    const encoded = encodeURIComponent(JSON.stringify(payload));
+    return requestJson(`/api/manual/query?q=${encoded}`);
   },
 
-  deleteFormula(id: string): Promise<{ ok: boolean }> {
-    return requestJson(`/api/formulas/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
+  runAutoNarrowing(payload: {
+    profile_id: string;
+    target_date?: string;
+    include_today: boolean;
+    min_samples?: number;
+    max_cap?: number | null;
+    method_badge?: string;
+    steps?: ChainStep[];
+  }): Promise<AutoRunResponse> {
+    const encoded = encodeURIComponent(JSON.stringify(payload));
+    return requestJson(`/api/auto/run?q=${encoded}`);
   },
 
-  reorderFormulas(ordered_ids: string[]): Promise<{ ok: boolean }> {
-    return requestJson('/api/formulas/reorder', {
-      method: 'PUT',
-      body: JSON.stringify({ ordered_ids }),
-    });
+  getWeeklySchedule(payload: {
+    profile_id: string;
+    window: string;
+    min_samples?: number;
+    max_cap?: number | null;
+    include_pending_52: boolean;
+    steps?: ChainStep[];
+  }): Promise<WeeklyScheduleResponse> {
+    const encoded = encodeURIComponent(JSON.stringify(payload));
+    return requestJson(`/api/weekly/schedule?q=${encoded}`);
   },
 
-  resetDefaultFormulas(): Promise<{ ok: boolean }> {
-    return requestJson('/api/formulas/reset-defaults', {
-      method: 'POST',
-    });
+  runPriorityOptimizer(payload: {
+    profile_id: string;
+    min_samples: number;
+    max_steps: number;
+    require_day_first: boolean;
+    target_window: string;
+  }): Promise<OptimizerResponse> {
+    const encoded = encodeURIComponent(JSON.stringify(payload));
+    return requestJson(`/api/optimizer/optimize?q=${encoded}`);
   },
 
   async downloadXlsx(payload: {
     profile_id: string;
-    filters: FilterStep[];
+    filters: ManualFilterInput[];
     target_date?: string;
     walk_forward: boolean;
     daily_only: boolean;

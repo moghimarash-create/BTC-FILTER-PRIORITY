@@ -77,20 +77,20 @@ _RAW_SPECS = [
     (2, "DATE_B", "DATE", "تاریخ خام شیت اول", 1, 1, "date", False, False, False, None),
     (3, "DAILY PRIC", "DAILY PRIC", "تغییر قیمت روزانه (شیت ۱)", 1, 1, "numeric", True, True, False, None),
     (4, "BLANK_D", "BLANK_D", "جداکننده خالی D", 1, 1, "blank", False, False, False, None),
-    (5, "ELE-P-1", "ELE-P-1", "عنصر P-1 (آتش)", 1, 1, "categorical", False, False, True, None),
-    (6, "ELE-P-2", "ELE-P-2", "عنصر P-2 (هوا)", 1, 1, "categorical", False, False, True, None),
-    (7, "ELE-P-3", "ELE-P-3", "عنصر P-3 (آب)", 1, 1, "categorical", False, False, True, None),
-    (8, "ELE-P-4", "ELE-P-4", "عنصر P-4 (خاک)", 1, 1, "categorical", False, False, True, None),
+    (5, "ELE-P-1", "ELE-P-1", "عنصر P-1 (آتش)", 1, 1, "discrete_numeric", True, False, True, None),
+    (6, "ELE-P-2", "ELE-P-2", "عنصر P-2 (هوا)", 1, 1, "discrete_numeric", True, False, True, None),
+    (7, "ELE-P-3", "ELE-P-3", "عنصر P-3 (آب)", 1, 1, "discrete_numeric", True, False, True, None),
+    (8, "ELE-P-4", "ELE-P-4", "عنصر P-4 (خاک)", 1, 1, "discrete_numeric", True, False, True, None),
     (9, "BLANK_I", "BLANK_I", "جداکننده خالی I", 1, 1, "blank", False, False, False, None),
-    (10, "ELE-FINAL-1", "ELE-FINAL-1", "عنصر نهایی ۱ (آتش)", 1, 1, "categorical", False, False, True, None),
-    (11, "ELE-FINAL-2", "ELE-FINAL-2", "عنصر نهایی ۲ (هوا)", 1, 1, "categorical", False, False, True, None),
-    (12, "ELE-FINAL-3", "ELE-FINAL-3", "عنصر نهایی ۳ (آب)", 1, 1, "categorical", False, False, True, None),
-    (13, "ELE-FINAL-4", "ELE-FINAL-4", "عنصر نهایی ۴ (خاک)", 1, 1, "categorical", False, False, True, None),
+    (10, "ELE-FINAL-1", "ELE-FINAL-1", "عنصر نهایی ۱ (آتش)", 1, 1, "discrete_numeric", True, False, True, None),
+    (11, "ELE-FINAL-2", "ELE-FINAL-2", "عنصر نهایی ۲ (هوا)", 1, 1, "discrete_numeric", True, False, True, None),
+    (12, "ELE-FINAL-3", "ELE-FINAL-3", "عنصر نهایی ۳ (آب)", 1, 1, "discrete_numeric", True, False, True, None),
+    (13, "ELE-FINAL-4", "ELE-FINAL-4", "عنصر نهایی ۴ (خاک)", 1, 1, "discrete_numeric", True, False, True, None),
     (14, "BLANK_N", "BLANK_N", "جداکننده خالی N", 1, 1, "blank", False, False, False, None),
-    (15, "ELE-PRIM-1", "ELE-PRIM-1", "عنصر اولیه ۱ (آتش)", 1, 1, "categorical", False, False, True, None),
-    (16, "ELE-PRIM-2", "ELE-PRIM-2", "عنصر اولیه ۲ (هوا)", 1, 1, "categorical", False, False, True, None),
-    (17, "ELE-PRIM-3", "ELE-PRIM-3", "عنصر اولیه ۳ (آب)", 1, 1, "categorical", False, False, True, None),
-    (18, "ELE-PRIM-4", "ELE-PRIM-4", "عنصر اولیه ۴ (خاک)", 1, 1, "categorical", False, False, True, None),
+    (15, "ELE-PRIM-1", "ELE-PRIM-1", "عنصر اولیه ۱ (آتش)", 1, 1, "discrete_numeric", True, False, True, None),
+    (16, "ELE-PRIM-2", "ELE-PRIM-2", "عنصر اولیه ۲ (هوا)", 1, 1, "discrete_numeric", True, False, True, None),
+    (17, "ELE-PRIM-3", "ELE-PRIM-3", "عنصر اولیه ۳ (آب)", 1, 1, "discrete_numeric", True, False, True, None),
+    (18, "ELE-PRIM-4", "ELE-PRIM-4", "عنصر اولیه ۴ (خاک)", 1, 1, "discrete_numeric", True, False, True, None),
     (19, "GEO-FIG", "GEO-FIG", "کد ۴رقمی شکل رمل", 1, 1, "categorical", False, False, True, None),
 
     # Group 2: T..AB (20..28)
@@ -227,29 +227,57 @@ for _c in COLUMNS_94:
     BY_KEY[_c.str_col] = _c
     BY_KEY[f"col_{_c.index}"] = _c
 
+# Short aliases matching GOLD-FORMULA-PRIORITY reference labels
+for _short, _canonical in [
+    ("PRIM-1", "ELE-PRIM-1"),
+    ("PRIM-2", "ELE-PRIM-2"),
+    ("PRIM-3", "ELE-PRIM-3"),
+    ("PRIM-4", "ELE-PRIM-4"),
+    ("FINAL-1", "ELE-FINAL-1"),
+    ("FINAL-2", "ELE-FINAL-2"),
+    ("FINAL-3", "ELE-FINAL-3"),
+    ("FINAL-4", "ELE-FINAL-4"),
+]:
+    BY_KEY[_short] = BY_KEY[_canonical]
+
+CORE_3X3_COLUMNS: List[str] = [
+    "ELE-PRIM-1",
+    "ELE-PRIM-2",
+    "ELE-PRIM-3",
+    "ELE-PRIM-4",
+    "ELE-FINAL-1",
+    "ELE-FINAL-2",
+    "ELE-FINAL-3",
+    "ELE-FINAL-4",
+    "GEO-FIG",
+]
+
 # Default key columns shown in compact Excel Grid mode before switching to "All 94 Columns"
 KEY_GRID_COLUMNS: List[str] = [
-    "DAY",
+    "DATE_B",
     "Date",
+    "DAY",
     "Weekday",
-    "GEO-FIG",
-    "Day_Ruler",
-    "Hour17_Ruler",
-    "Ruler_Sync",
-    "Elem_Pair",
-    "Polarity_Lock",
-    "BCD_Phase",
-    "Spread_Regime",
-    "Interaction_Regime",
-    "Hard_Soft_Regime",
-    "Fast_Outer_Sync",
-    "Retro_Count",
-    "Astro_Power_Tier",
-    "Open_Price",
     "Close_Price",
+    "Open_Price",
     "Price_Change",
     "Return_Pct",
     "Actual_Dir",
+    "ELE-PRIM-1",
+    "ELE-PRIM-2",
+    "ELE-PRIM-3",
+    "ELE-PRIM-4",
+    "ELE-FINAL-1",
+    "ELE-FINAL-2",
+    "ELE-FINAL-3",
+    "ELE-FINAL-4",
+    "GEO-FIG",
+    "BCD_Phase",
+    "Elem_Pair",
+    "Polarity_Lock",
+    "Spread_C_vs_B",
+    "Harmony_Ratio",
+    "Astro_Power_Pct",
 ]
 
 
@@ -264,10 +292,11 @@ def resolve_column(identifier: str | int) -> ColumnSpec:
         return BY_KEY[ident]
     if ident.isdigit() and int(ident) in BY_INDEX:
         return BY_INDEX[int(ident)]
-    # Case-insensitive fallback except 'date' which prefers primary Date (col 21)
     ident_upper = ident.upper()
     if ident_upper == "DATE":
         return BY_INDEX[21]
+    if ident_upper in BY_KEY:
+        return BY_KEY[ident_upper]
     for c in COLUMNS_94:
         if c.col_key.upper() == ident_upper or c.name.upper() == ident_upper or c.excel_letter == ident_upper:
             return c
@@ -275,20 +304,20 @@ def resolve_column(identifier: str | int) -> ColumnSpec:
 
 
 _CLEAN_NUM_RE = re.compile(r"[\$,%\s\u200c\u00a0]")
+_ELEM_WORD_RE = re.compile(r"\b(?:FIRE|AIR|WATER|EARTH)\b", re.IGNORECASE)
 
 
 def clean_numeric_value(raw: Optional[str]) -> Optional[float]:
-    """Parse formatted string into clean float (stripping $, commas, +, %) or None if non-numeric."""
+    """Parse formatted string into clean float (stripping $, commas, +, %, FIRE/AIR/WATER/EARTH) or None."""
     if raw is None:
         return None
     s = str(raw).strip()
     if not s or s.upper() in ("N/A", "NA", "NULL", "NONE", "-", "—", "#N/A", "#VALUE!", "PENDING"):
         return None
-    # Handle accounting parentheses e.g. ($12.30) -> -12.30
     if s.startswith("(") and s.endswith(")"):
         s = "-" + s[1:-1]
-    # Replace Unicode minus sign with ASCII hyphen
     s = s.replace("−", "-").replace("–", "-")
+    s = _ELEM_WORD_RE.sub("", s)
     s = _CLEAN_NUM_RE.sub("", s)
     if s.startswith("+"):
         s = s[1:]

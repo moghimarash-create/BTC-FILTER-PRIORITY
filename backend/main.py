@@ -23,7 +23,8 @@ from .ingestion import (
     rows_to_parquet,
 )
 from .safe_json import SafeJSONResponse
-from .schema import COLUMNS_94, DRAWER_TITLES, GROUP_TITLES, KEY_GRID_COLUMNS
+from .schema import COLUMNS_94, CORE_3X3_COLUMNS, DRAWER_TITLES, GROUP_TITLES, KEY_GRID_COLUMNS
+from .smart_narrowing import SmartNarrowingEngine
 from .storage import StorageManager
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -34,12 +35,71 @@ FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 class FilterStepModel(BaseModel):
     id: Optional[str] = None
     col_key: str
-    mode: str = "categorical"  # 'categorical' | 'range'
+    mode: str = "categorical"  # 'categorical' | 'range' | 'exact'
     values: List[str] = Field(default_factory=list)
     min: Optional[float | str] = None
     max: Optional[float | str] = None
+    tolerance: Optional[float | str] = None
     negate: bool = False
     enabled: bool = True
+
+
+class ChainStepModel(BaseModel):
+    col_key: str
+    mode: str = "exact"
+    tolerance: float = 0.0
+    enabled: bool = True
+    label: Optional[str] = None
+
+
+class ChainSaveRequest(BaseModel):
+    chain_id: Optional[str] = None
+    name: Optional[str] = None
+    method_badge: Optional[str] = None
+    min_samples: Optional[int] = None
+    max_cap: Optional[int] = None
+    steps: Optional[List[ChainStepModel]] = None
+    reset_defaults: bool = False
+
+
+class ManualDayQueryRequest(BaseModel):
+    profile_id: Optional[str] = None
+    target_date: Optional[str] = None
+    day_filter: str = "TARGET_DAY"
+    include_today: bool = True
+    filters: List[FilterStepModel] = Field(default_factory=list)
+    date_search: str = ""
+    page: int = 1
+    page_size: int = 20
+    full_columns: bool = False
+    extra_dropdown_cols: List[str] = Field(default_factory=list)
+
+
+class AutoRunRequest(BaseModel):
+    profile_id: Optional[str] = None
+    target_date: Optional[str] = None
+    include_today: bool = False
+    min_samples: Optional[int] = None
+    max_cap: Optional[int] = None
+    method_badge: Optional[str] = None
+    steps: Optional[List[ChainStepModel]] = None
+
+
+class WeeklyScheduleRequest(BaseModel):
+    profile_id: Optional[str] = None
+    window: str = "1m"
+    min_samples: Optional[int] = None
+    max_cap: Optional[int] = None
+    include_pending_52: bool = True
+    steps: Optional[List[ChainStepModel]] = None
+
+
+class OptimizerRequest(BaseModel):
+    profile_id: Optional[str] = None
+    min_samples: int = 5
+    max_steps: int = 6
+    require_day_first: bool = False
+    target_window: str = "1m_3m"
 
 
 class WorkbenchQueryRequest(BaseModel):
@@ -105,15 +165,17 @@ class FormulaReorderRequest(BaseModel):
 def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     storage = StorageManager(data_dir=data_dir)
     engine = DuckDBEngine()
+    smart_engine = SmartNarrowingEngine()
 
     app = FastAPI(
         title="GOLD-FILTER-PRIORITY",
         version=__version__,
-        description="100% Database-Driven 94-Column DuckDB/Parquet Filter & Priority Funnel Engine (Zero External Coupling)",
+        description="100% Database-Driven 94-Column DuckDB/Parquet Smart Narrowing & Priority Engine (Zero External Coupling)",
         default_response_class=SafeJSONResponse,
     )
     app.state.storage = storage
     app.state.engine = engine
+    app.state.smart_engine = smart_engine
 
     app.add_middleware(
         CORSMiddleware,
@@ -252,6 +314,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         try:
             state = storage.delete_profile(profile_id)
             engine.invalidate(profile_id)
+            smart_engine.invalidate(profile_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return {"ok": True, **state}
@@ -273,6 +336,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             summary = rows_to_parquet(raw_rows, pq_path, source_label=f"gsheet:{auth_mode}")
             storage.update_profile_sync_meta(prof["id"], f"gsheet:{auth_mode}")
             engine.invalidate(prof["id"])
+            smart_engine.invalidate(prof["id"])
             audit = engine.get_dataset_audit(prof["id"], pq_path)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -316,6 +380,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             summary = rows_to_parquet(raw_rows, pq_path, source_label=f"upload:{used_sheet}")
             storage.update_profile_sync_meta(prof["id"], f"upload:{used_sheet}")
             engine.invalidate(prof["id"])
+            smart_engine.invalidate(prof["id"])
             audit = engine.get_dataset_audit(prof["id"], pq_path)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"خطا در پردازش فایل آپلودشده: {exc}")
@@ -497,6 +562,140 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid export payload: {exc}")
         return api_export_xlsx(parsed)
+
+    # ---- Smart Narrowing Priority Chains, Manual Day Tab, Auto Run, Weekly Schedule & Optimizer ----
+    @app.get("/api/priority-chains")
+    def api_get_priority_chains() -> Dict[str, Any]:
+        return {"ok": True, "core_3x3_columns": CORE_3X3_COLUMNS, **storage.load_chains_state()}
+
+    @app.post("/api/priority-chains")
+    def api_save_priority_chain(payload: ChainSaveRequest) -> Dict[str, Any]:
+        steps_dumped = [s.model_dump() for s in payload.steps] if payload.steps is not None else None
+        state = storage.save_chain_or_activate(
+            chain_id=payload.chain_id,
+            name=payload.name,
+            method_badge=payload.method_badge,
+            min_samples=payload.min_samples,
+            max_cap=payload.max_cap,
+            steps=steps_dumped,
+            reset_defaults=payload.reset_defaults,
+        )
+        return {"ok": True, **state}
+
+    @app.post("/api/manual/query")
+    def api_manual_day_query(payload: ManualDayQueryRequest) -> Dict[str, Any]:
+        prof, pq_path = _resolve_active_parquet(payload.profile_id)
+        tbl = engine.ensure_loaded(prof["id"], pq_path)
+        res = smart_engine.query_manual_day(
+            profile_id=prof["id"],
+            parquet_path=pq_path,
+            conn=engine._conn,
+            tbl=tbl,
+            target_date=payload.target_date,
+            day_filter=payload.day_filter,
+            include_today=payload.include_today,
+            filters=[f.model_dump() for f in payload.filters],
+            date_search=payload.date_search,
+            page=payload.page,
+            page_size=payload.page_size,
+            full_columns=payload.full_columns,
+            extra_dropdown_cols=payload.extra_dropdown_cols,
+        )
+        return {"ok": True, "profile_id": prof["id"], **res}
+
+    @app.get("/api/manual/query")
+    def api_manual_day_query_get(q: str = Query(default="{}")) -> Dict[str, Any]:
+        try:
+            parsed = ManualDayQueryRequest(**json.loads(q))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid manual query payload: {exc}")
+        return api_manual_day_query(parsed)
+
+    @app.post("/api/auto/run")
+    def api_auto_run(payload: AutoRunRequest) -> Dict[str, Any]:
+        prof, pq_path = _resolve_active_parquet(payload.profile_id)
+        tbl = engine.ensure_loaded(prof["id"], pq_path)
+        active_chain = storage.load_chains_state()["active_chain"]
+        steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else active_chain["steps"]
+        min_s = payload.min_samples if payload.min_samples is not None else active_chain.get("min_samples", 5)
+        max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
+        badge = payload.method_badge or active_chain.get("method_badge", "SMART-GOLD")
+
+        res = smart_engine.run_auto_for_target(
+            profile_id=prof["id"],
+            parquet_path=pq_path,
+            conn=engine._conn,
+            tbl=tbl,
+            target_date=payload.target_date,
+            chain_steps=steps,
+            min_samples=min_s,
+            max_cap=max_c,
+            include_today=payload.include_today,
+            method_badge=badge,
+        )
+        return {"ok": True, "profile_id": prof["id"], **res}
+
+    @app.get("/api/auto/run")
+    def api_auto_run_get(q: str = Query(default="{}")) -> Dict[str, Any]:
+        try:
+            parsed = AutoRunRequest(**json.loads(q))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid auto run payload: {exc}")
+        return api_auto_run(parsed)
+
+    @app.post("/api/weekly/schedule")
+    def api_weekly_schedule(payload: WeeklyScheduleRequest) -> Dict[str, Any]:
+        prof, pq_path = _resolve_active_parquet(payload.profile_id)
+        tbl = engine.ensure_loaded(prof["id"], pq_path)
+        active_chain = storage.load_chains_state()["active_chain"]
+        steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else active_chain["steps"]
+        min_s = payload.min_samples if payload.min_samples is not None else active_chain.get("min_samples", 5)
+        max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
+
+        res = smart_engine.run_weekly_schedule(
+            profile_id=prof["id"],
+            parquet_path=pq_path,
+            conn=engine._conn,
+            tbl=tbl,
+            chain_steps=steps,
+            window=payload.window,
+            min_samples=min_s,
+            max_cap=max_c,
+            include_pending_52=payload.include_pending_52,
+        )
+        return {"ok": True, "profile_id": prof["id"], "chain_name": active_chain["name"], **res}
+
+    @app.get("/api/weekly/schedule")
+    def api_weekly_schedule_get(q: str = Query(default="{}")) -> Dict[str, Any]:
+        try:
+            parsed = WeeklyScheduleRequest(**json.loads(q))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid weekly schedule payload: {exc}")
+        return api_weekly_schedule(parsed)
+
+    @app.post("/api/optimizer/optimize")
+    def api_optimizer_optimize(payload: OptimizerRequest) -> Dict[str, Any]:
+        prof, pq_path = _resolve_active_parquet(payload.profile_id)
+        tbl = engine.ensure_loaded(prof["id"], pq_path)
+        res = smart_engine.optimize_priority_columns(
+            profile_id=prof["id"],
+            parquet_path=pq_path,
+            conn=engine._conn,
+            tbl=tbl,
+            min_samples=payload.min_samples,
+            max_steps=payload.max_steps,
+            require_day_first=payload.require_day_first,
+            target_window=payload.target_window,
+        )
+        return {"ok": True, "profile_id": prof["id"], **res}
+
+    @app.get("/api/optimizer/optimize")
+    def api_optimizer_optimize_get(q: str = Query(default="{}")) -> Dict[str, Any]:
+        try:
+            parsed = OptimizerRequest(**json.loads(q))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid optimizer payload: {exc}")
+        return api_optimizer_optimize(parsed)
 
     # ---- Serve Compiled React SPA in Single-Container Production Mode ----
     if FRONTEND_DIST.exists():

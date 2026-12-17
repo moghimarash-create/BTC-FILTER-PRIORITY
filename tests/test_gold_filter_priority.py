@@ -285,3 +285,78 @@ def test_3sheet_xlsx_export_and_custom_profile_upload(client: TestClient) -> Non
     ).json()
     assert up_res["ok"] is True
     assert up_res["audit"]["total_rows"] == ws2.max_row - 1
+
+
+def test_elemental_numeric_parsing() -> None:
+    assert clean_numeric_value("3 FIRE") == 3.0
+    assert clean_numeric_value("12 EARTH") == 12.0
+    assert clean_numeric_value("0 WATER") == 0.0
+    assert clean_numeric_value("8 AIR") == 8.0
+
+
+def test_manual_day_tab_3x3_and_bounded_excel_range(client: TestClient) -> None:
+    res = client.post(
+        "/api/manual/query",
+        json={
+            "target_date": "2026-12-16",
+            "day_filter": "TARGET_DAY",
+            "include_today": False,
+            "filters": [
+                {"col_key": "ELE-PRIM-1", "mode": "range", "values": [], "tolerance": 1.0, "enabled": True}
+            ],
+            "extra_dropdown_cols": ["Spread_C_vs_B"],
+        },
+    ).json()
+    assert res["ok"] is True
+    assert res["resolved_day_name"] == "WEDNESDAY"
+    assert len(res["dropdowns"]) == 10  # 9 core 3x3 + 1 extra col
+    assert res["applied_filters"][0]["col_key"] == "ELE-PRIM-1"
+    lo, hi = res["applied_filters"][0]["clamped_range"]
+    # Clamped within actual Excel [0, 8] bounds for ELE-PRIM-1
+    assert lo >= 0.0 and hi <= 8.0
+    # Strict Walk-Forward (< 2026-12-16) excludes target date from rows
+    for r in res["rows"]:
+        assert r["date"] < "2026-12-16"
+        assert r["day"] == "WEDNESDAY"
+
+
+def test_auto_smart_narrowing_fallback_never_drops_day(client: TestClient) -> None:
+    # Even with an ultra-strict 7-step chain, Smart Narrowing skips steps below min_samples=5
+    for test_date in ("2026-12-16", "2026-12-17", "2027-02-26"):
+        res = client.post(
+            "/api/auto/run",
+            json={"target_date": test_date, "include_today": False, "min_samples": 5},
+        ).json()
+        assert res["ok"] is True
+        assert res["final_count"] >= 5
+        assert res["predicted_dir"] in ("UP", "DOWN")
+        assert len(res["steps"]) >= 3
+        assert any(s["status"] in ("APPLIED", "SKIPPED") for s in res["steps"])
+
+
+def test_weekly_schedule_100_percent_day_coverage_and_optimizer(client: TestClient) -> None:
+    wk_res = client.post(
+        "/api/weekly/schedule",
+        json={"window": "1m", "include_pending_52": True, "min_samples": 5},
+    ).json()
+    assert wk_res["ok"] is True
+    assert wk_res["coverage_pct"] == 100.0
+    s = wk_res["summary"]
+    assert s["settled_days"] == s["settled_wins"] + s["settled_losses"]
+    assert s["overall_win_rate_pct"] >= 80.0
+    assert s["pending_days"] == 52
+    assert s["pending_up"] + s["pending_down"] == 52
+
+    opt_res = client.post(
+        "/api/optimizer/optimize",
+        json={"min_samples": 5, "max_steps": 5, "require_day_first": False, "target_window": "1m_3m"},
+    ).json()
+    assert opt_res["ok"] is True
+    assert len(opt_res["chains"]) >= 1
+    top = opt_res["chains"][0]
+    assert top["coverage_pct"] == 100.0
+    assert top["win_rate_1m"] >= 80.0
+    # Verify optimizer never leaked outcome columns (CJ..CP or DAILY PRIC)
+    forbidden = {"DAILY PRIC", "Match_Score_Pct", "Open_Price", "Close_Price", "Price_Change", "Return_Pct", "Actual_Dir", "Twin_Result"}
+    for step in top["steps"]:
+        assert step["col_key"] not in forbidden

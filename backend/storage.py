@@ -174,6 +174,7 @@ class StorageManager:
         self.datasets_dir = self.data_dir / "datasets"
         self.profiles_file = self.data_dir / "profiles.json"
         self.formulas_file = self.data_dir / "saved_formulas.json"
+        self.chains_file = self.data_dir / "priority_chains.json"
         self.ensure_initialized()
 
     def ensure_initialized(self) -> None:
@@ -202,6 +203,17 @@ class StorageManager:
                 shutil.copy2(seed_formulas_path, self.formulas_file)
             else:
                 self._write_json_atomic(self.formulas_file, DEFAULT_SAVED_FORMULAS)
+
+        # Seed priority_chains.json
+        if not self.chains_file.exists():
+            from .smart_narrowing import DEFAULT_PRIORITY_CHAINS
+            self._write_json_atomic(
+                self.chains_file,
+                {
+                    "active_chain_id": DEFAULT_PRIORITY_CHAINS[0]["id"],
+                    "chains": DEFAULT_PRIORITY_CHAINS,
+                },
+            )
 
     @staticmethod
     def _write_json_atomic(target: Path, data: Any) -> None:
@@ -390,3 +402,84 @@ class StorageManager:
     def reset_default_formulas(self) -> List[Dict[str, Any]]:
         import copy
         return self.save_formulas(copy.deepcopy(DEFAULT_SAVED_FORMULAS))
+
+    # ---- Smart Priority Chains ----
+    def load_chains_state(self) -> Dict[str, Any]:
+        self.ensure_initialized()
+        from .smart_narrowing import DEFAULT_PRIORITY_CHAINS
+        with open(self.chains_file, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        chains = state.get("chains") or DEFAULT_PRIORITY_CHAINS
+        active_id = state.get("active_chain_id") or chains[0]["id"]
+        active_chain = next((c for c in chains if c["id"] == active_id), chains[0])
+        return {
+            "active_chain_id": active_chain["id"],
+            "active_chain": active_chain,
+            "chains": chains,
+        }
+
+    def save_chain_or_activate(
+        self,
+        chain_id: Optional[str] = None,
+        name: Optional[str] = None,
+        method_badge: Optional[str] = None,
+        min_samples: Optional[int] = None,
+        max_cap: Optional[int] = None,
+        steps: Optional[List[Dict[str, Any]]] = None,
+        reset_defaults: bool = False,
+    ) -> Dict[str, Any]:
+        import copy
+        from .smart_narrowing import DEFAULT_PRIORITY_CHAINS
+
+        if reset_defaults:
+            fresh = copy.deepcopy(DEFAULT_PRIORITY_CHAINS)
+            self._write_json_atomic(
+                self.chains_file,
+                {"active_chain_id": fresh[0]["id"], "chains": fresh},
+            )
+            return self.load_chains_state()
+
+        state = self.load_chains_state()
+        chains: List[Dict[str, Any]] = state["chains"]
+
+        if chain_id and steps is None and name is None and min_samples is None:
+            # Pure switch active chain
+            if any(c["id"] == chain_id for c in chains):
+                self._write_json_atomic(
+                    self.chains_file,
+                    {"active_chain_id": chain_id, "chains": chains},
+                )
+                return self.load_chains_state()
+
+        cid = chain_id or f"custom-{uuid.uuid4().hex[:6]}"
+        existing = next((c for c in chains if c["id"] == cid), None)
+        if existing:
+            if name is not None:
+                existing["name"] = name
+            if method_badge is not None:
+                existing["method_badge"] = method_badge
+            if min_samples is not None:
+                existing["min_samples"] = int(min_samples)
+            if "max_cap" in ({"max_cap": max_cap} if max_cap is not None else {}):
+                existing["max_cap"] = int(max_cap) if max_cap else None
+            if steps is not None:
+                existing["steps"] = steps
+        else:
+            chains.insert(
+                0,
+                {
+                    "id": cid,
+                    "name": name or "زنجیره بهینه سفارشی",
+                    "method_badge": method_badge or "OPTIMIZED",
+                    "min_samples": int(min_samples or 5),
+                    "max_cap": int(max_cap) if max_cap else None,
+                    "steps": steps or [],
+                },
+            )
+
+        self._write_json_atomic(
+            self.chains_file,
+            {"active_chain_id": cid, "chains": chains},
+        )
+        return self.load_chains_state()
+

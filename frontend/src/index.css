@@ -4,35 +4,33 @@
 
 @layer base {
   html {
-    font-family: 'Vazirmatn', system-ui, -apple-system, sans-serif;
-    background-color: #070a10;
-    color: #f1f5f9;
+    font-family: 'Vazirmatn', 'Inter', system-ui, -apple-system, sans-serif;
+    background-color: #F8FAFC;
+    color: #0F172A;
   }
 
-  /* Ensure numeric inputs & code chips always render cleanly LTR with tabular alignment */
-  .ltr-code {
+  .ltr-num {
     direction: ltr;
     unicode-bidi: isolate;
-    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-family: 'JetBrains Mono', 'Inter', ui-monospace, SFMono-Regular, monospace;
     font-variant-numeric: tabular-nums;
   }
 }
 
-/* Custom subtle scrollbars for dense 94-column grid and checkbox lists */
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0c111b;
+  background: #F1F5F9;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #25344f;
+  background: #CBD5E1;
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #3b4f73;
+  background: #94A3B8;
 }
