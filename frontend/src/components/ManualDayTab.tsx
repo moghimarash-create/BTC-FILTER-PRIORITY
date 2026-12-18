@@ -16,11 +16,13 @@ import {
 import {
   ColumnSchemaItem,
   DropdownMeta,
+  KalshiScalingMode,
   ManualDayResponse,
   ManualFilterInput,
   RowSummary,
 } from '../types';
 import { ColumnHeaderFilterBtn, ExcelAutoFilterPopover } from './ExcelAutoFilterPopover';
+import { KalshiTargetLadderPanel } from './KalshiTargetLadderPanel';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 
 interface Props {
@@ -46,6 +48,12 @@ interface Props {
   onDownloadXlsx: () => void;
   isDownloading: boolean;
   onNotify: (msg: string) => void;
+  customBasePrice?: number | null;
+  onChangeCustomBasePrice?: (next: number | null) => void;
+  scalingMode?: KalshiScalingMode;
+  onChangeScalingMode?: (mode: KalshiScalingMode) => void;
+  strikeStep?: number;
+  onChangeStrikeStep?: (step: number) => void;
 }
 
 const CORE_9_KEYS = [
@@ -95,6 +103,12 @@ export const ManualDayTab: React.FC<Props> = ({
   onDownloadXlsx,
   isDownloading,
   onNotify,
+  customBasePrice = null,
+  onChangeCustomBasePrice,
+  scalingMode = 'pct',
+  onChangeScalingMode,
+  strikeStep = 10,
+  onChangeStrikeStep,
 }) => {
   const [checkedRows, setCheckedRows] = useState<Record<number, boolean>>({});
   const [colSearch94, setColSearch94] = useState<string>('');
@@ -700,6 +714,21 @@ export const ManualDayTab: React.FC<Props> = ({
           </div>
         </div>
       </section>
+
+      {/* 2b. Collapsible Leak-Free (Date < Target) Kalshi Barbell Targets & Strike Fair-Value Panel for Current AutoFilter */}
+      <KalshiTargetLadderPanel
+        kalshi={data?.kalshi_targets}
+        customBasePrice={customBasePrice}
+        onChangeCustomBasePrice={onChangeCustomBasePrice}
+        scalingMode={scalingMode}
+        onChangeScalingMode={onChangeScalingMode}
+        strikeStep={strikeStep}
+        onChangeStrikeStep={onChangeStrikeStep}
+        collapsible
+        defaultExpanded={false}
+        titlePrefix="فیلتر دستی AutoFilter"
+        onSelectRefDate={onChangeTargetDate}
+      />
 
       {/* 3. Main Excel Data Table with AutoFilter Buttons on EVERY Column Header & Pinned TARGET ★ Row */}
       <section className="rounded-xl border border-slate-200 overflow-x-auto shadow-xs bg-white">

@@ -229,7 +229,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Row 2: 4 Anti-Leakage KPI Cards (matching GOLD-FORMULA-PRIORITY Scorecard) */}
+      {/* Row 2: 4 Anti-Leakage KPI Cards (matching GOLD-FORMULA-PRIORITY Scorecard + TP1/TP2 Hit Rates) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
         <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-2 flex items-center justify-between">
           <div>
@@ -237,6 +237,15 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
             <div className="text-[10px] text-emerald-800/80 font-mono mt-0.5" dir="ltr">
               UP: {summary?.up_signals?.wins ?? 0}W · DN: {summary?.down_signals?.wins ?? 0}W
             </div>
+            {summary?.win_day_tp1_hit_pct !== undefined && (
+              <div
+                className="text-[10px] text-emerald-900 font-bold mt-0.5"
+                title="نرخ اصابت شرطی تارگت‌ها در روزهای برد (بدون نشت داده · Date < t)"
+              >
+                در بردها — TP1: <span className="ltr-num">{summary.win_day_tp1_hit_pct.toFixed(1)}%</span> | TP2:{' '}
+                <span className="ltr-num">{(summary.win_day_tp2_hit_pct ?? 0).toFixed(1)}%</span>
+              </div>
+            )}
           </div>
           <div
             data-testid="scorecard-kpi-wins"
@@ -264,7 +273,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
         <div
           onClick={onOpenWeeklyTab}
           className="rounded-lg border border-amber-200 bg-amber-50/70 hover:bg-amber-100/60 px-3.5 py-2 flex items-center justify-between cursor-pointer transition-colors"
-          title="کلیک برای مشاهده تفکیک کامل هفته‌به‌هفته و روزبه‌روز"
+          title="کلیک برای مشاهده تفکیک کامل هفته‌به‌هفته، روزبه‌روز و اصابت تارگت‌های ۱۷:۰۰"
         >
           <div>
             <div className="text-[11px] font-bold text-amber-950">درصد برد (Win Rate %)</div>
@@ -280,6 +289,16 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                 </span>
               )}
             </div>
+            {summary?.overall_tp1_hit_pct !== undefined && (
+              <div
+                data-testid="scorecard-kpi-tp-hitrate"
+                className="text-[10px] text-amber-950 font-extrabold mt-0.5"
+                title="نرخ اصابت کل روزهای بازه (Walk-Forward Date < t بدون نشت داده)"
+              >
+                اصابت TP1: <span className="ltr-num">{summary.overall_tp1_hit_pct.toFixed(1)}%</span> | اصابت TP2:{' '}
+                <span className="ltr-num">{(summary.overall_tp2_hit_pct ?? 0).toFixed(1)}%</span>
+              </div>
+            )}
           </div>
           <div
             data-testid="scorecard-kpi-winrate"
@@ -296,6 +315,11 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
             <div className="text-[10px] text-teal-900/85 font-mono mt-0.5" dir="ltr">
               52 PENDING: {summary?.pending_up ?? 0}U / {summary?.pending_down ?? 0}D · 0 Dropped
             </div>
+            {summary?.overall_tp3_hit_pct !== undefined && (
+              <div className="text-[10px] text-teal-900 font-bold mt-0.5">
+                اصابت اسنایپر TP3: <span className="ltr-num">{summary.overall_tp3_hit_pct.toFixed(1)}%</span>
+              </div>
+            )}
           </div>
           <div
             data-testid="scorecard-kpi-pnl"

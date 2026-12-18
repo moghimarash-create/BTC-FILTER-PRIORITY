@@ -1,12 +1,18 @@
-import React, { useState } from 'react';
-import { CalendarCheck2, FastForward, Search, Star } from 'lucide-react';
-import { AutoRunResponse, DatasetAudit } from '../types';
+import React, { useEffect, useMemo, useState } from 'react';
+import { CalendarCheck2, FastForward, RotateCcw, Search, Star, Target } from 'lucide-react';
+import { AutoRunResponse, DatasetAudit, KalshiScalingMode } from '../types';
+import { recomputeKalshiEmpiricalView } from '../utils/kalshiEngine';
+import { formatPrice } from './TableBadges';
 
 interface Props {
   audit: DatasetAudit | null;
   targetDate: string;
   onChangeTargetDate: (nextDate: string) => void;
   liveAuto: AutoRunResponse | null;
+  customBasePrice?: number | null;
+  onChangeCustomBasePrice?: (next: number | null) => void;
+  scalingMode?: KalshiScalingMode;
+  strikeStep?: number;
 }
 
 const DAY_FA: Record<string, string> = {
@@ -22,10 +28,49 @@ export const StickyTargetNavBar: React.FC<Props> = ({
   targetDate,
   onChangeTargetDate,
   liveAuto,
+  customBasePrice = null,
+  onChangeCustomBasePrice,
+  scalingMode = 'pct',
+  strikeStep = 10,
 }) => {
   const [jumpQuery, setJumpQuery] = useState<string>('');
+  const [p0Text, setP0Text] = useState<string>('');
   const dates = audit?.dates || [];
   const curIdx = dates.findIndex((d) => d.date === targetDate);
+
+  const kalshiView = useMemo(
+    () =>
+      recomputeKalshiEmpiricalView(liveAuto?.kalshi_targets, {
+        customBasePrice,
+        scalingMode,
+        strikeStep,
+      }),
+    [liveAuto?.kalshi_targets, customBasePrice, scalingMode, strikeStep]
+  );
+
+  useEffect(() => {
+    if (kalshiView) {
+      setP0Text(String(kalshiView.base_price));
+    }
+  }, [kalshiView?.base_price, targetDate]);
+
+  const handleQuickP0Change = (val: string) => {
+    setP0Text(val);
+    if (!onChangeCustomBasePrice || !kalshiView) return;
+    const trimmed = val.trim();
+    if (!trimmed) {
+      onChangeCustomBasePrice(null);
+      return;
+    }
+    const num = Number(trimmed);
+    if (Number.isFinite(num) && num > 0) {
+      if (Math.abs(num - kalshiView.default_base_price) < 0.005) {
+        onChangeCustomBasePrice(null);
+      } else {
+        onChangeCustomBasePrice(num);
+      }
+    }
+  };
 
   const stepBy = (delta: number) => {
     if (!dates.length) return;
@@ -193,7 +238,7 @@ export const StickyTargetNavBar: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Row 2: Live Target Summary Strip (Signal, Twins U/D, GEO, BCD, Actual Move & Outcome) */}
+      {/* Row 2: Live Target Summary Strip (Signal, Twins U/D, TP2 17:00 Target, Quick P0 Input, Actual Move & Outcome) */}
       {liveAuto && (
         <div
           data-testid="sticky-live-target-badge"
@@ -247,10 +292,74 @@ export const StickyTargetNavBar: React.FC<Props> = ({
               </span>
               <span className="font-bold text-slate-100">{liveAuto.win_rate_pct}%</span>
               <span className="text-slate-400">
-                ({liveAuto.final_count} همسایه اکسل: {liveAuto.up_count}U/{liveAuto.down_count}D ·{' '}
-                {liveAuto.method_badge})
+                ({liveAuto.final_count}: {liveAuto.up_count}U/{liveAuto.down_count}D)
               </span>
             </div>
+
+            {/* Compact Median 17:00 Target (TP2) Badge */}
+            {kalshiView?.tp2 && (
+              <div
+                data-testid="sticky-tp2-badge"
+                className="inline-flex items-center gap-1.5 rounded bg-amber-400/15 border border-amber-400/45 px-2 py-0.5 text-amber-200"
+              >
+                <Target className="h-3 w-3 text-amber-400 shrink-0" />
+                <span className="font-sans font-bold text-[10px] text-amber-300">تارگت میانه ۱۷:۰۰ (TP2):</span>
+                <span dir="ltr" className="font-extrabold text-white tabular-nums">
+                  ${formatPrice(kalshiView.tp2.price)}
+                </span>
+                <span
+                  dir="ltr"
+                  className={`font-bold tabular-nums text-[10px] ${
+                    kalshiView.tp2.pct >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                  }`}
+                >
+                  ({kalshiView.tp2.pct >= 0 ? '+' : ''}
+                  {kalshiView.tp2.pct.toFixed(2)}%)
+                </span>
+                {kalshiView.tp2.hit !== null && (
+                  <span
+                    className={`text-[10px] font-extrabold ${
+                      kalshiView.tp2.hit ? 'text-emerald-300' : 'text-slate-400'
+                    }`}
+                    title={kalshiView.tp2.hit ? 'TP2 در تسویه ۱۷:۰۰ اصابت کرد' : 'به TP2 نرسید'}
+                  >
+                    {kalshiView.tp2.hit ? '✓' : '✕'}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Quick Base Price 17:00 ($P0) Input Box + Reset to Excel Default */}
+            {kalshiView && onChangeCustomBasePrice && (
+              <div className="inline-flex items-center gap-1 rounded bg-slate-800/95 border border-slate-600 px-1.5 py-0.5">
+                <span className="font-sans text-[10px] font-bold text-slate-300">پایه ۱۷:۰۰ ($P₀):</span>
+                <input
+                  id="sticky-p0-quick-input"
+                  data-testid="sticky-p0-quick-input"
+                  dir="ltr"
+                  type="number"
+                  step="0.1"
+                  min={0.01}
+                  value={p0Text}
+                  onChange={(e) => handleQuickP0Change(e.target.value)}
+                  className="h-5 w-20 rounded bg-slate-900 border border-slate-600 px-1.5 font-mono text-[11px] font-extrabold text-amber-200 focus:outline-none focus:border-amber-400"
+                />
+                {kalshiView.base_price_source === 'user_override' && (
+                  <button
+                    type="button"
+                    data-testid="sticky-p0-reset-btn"
+                    onClick={() => {
+                      onChangeCustomBasePrice(null);
+                      setP0Text(String(kalshiView.default_base_price));
+                    }}
+                    title={`بازگشت به مقدار پیش‌فرض اکسل ($${formatPrice(kalshiView.default_base_price)})`}
+                    className="p-0.5 rounded bg-amber-400/20 hover:bg-amber-400/35 text-amber-200"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            )}
 
             {tRow?.price_change !== null && tRow?.price_change !== undefined && (
               <span

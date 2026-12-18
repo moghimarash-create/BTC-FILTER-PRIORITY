@@ -1289,7 +1289,7 @@ class DuckDBEngine:
             "radar_days": radar_days,
         }
 
-    # ---- 3-Sheet Excel (.xlsx) Export ----
+    # ---- 4-Sheet Excel (.xlsx) Export (Including Kalshi_Targets_Strikes) ----
     def export_filtered_xlsx(
         self,
         profile: Dict[str, Any],
@@ -1299,6 +1299,7 @@ class DuckDBEngine:
         target_date: Optional[str] = None,
         walk_forward: bool = False,
         daily_only: bool = True,
+        kalshi_targets: Optional[Dict[str, Any]] = None,
     ) -> bytes:
         wb_res = self.query_workbench(
             profile_id=profile["id"],
@@ -1351,6 +1352,7 @@ class DuckDBEngine:
         wb = openpyxl.Workbook()
         header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
         gold_fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+        green_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
         header_font = Font(bold=True, color="F8FAFC")
         bold_font = Font(bold=True)
 
@@ -1483,6 +1485,124 @@ class DuckDBEngine:
                     cell.fill = gold_fill
                     if ci in (8, 9):
                         cell.font = bold_font
+
+        # Sheet 4: Kalshi_Targets_Strikes
+        ws4 = wb.create_sheet(title="Kalshi_Targets_Strikes")
+        ws4.append(["Kalshi 17:00 ET Settlement 3-Tier Barbell Targets & Empirical Strike Fair-Value Ladder"])
+        ws4["A1"].font = Font(bold=True, size=13)
+        if kalshi_targets:
+            ws4.append(
+                [
+                    "Target_Date",
+                    kalshi_targets.get("target_date", ""),
+                    "Signal_Dir",
+                    kalshi_targets.get("predicted_dir", ""),
+                    "Base_Open_Price_P0",
+                    kalshi_targets.get("base_price"),
+                    "Base_Price_Source",
+                    kalshi_targets.get("base_price_source", ""),
+                ]
+            )
+            ws4.append(
+                [
+                    "Scaling_Mode",
+                    kalshi_targets.get("scaling_mode", "pct"),
+                    "Strike_Step_USD",
+                    kalshi_targets.get("strike_step", 10.0),
+                    "Total_LeakFree_Twins_N",
+                    kalshi_targets.get("total_twins", 0),
+                    "Aligned_vs_Adverse",
+                    f"{kalshi_targets.get('aligned_count', 0)} / {kalshi_targets.get('adverse_count', 0)}",
+                ]
+            )
+            ws4.append([])
+            ws4.append(
+                [
+                    "Barbell_Level",
+                    "Target_Price_USD",
+                    "Expected_Move_Pct",
+                    "Expected_Move_USD",
+                    "Excel_Ref_Date",
+                    "Excel_Ref_Return_Pct",
+                    "Excel_Ref_Price_Change",
+                    "Actual_1700_Hit",
+                ]
+            )
+            for cell in ws4[ws4.max_row]:
+                cell.fill = header_fill
+                cell.font = header_font
+
+            level_defs = [
+                ("TP1 · Conservative Anchor (P25)", kalshi_targets.get("tp1")),
+                ("TP2 · Median 17:00 Settlement (P50)", kalshi_targets.get("tp2")),
+                ("TP3 · Sniper Stretch (P75)", kalshi_targets.get("tp3")),
+                ("Best_Twin (Max Aligned)", kalshi_targets.get("best_twin")),
+                ("Min_Twin (Min Aligned)", kalshi_targets.get("min_twin")),
+                ("Adverse_Bound (Risk P50)", kalshi_targets.get("adverse_bound")),
+            ]
+            for lbl, obj in level_defs:
+                if not obj:
+                    ws4.append([lbl, "", "", "", "", "", "", "N/A"])
+                    continue
+                hit_str = "PENDING" if obj.get("hit") is None else ("HIT" if obj.get("hit") else "MISS")
+                ws4.append(
+                    [
+                        lbl,
+                        obj.get("price"),
+                        obj.get("pct"),
+                        obj.get("delta"),
+                        obj.get("ref_date", ""),
+                        obj.get("ref_return_pct"),
+                        obj.get("ref_price_change"),
+                        hit_str,
+                    ]
+                )
+                if "TP2" in lbl:
+                    for cell in ws4[ws4.max_row]:
+                        cell.fill = gold_fill
+                        cell.font = bold_font
+
+            ws4.append([])
+            ws4.append(
+                [
+                    "Strike_K_USD",
+                    "Offset_From_P0_USD",
+                    "Offset_Pct",
+                    "Twins_Above_Count",
+                    "Total_Twins_N",
+                    "Fair_YES_Above_K_Cents",
+                    "Twins_Below_Count",
+                    "Fair_NO_Below_K_Cents",
+                    "Bracket_Range",
+                    "Bracket_Count",
+                    "Fair_Bracket_Cents",
+                    "Tags",
+                ]
+            )
+            for cell in ws4[ws4.max_row]:
+                cell.fill = header_fill
+                cell.font = header_font
+
+            for st_row in kalshi_targets.get("strike_ladder") or []:
+                ws4.append(
+                    [
+                        st_row.get("strike"),
+                        st_row.get("offset_from_p0"),
+                        st_row.get("offset_pct"),
+                        st_row.get("above_count"),
+                        st_row.get("total_count"),
+                        st_row.get("fair_yes_cents"),
+                        st_row.get("below_count"),
+                        st_row.get("fair_no_cents"),
+                        f"[{st_row.get('strike')}, {st_row.get('bracket_upper')})",
+                        st_row.get("bracket_count"),
+                        st_row.get("fair_bracket_cents"),
+                        ", ".join(st_row.get("tags") or []),
+                    ]
+                )
+                if "TP2" in (st_row.get("tags") or []):
+                    for cell in ws4[ws4.max_row]:
+                        cell.fill = green_fill
 
         buf = io.BytesIO()
         wb.save(buf)

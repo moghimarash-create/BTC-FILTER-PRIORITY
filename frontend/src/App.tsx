@@ -16,6 +16,7 @@ import {
   ColumnSchemaItem,
   DatasetAudit,
   DatasetProfile,
+  KalshiScalingMode,
   ManualDayResponse,
   ManualFilterInput,
   PriorityChain,
@@ -31,9 +32,14 @@ export const App: React.FC = () => {
   const [audit, setAudit] = useState<DatasetAudit | null>(null);
   const [hasServiceAccountEnv, setHasServiceAccountEnv] = useState<boolean>(false);
 
-  // Header switch: شمول تاریخ خودِ روز (controls Manual Day pool; Auto & Weekly are always leak-safe Date < Target)
+  // Header switch: شمول تاریخ خودِ روز (controls Manual Day grid pool; Auto, Weekly & Kalshi Targets are always leak-safe Date < Target)
   const [includeToday, setIncludeToday] = useState<boolean>(false);
   const [targetDate, setTargetDate] = useState<string>('2026-12-16');
+
+  // Shared Kalshi 17:00 ET Barbell Target & Strike Ladder controls (instant 0ms sync across Sticky Bar, Auto, Manual & Export)
+  const [customBasePrice, setCustomBasePrice] = useState<number | null>(null);
+  const [kalshiScalingMode, setKalshiScalingMode] = useState<KalshiScalingMode>('pct');
+  const [kalshiStrikeStep, setKalshiStrikeStep] = useState<number>(10);
 
   // Tab 1: فیلتر دستی و Excel AutoFilter states
   const [dayFilter, setDayFilter] = useState<string>('TARGET_DAY');
@@ -66,6 +72,12 @@ export const App: React.FC = () => {
     setTimeout(() => {
       setToast((prev) => (prev?.msg === msg ? null : prev));
     }, 5000);
+  }, []);
+
+  const handleSelectTargetDate = useCallback((nextDate: string) => {
+    setPage(1);
+    setCustomBasePrice(null);
+    setTargetDate(nextDate);
   }, []);
 
   const loadInitial = useCallback(async () => {
@@ -135,12 +147,13 @@ export const App: React.FC = () => {
         order_mode: activeChain.order_mode || 'priority',
         include_pending_52: includePending52,
         steps: activeChain.steps,
+        scaling_mode: kalshiScalingMode,
       });
       setWeeklyData(res);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در محاسبه کارنامه هفتگی', true);
     }
-  }, [activeProfileId, weeklyWindow, minSamples, activeChain, includePending52, notify]);
+  }, [activeProfileId, weeklyWindow, minSamples, activeChain, includePending52, kalshiScalingMode, notify]);
 
   useEffect(() => {
     refreshWeekly();
@@ -253,7 +266,7 @@ export const App: React.FC = () => {
     try {
       const res = await api.uploadDataset(activeProfileId, file);
       setAudit(res.audit);
-      if (res.audit.last_settled_date) setTargetDate(res.audit.last_settled_date);
+      if (res.audit.last_settled_date) handleSelectTargetDate(res.audit.last_settled_date);
       notify(res.message);
       refreshManual();
       refreshAuto();
@@ -291,8 +304,12 @@ export const App: React.FC = () => {
         target_date: targetDate,
         walk_forward: !includeToday,
         daily_only: true,
+        day_filter: dayFilter,
+        custom_base_price: customBasePrice,
+        scaling_mode: kalshiScalingMode,
+        strike_step: kalshiStrikeStep,
       });
-      notify('خروجی اکسل ۳شیته (.xlsx) با موفقیت دانلود شد.');
+      notify('خروجی اکسل ۴شیته (.xlsx شامل شیت Kalshi_Targets_Strikes) با موفقیت دانلود شد.');
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در دانلود اکسل', true);
     } finally {
@@ -358,15 +375,16 @@ export const App: React.FC = () => {
           onNotify={notify}
         />
 
-        {/* 2. Sticky Target Day & Week Navigation + Live Signal Strip */}
+        {/* 2. Sticky Target Day & Week Navigation + Live Signal & TP2 17:00 Strip */}
         <StickyTargetNavBar
           audit={audit}
           targetDate={targetDate}
-          onChangeTargetDate={(d) => {
-            setPage(1);
-            setTargetDate(d);
-          }}
+          onChangeTargetDate={handleSelectTargetDate}
           liveAuto={autoData}
+          customBasePrice={customBasePrice}
+          onChangeCustomBasePrice={setCustomBasePrice}
+          scalingMode={kalshiScalingMode}
+          strikeStep={kalshiStrikeStep}
         />
 
         {/* 3. Active Mode Content */}
@@ -375,10 +393,7 @@ export const App: React.FC = () => {
             profileId={activeProfileId}
             allColumns={allColumns}
             targetDate={targetDate}
-            onChangeTargetDate={(d) => {
-              setPage(1);
-              setTargetDate(d);
-            }}
+            onChangeTargetDate={handleSelectTargetDate}
             dayFilter={dayFilter}
             onChangeDayFilter={setDayFilter}
             includeToday={includeToday}
@@ -397,18 +412,27 @@ export const App: React.FC = () => {
             onDownloadXlsx={handleDownloadXlsx}
             isDownloading={isDownloading}
             onNotify={(m) => notify(m)}
+            customBasePrice={customBasePrice}
+            onChangeCustomBasePrice={setCustomBasePrice}
+            scalingMode={kalshiScalingMode}
+            onChangeScalingMode={setKalshiScalingMode}
+            strikeStep={kalshiStrikeStep}
+            onChangeStrikeStep={setKalshiStrikeStep}
           />
         )}
 
         {activeTab === 'auto' && (
           <AutoRunTab
             targetDate={targetDate}
-            onChangeTargetDate={(d) => {
-              setPage(1);
-              setTargetDate(d);
-            }}
+            onChangeTargetDate={handleSelectTargetDate}
             data={autoData}
             onCopyToManualFilters={handleCopyChainToManualFilters}
+            customBasePrice={customBasePrice}
+            onChangeCustomBasePrice={setCustomBasePrice}
+            scalingMode={kalshiScalingMode}
+            onChangeScalingMode={setKalshiScalingMode}
+            strikeStep={kalshiStrikeStep}
+            onChangeStrikeStep={setKalshiStrikeStep}
           />
         )}
 
@@ -423,10 +447,13 @@ export const App: React.FC = () => {
             activeChain={activeChain}
             data={weeklyData}
             onJumpToManualWithDay={(d) => {
-              setTargetDate(d);
-              setPage(1);
+              handleSelectTargetDate(d);
               setActiveTab('manual');
             }}
+            scalingMode={kalshiScalingMode}
+            onChangeScalingMode={setKalshiScalingMode}
+            strikeStep={kalshiStrikeStep}
+            onChangeStrikeStep={setKalshiStrikeStep}
           />
         )}
 
@@ -453,6 +480,7 @@ export const App: React.FC = () => {
           setProfiles(res.profiles);
           setActiveProfileId(res.active_profile_id);
           setManualFilters([]);
+          setCustomBasePrice(null);
           if (res.active_audit) {
             setAudit(res.active_audit);
             setTargetDate(res.active_audit.last_settled_date || res.active_audit.max_date);
@@ -462,6 +490,7 @@ export const App: React.FC = () => {
           const res = await api.createProfile(p);
           setProfiles(res.profiles);
           setActiveProfileId(res.active_profile_id);
+          setCustomBasePrice(null);
           await loadInitial();
           if (res.sync_error) notify(res.sync_error, true);
           else notify(`پروفایل ${res.profile.name} اضافه شد.`);
@@ -470,6 +499,7 @@ export const App: React.FC = () => {
           const res = await api.deleteProfile(id);
           setProfiles(res.profiles);
           setActiveProfileId(res.active_profile_id);
+          setCustomBasePrice(null);
           await loadInitial();
         }}
       />

@@ -138,6 +138,127 @@ export interface AppliedManualFilter {
   after_down?: number;
 }
 
+export type KalshiScalingMode = 'pct' | 'dollar';
+export type KalshiBasePriceSource = 'actual_open' | 'latest_settled_close' | 'user_override';
+export type KalshiEdgeSide = 'YES' | 'NO';
+
+export interface KalshiTargetLevel {
+  price: number;
+  delta: number;
+  pct: number;
+  ref_date: string;
+  ref_return_pct: number;
+  ref_price_change: number;
+  ref_open_price: number;
+  ref_close_price: number;
+  hit: boolean | null;
+}
+
+export interface KalshiAdverseBound extends KalshiTargetLevel {
+  adverse_count: number;
+  is_pure_fallback: boolean;
+  label: string;
+}
+
+export interface KalshiStrikeRow {
+  strike: number;
+  bracket_upper: number;
+  offset_from_p0: number;
+  offset_pct: number;
+  total_count: number;
+  above_count: number;
+  below_count: number;
+  bracket_count: number;
+  prob_above: number;
+  prob_below: number;
+  prob_bracket: number;
+  fair_yes_cents: number;
+  fair_no_cents: number;
+  fair_bracket_cents: number;
+  is_center: boolean;
+  tags: string[];
+  actual_settled_above: boolean | null;
+  actual_in_bracket: boolean | null;
+}
+
+export interface KalshiModePayload {
+  scaling_mode: KalshiScalingMode;
+  k_center: number;
+  tp1: KalshiTargetLevel | null;
+  tp2: KalshiTargetLevel | null;
+  tp3: KalshiTargetLevel | null;
+  min_twin: KalshiTargetLevel | null;
+  best_twin: KalshiTargetLevel | null;
+  adverse_bound: KalshiAdverseBound | null;
+  strike_ladder: KalshiStrikeRow[];
+  custom_strike_eval: KalshiStrikeRow | null;
+}
+
+export interface KalshiTwinPoint {
+  date: string;
+  actual_dir: 'UP' | 'DOWN';
+  open_price: number;
+  close_price: number;
+  price_change: number;
+  return_pct: number;
+  projected_close_pct: number;
+  projected_close_dollar: number;
+}
+
+export interface KalshiTargetsPayload {
+  target_date: string;
+  strict_walk_forward: boolean;
+  max_twin_date: string | null;
+  predicted_dir: 'UP' | 'DOWN';
+  actual_dir: string;
+  actual_open_price: number | null;
+  actual_close_price: number | null;
+  latest_settled_date: string | null;
+  latest_settled_close: number | null;
+  default_base_price: number;
+  default_base_price_source: 'actual_open' | 'latest_settled_close';
+  base_price: number;
+  base_price_source: KalshiBasePriceSource;
+  scaling_mode: KalshiScalingMode;
+  strike_step: number;
+  total_twins: number;
+  up_twins: number;
+  down_twins: number;
+  aligned_count: number;
+  adverse_count: number;
+  k_center: number;
+  tp1: KalshiTargetLevel | null;
+  tp2: KalshiTargetLevel | null;
+  tp3: KalshiTargetLevel | null;
+  min_twin: KalshiTargetLevel | null;
+  best_twin: KalshiTargetLevel | null;
+  adverse_bound: KalshiAdverseBound | null;
+  strike_ladder: KalshiStrikeRow[];
+  custom_strike_eval: KalshiStrikeRow | null;
+  modes: {
+    pct?: KalshiModePayload;
+    dollar?: KalshiModePayload;
+  };
+  twins: KalshiTwinPoint[];
+}
+
+export interface TargetHitRatesSummary {
+  settled_days: number;
+  win_days: number;
+  tp1_hits: number;
+  tp2_hits: number;
+  tp3_hits: number;
+  overall_tp1_hit_pct: number;
+  overall_tp2_hit_pct: number;
+  overall_tp3_hit_pct: number;
+  win_day_tp1_hits: number;
+  win_day_tp2_hits: number;
+  win_day_tp3_hits: number;
+  win_day_tp1_hit_pct: number;
+  win_day_tp2_hit_pct: number;
+  win_day_tp3_hit_pct: number;
+}
+
 export interface RowSummary {
   row_order: number;
   display_rank?: number;
@@ -156,6 +277,9 @@ export interface RowSummary {
   ele_p: string[];
   geo_fig: string;
   cells: Record<string, string>;
+  projected_close_pct?: number | null;
+  projected_close_dollar?: number | null;
+  projected_close?: number | null;
 }
 
 export interface ManualDayResponse {
@@ -193,6 +317,7 @@ export interface ManualDayResponse {
     to_row: number;
   };
   rows: RowSummary[];
+  kalshi_targets?: KalshiTargetsPayload;
 }
 
 export interface ChainStep {
@@ -254,6 +379,7 @@ export interface AutoRunResponse {
   avg_price_change: number;
   steps: AutoStepTrace[];
   final_rows: RowSummary[];
+  kalshi_targets?: KalshiTargetsPayload;
 }
 
 export interface WeeklyDayItem {
@@ -263,6 +389,10 @@ export interface WeeklyDayItem {
   day_persian?: string;
   weekday: string;
   price: number | null;
+  open_price?: number | null;
+  close_price?: number | null;
+  base_price?: number | null;
+  base_price_source?: KalshiBasePriceSource;
   price_change: number | null;
   actual_dir: string;
   predicted_dir: 'UP' | 'DOWN';
@@ -278,6 +408,20 @@ export interface WeeklyDayItem {
   applied_preview: string;
   geo_fig: string;
   bcd_phase: string;
+  tp1_price?: number | null;
+  tp1_pct?: number | null;
+  tp1_delta?: number | null;
+  tp1_hit?: boolean | null;
+  tp2_price?: number | null;
+  tp2_pct?: number | null;
+  tp2_delta?: number | null;
+  tp2_hit?: boolean | null;
+  tp3_price?: number | null;
+  tp3_pct?: number | null;
+  tp3_delta?: number | null;
+  tp3_hit?: boolean | null;
+  adverse_price?: number | null;
+  adverse_pct?: number | null;
 }
 
 export interface WeekBlock {
@@ -290,6 +434,8 @@ export interface WeekBlock {
   dropped_days?: number;
   wins: number;
   losses: number;
+  tp1_hits?: number;
+  tp2_hits?: number;
   win_rate_pct: number | null;
   pnl_usd: number;
   days: WeeklyDayItem[];
@@ -303,6 +449,10 @@ export interface MonthlyBreakdownItem {
   net_wins: number;
   win_rate_pct: number;
   pnl_usd: number;
+  tp1_hits?: number;
+  tp2_hits?: number;
+  tp1_hit_pct?: number;
+  tp2_hit_pct?: number;
 }
 
 export interface WeeklyScheduleResponse {
@@ -312,6 +462,7 @@ export interface WeeklyScheduleResponse {
   query_ms: number;
   window: string;
   order_mode?: string;
+  scaling_mode?: KalshiScalingMode;
   min_samples: number;
   coverage_pct: number;
   dropped_days?: number;
@@ -344,6 +495,19 @@ export interface WeeklyScheduleResponse {
     pending_days: number;
     pending_up: number;
     pending_down: number;
+    tp1_hits?: number;
+    tp2_hits?: number;
+    tp3_hits?: number;
+    overall_tp1_hit_pct?: number;
+    overall_tp2_hit_pct?: number;
+    overall_tp3_hit_pct?: number;
+    win_day_tp1_hits?: number;
+    win_day_tp2_hits?: number;
+    win_day_tp3_hits?: number;
+    win_day_tp1_hit_pct?: number;
+    win_day_tp2_hit_pct?: number;
+    win_day_tp3_hit_pct?: number;
+    target_hit_rates?: TargetHitRatesSummary;
   };
   monthly_breakdown?: MonthlyBreakdownItem[];
   weeks: WeekBlock[];

@@ -87,6 +87,10 @@ class ManualDayQueryRequest(BaseModel):
     page_size: int = 20
     full_columns: bool = False
     extra_dropdown_cols: List[str] = Field(default_factory=list)
+    custom_base_price: Optional[float] = None
+    scaling_mode: str = "pct"
+    strike_step: float = 10.0
+    custom_strike: Optional[float] = None
 
 
 class AutoRunRequest(BaseModel):
@@ -98,6 +102,10 @@ class AutoRunRequest(BaseModel):
     order_mode: Optional[str] = None
     method_badge: Optional[str] = None
     steps: Optional[List[ChainStepModel]] = None
+    custom_base_price: Optional[float] = None
+    scaling_mode: str = "pct"
+    strike_step: float = 10.0
+    custom_strike: Optional[float] = None
 
 
 class WeeklyScheduleRequest(BaseModel):
@@ -110,6 +118,7 @@ class WeeklyScheduleRequest(BaseModel):
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     steps: Optional[List[ChainStepModel]] = None
+    scaling_mode: str = "pct"
 
 
 class OptimizerRequest(BaseModel):
@@ -133,6 +142,11 @@ class WorkbenchQueryRequest(BaseModel):
     sort_dir: str = "DESC"
     search_text: str = ""
     full_columns: bool = False
+    day_filter: Optional[str] = None
+    custom_base_price: Optional[float] = None
+    scaling_mode: str = "pct"
+    strike_step: float = 10.0
+    custom_strike: Optional[float] = None
 
 
 class ScannerRequest(BaseModel):
@@ -551,19 +565,36 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         formulas = storage.delete_formula(formula_id)
         return {"ok": True, "formulas": formulas}
 
-    # ---- 3-Sheet Excel (.xlsx) Export ----
+    # ---- 4-Sheet Excel (.xlsx) Export (Including Kalshi_Targets_Strikes) ----
     @app.post("/api/export/xlsx")
     def api_export_xlsx(payload: WorkbenchQueryRequest) -> Response:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
         formulas = storage.load_formulas()
+        dumped_filters = [f.model_dump() for f in payload.filters]
+        manual_kalshi = smart_engine.query_manual_day(
+            profile_id=prof["id"],
+            parquet_path=pq_path,
+            conn=None,
+            tbl="",
+            target_date=payload.target_date,
+            day_filter=payload.day_filter or "ALL",
+            include_today=not payload.walk_forward,
+            filters=dumped_filters,
+            custom_base_price=payload.custom_base_price,
+            scaling_mode=payload.scaling_mode,
+            strike_step=payload.strike_step,
+            custom_strike=payload.custom_strike,
+        ).get("kalshi_targets")
+
         xlsx_bytes = engine.export_filtered_xlsx(
             profile=prof,
             parquet_path=pq_path,
-            filters=[f.model_dump() for f in payload.filters],
+            filters=dumped_filters,
             formulas=formulas,
             target_date=payload.target_date,
             walk_forward=payload.walk_forward,
             daily_only=payload.daily_only,
+            kalshi_targets=manual_kalshi,
         )
         t_str = (payload.target_date or "latest").replace("-", "")
         filename = f"GOLD_FILTER_PRIORITY_{prof['id'].upper()}_{t_str}.xlsx"
@@ -648,6 +679,10 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             page_size=payload.page_size,
             full_columns=payload.full_columns,
             extra_dropdown_cols=payload.extra_dropdown_cols,
+            custom_base_price=payload.custom_base_price,
+            scaling_mode=payload.scaling_mode,
+            strike_step=payload.strike_step,
+            custom_strike=payload.custom_strike,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -681,6 +716,10 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             include_today=payload.include_today,
             method_badge=badge,
             order_mode=ord_m,
+            custom_base_price=payload.custom_base_price,
+            scaling_mode=payload.scaling_mode,
+            strike_step=payload.strike_step,
+            custom_strike=payload.custom_strike,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -714,6 +753,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             include_pending_52=payload.include_pending_52,
             start_date=payload.start_date,
             end_date=payload.end_date,
+            scaling_mode=payload.scaling_mode,
         )
         return {"ok": True, "profile_id": prof["id"], "chain_name": active_chain["name"], **res}
 

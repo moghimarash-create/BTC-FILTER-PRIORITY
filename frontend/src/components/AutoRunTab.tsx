@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { CopyCheck, Scale, ShieldCheck, Zap } from 'lucide-react';
-import { AutoRunResponse } from '../types';
+import { AutoRunResponse, KalshiScalingMode } from '../types';
+import { KalshiTargetLadderPanel } from './KalshiTargetLadderPanel';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 
 interface Props {
@@ -8,13 +9,32 @@ interface Props {
   onChangeTargetDate: (d: string) => void;
   data: AutoRunResponse | null;
   onCopyToManualFilters: () => void;
+  customBasePrice?: number | null;
+  onChangeCustomBasePrice?: (next: number | null) => void;
+  scalingMode?: KalshiScalingMode;
+  onChangeScalingMode?: (mode: KalshiScalingMode) => void;
+  strikeStep?: number;
+  onChangeStrikeStep?: (step: number) => void;
 }
 
 export const AutoRunTab: React.FC<Props> = ({
   onChangeTargetDate,
   data,
   onCopyToManualFilters,
+  customBasePrice = null,
+  onChangeCustomBasePrice,
+  scalingMode = 'pct',
+  onChangeScalingMode,
+  strikeStep = 10,
+  onChangeStrikeStep,
 }) => {
+  const effectiveP0 = useMemo(() => {
+    if (customBasePrice !== null && customBasePrice !== undefined && customBasePrice > 0) {
+      return customBasePrice;
+    }
+    return data?.kalshi_targets?.base_price ?? 0;
+  }, [customBasePrice, data?.kalshi_targets?.base_price]);
+
   return (
     <div className="flex flex-col gap-3">
       {/* Top Auto-Narrowing Summary Strip */}
@@ -164,7 +184,19 @@ export const AutoRunTab: React.FC<Props> = ({
         </div>
       </section>
 
-      {/* Section 2: Exact Surviving Excel Rows */}
+      {/* Section 2: Kalshi 17:00 ET Barbell Targets & Empirical Strike Fair-Value Ladder (Placed Directly Above Surviving Excel Rows) */}
+      <KalshiTargetLadderPanel
+        kalshi={data?.kalshi_targets}
+        customBasePrice={customBasePrice}
+        onChangeCustomBasePrice={onChangeCustomBasePrice}
+        scalingMode={scalingMode}
+        onChangeScalingMode={onChangeScalingMode}
+        strikeStep={strikeStep}
+        onChangeStrikeStep={onChangeStrikeStep}
+        onSelectRefDate={onChangeTargetDate}
+      />
+
+      {/* Section 3: Exact Surviving Excel Rows (with Projected_Close column) */}
       <section className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-xs">
         <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
           <h3 className="font-extrabold text-slate-800">
@@ -182,6 +214,10 @@ export const AutoRunTab: React.FC<Props> = ({
                 <th className="px-2.5 py-2 text-right">DAY</th>
                 <th className="px-2.5 py-2 text-right">PRICE</th>
                 <th className="px-2.5 py-2 text-right">Δ USD</th>
+                <th className="px-2.5 py-2 text-right">RET %</th>
+                <th className="px-2.5 py-2 text-right bg-amber-50 text-amber-950">
+                  PROJ CLOSE (17:00)
+                </th>
                 <th className="px-2.5 py-2 text-center">RESULT</th>
                 <th className="px-2 py-2 text-center">PRIM-1</th>
                 <th className="px-2 py-2 text-center">PRIM-2</th>
@@ -196,55 +232,85 @@ export const AutoRunTab: React.FC<Props> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {(data?.final_rows || []).map((row) => (
-                <tr key={row.row_order} className="hover:bg-sky-50/40">
-                  <td className="px-2.5 py-2 text-center text-slate-400 font-mono">{row.row_order}</td>
-                  <td className="px-2.5 py-2 font-mono font-bold text-slate-800 whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => onChangeTargetDate(row.date)}
-                      className="hover:text-sky-700 hover:underline"
+              {(data?.final_rows || []).map((row) => {
+                const projClose =
+                  effectiveP0 > 0
+                    ? scalingMode === 'dollar'
+                      ? row.price_change !== null
+                        ? effectiveP0 + row.price_change
+                        : null
+                      : row.return_pct !== null
+                      ? effectiveP0 * (1.0 + row.return_pct / 100.0)
+                      : null
+                    : row.projected_close ?? null;
+
+                return (
+                  <tr key={row.row_order} className="hover:bg-sky-50/40">
+                    <td className="px-2.5 py-2 text-center text-slate-400 font-mono">{row.row_order}</td>
+                    <td className="px-2.5 py-2 font-mono font-bold text-slate-800 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => onChangeTargetDate(row.date)}
+                        className="hover:text-sky-700 hover:underline"
+                      >
+                        {row.date_raw || row.date}
+                      </button>
+                    </td>
+                    <td className="px-2.5 py-2 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                      {row.day}
+                    </td>
+                    <td className="px-2.5 py-2 font-mono text-slate-700 whitespace-nowrap">
+                      {formatPrice(row.price)}
+                    </td>
+                    <td
+                      dir="ltr"
+                      className={`px-2.5 py-2 font-mono font-bold whitespace-nowrap ${
+                        (row.price_change || 0) >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                      }`}
                     >
-                      {row.date_raw || row.date}
-                    </button>
-                  </td>
-                  <td className="px-2.5 py-2 font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                    {row.day}
-                  </td>
-                  <td className="px-2.5 py-2 font-mono text-slate-700 whitespace-nowrap">
-                    {formatPrice(row.price)}
-                  </td>
-                  <td
-                    dir="ltr"
-                    className={`px-2.5 py-2 font-mono font-bold whitespace-nowrap ${
-                      (row.price_change || 0) >= 0 ? 'text-emerald-700' : 'text-rose-600'
-                    }`}
-                  >
-                    {row.price_change !== null
-                      ? `${row.price_change >= 0 ? '+' : ''}${row.price_change.toFixed(2)}`
-                      : '—'}
-                  </td>
-                  <td className="px-2.5 py-2 text-center">
-                    <ResultBadge dir={row.actual_dir} />
-                  </td>
-                  {row.prim.map((v, idx) => (
-                    <td key={`ap-${idx}`} className="px-2 py-2 text-center">
-                      <ElementCell value={v} />
+                      {row.price_change !== null
+                        ? `${row.price_change >= 0 ? '+' : ''}${row.price_change.toFixed(2)}`
+                        : '—'}
                     </td>
-                  ))}
-                  {row.final.map((v, idx) => (
-                    <td key={`af-${idx}`} className="px-2 py-2 text-center">
-                      <ElementCell value={v} />
+                    <td
+                      dir="ltr"
+                      className={`px-2.5 py-2 font-mono font-semibold whitespace-nowrap ${
+                        (row.return_pct || 0) >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                      }`}
+                    >
+                      {row.return_pct !== null
+                        ? `${row.return_pct >= 0 ? '+' : ''}${row.return_pct.toFixed(2)}%`
+                        : '—'}
                     </td>
-                  ))}
-                  <td className="px-2.5 py-2 text-center font-mono font-bold tracking-widest text-violet-700">
-                    {row.geo_fig || '—'}
-                  </td>
-                  <td dir="ltr" className="px-2.5 py-2 text-center font-mono font-bold text-sky-800">
-                    {row.cells?.BCD_Phase || '—'}
-                  </td>
-                </tr>
-              ))}
+                    <td
+                      dir="ltr"
+                      data-testid="twin-projected-close"
+                      className="px-2.5 py-2 font-mono font-extrabold text-amber-950 bg-amber-50/55 whitespace-nowrap"
+                    >
+                      {projClose !== null ? `$${formatPrice(projClose)}` : '—'}
+                    </td>
+                    <td className="px-2.5 py-2 text-center">
+                      <ResultBadge dir={row.actual_dir} />
+                    </td>
+                    {row.prim.map((v, idx) => (
+                      <td key={`ap-${idx}`} className="px-2 py-2 text-center">
+                        <ElementCell value={v} />
+                      </td>
+                    ))}
+                    {row.final.map((v, idx) => (
+                      <td key={`af-${idx}`} className="px-2 py-2 text-center">
+                        <ElementCell value={v} />
+                      </td>
+                    ))}
+                    <td className="px-2.5 py-2 text-center font-mono font-bold tracking-widest text-violet-700">
+                      {row.geo_fig || '—'}
+                    </td>
+                    <td dir="ltr" className="px-2.5 py-2 text-center font-mono font-bold text-sky-800">
+                      {row.cells?.BCD_Phase || '—'}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

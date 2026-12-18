@@ -247,7 +247,16 @@ def test_3sheet_xlsx_export_and_custom_profile_upload(client: TestClient) -> Non
     )
     assert exp_res.status_code == 200
     wb = openpyxl.load_workbook(io.BytesIO(exp_res.content), data_only=True)
-    assert wb.sheetnames == ["Summary_And_Funnel", "Filtered_Rows_94Cols", "Pending_52Days_Radar"]
+    assert wb.sheetnames == [
+        "Summary_And_Funnel",
+        "Filtered_Rows_94Cols",
+        "Pending_52Days_Radar",
+        "Kalshi_Targets_Strikes",
+    ]
+
+    ws4 = wb["Kalshi_Targets_Strikes"]
+    assert ws4.max_row >= 15
+    assert ws4["B2"].value == "2026-12-16"
 
     ws2 = wb["Filtered_Rows_94Cols"]
     assert ws2.max_column == 94
@@ -468,5 +477,257 @@ def test_concurrent_cold_boot_requests_thread_safety(tmp_path: Path) -> None:
         for r in responses:
             assert r.status_code == 200, r.text
             assert r.json()["ok"] is True
+
+
+def test_kalshi_targets_strict_walk_forward_no_leakage(client: TestClient) -> None:
+    """Verify Date < T is strictly enforced in all Kalshi target/strike computations with zero outcome leakage."""
+    for test_date in ("2020-06-15", "2026-12-15", "2026-12-16", "2026-12-17", "2027-02-26"):
+        # 1. Standard Walk-Forward Auto Run (include_today=False): full min_samples >= 5 and Date < test_date
+        wf_res = client.post(
+            "/api/auto/run",
+            json={"target_date": test_date, "include_today": False, "min_samples": 5},
+        ).json()
+        assert wf_res["ok"] is True
+        kt_wf = wf_res["kalshi_targets"]
+        assert kt_wf["strict_walk_forward"] is True
+        assert kt_wf["total_twins"] == wf_res["final_count"] >= 5
+        assert kt_wf["max_twin_date"] is not None and kt_wf["max_twin_date"] < test_date
+
+        # 2. Even if include_today=True is passed, Kalshi empirical targets MUST clip out >= test_date rows
+        auto_res = client.post(
+            "/api/auto/run",
+            json={"target_date": test_date, "include_today": True, "min_samples": 5},
+        ).json()
+        assert auto_res["ok"] is True
+        kt = auto_res["kalshi_targets"]
+        assert kt["strict_walk_forward"] is True
+        assert 1 <= kt["total_twins"] <= auto_res["final_count"]
+        assert kt["max_twin_date"] is not None and kt["max_twin_date"] < test_date
+        for tw in kt["twins"]:
+            assert tw["date"] < test_date
+        for lvl_key in ("tp1", "tp2", "tp3", "min_twin", "best_twin", "adverse_bound"):
+            lvl = kt[lvl_key]
+            assert lvl is not None
+            assert lvl["ref_date"] < test_date
+
+        # Manual query with include_today=True AND an outcome column filter (Actual_Dir):
+        # Kalshi engine must exclude >= test_date rows AND ignore CJ..CP outcome filters to prevent leakage!
+        man_clean = client.post(
+            "/api/manual/query",
+            json={
+                "target_date": test_date,
+                "day_filter": "TARGET_DAY",
+                "include_today": False,
+                "filters": [{"col_key": "GEO-FIG", "mode": "categorical", "values": [], "lock_target": True, "enabled": True}],
+            },
+        ).json()
+        man_with_leak_attempt = client.post(
+            "/api/manual/query",
+            json={
+                "target_date": test_date,
+                "day_filter": "TARGET_DAY",
+                "include_today": True,
+                "filters": [
+                    {"col_key": "GEO-FIG", "mode": "categorical", "values": [], "lock_target": True, "enabled": True},
+                    {"col_key": "Actual_Dir", "mode": "categorical", "values": ["UP"], "enabled": True},
+                ],
+            },
+        ).json()
+        kt_clean = man_clean["kalshi_targets"]
+        kt_guarded = man_with_leak_attempt["kalshi_targets"]
+        assert kt_guarded["total_twins"] == kt_clean["total_twins"]
+        assert kt_guarded["tp2"] == kt_clean["tp2"]
+        for tw in kt_guarded["twins"]:
+            assert tw["date"] < test_date
+
+
+def test_kalshi_down_and_up_barbell_quantile_ordering(client: TestClient) -> None:
+    """
+    Verify directional barbell quantile ordering in both 'pct' and 'dollar' scaling modes:
+      - DOWN signal: P0 > TP1 >= TP2 >= TP3 (sorted by magnitude of descent |drop|)
+      - UP signal:   P0 < TP1 <= TP2 <= TP3
+    """
+    # 2026-12-16 is a verified DOWN signal day; 2026-12-15 & 2026-12-17 are UP signal days
+    down_res = client.post(
+        "/api/auto/run",
+        json={"target_date": "2026-12-16", "scaling_mode": "pct", "strike_step": 10},
+    ).json()["kalshi_targets"]
+    assert down_res["predicted_dir"] == "DOWN"
+    p0_dn = down_res["base_price"]
+    for mode_name in ("pct", "dollar"):
+        m_dn = down_res["modes"][mode_name]
+        assert p0_dn > m_dn["tp1"]["price"] >= m_dn["tp2"]["price"] >= m_dn["tp3"]["price"]
+        assert m_dn["tp3"]["price"] >= m_dn["best_twin"]["price"]
+        assert m_dn["tp1"]["delta"] < 0 and m_dn["tp2"]["delta"] <= m_dn["tp1"]["delta"]
+
+    up_res = client.post(
+        "/api/auto/run",
+        json={"target_date": "2026-12-15", "scaling_mode": "pct", "strike_step": 10},
+    ).json()["kalshi_targets"]
+    assert up_res["predicted_dir"] == "UP"
+    p0_up = up_res["base_price"]
+    for mode_name in ("pct", "dollar"):
+        m_up = up_res["modes"][mode_name]
+        assert p0_up < m_up["tp1"]["price"] <= m_up["tp2"]["price"] <= m_up["tp3"]["price"]
+        assert m_up["tp3"]["price"] <= m_up["best_twin"]["price"]
+
+
+def test_kalshi_strike_ladder_unbiased_total_denominator(client: TestClient) -> None:
+    """
+    Verify strike probabilities strictly use total subset denominator N = N_UP + N_DOWN (never aligned-only),
+    above_count + below_count == N, and prob_above + prob_below == 100.0%.
+    """
+    for step_val in (5.0, 10.0, 15.0, 25.0):
+        res = client.post(
+            "/api/auto/run",
+            json={
+                "target_date": "2026-12-16",
+                "scaling_mode": "pct",
+                "strike_step": step_val,
+                "custom_strike": 3711.25,
+            },
+        ).json()
+        kt = res["kalshi_targets"]
+        n_total = kt["total_twins"]
+        assert n_total == kt["up_twins"] + kt["down_twins"]
+        assert n_total == kt["aligned_count"] + kt["adverse_count"]
+        # Ensure test exercises a non-pure subset so aligned_count < n_total
+        assert kt["adverse_count"] > 0
+
+        for mode_name in ("pct", "dollar"):
+            ladder = kt["modes"][mode_name]["strike_ladder"]
+            assert len(ladder) == 10
+            # Probabilities must be monotonically non-increasing as strike K increases
+            prev_above = n_total
+            for row in ladder:
+                assert row["total_count"] == n_total
+                assert row["above_count"] + row["below_count"] == n_total
+                assert row["above_count"] <= prev_above
+                prev_above = row["above_count"]
+                assert round(row["prob_above"] + row["prob_below"], 2) == 100.0
+                assert row["fair_yes_cents"] == row["prob_above"]
+                assert row["fair_no_cents"] == row["prob_below"]
+                assert 0 <= row["bracket_count"] <= n_total
+                assert 0.0 <= row["prob_bracket"] <= 100.0
+
+            c_eval = kt["modes"][mode_name]["custom_strike_eval"]
+            assert c_eval is not None
+            assert c_eval["strike"] == 3711.25
+            assert c_eval["total_count"] == n_total
+            assert c_eval["above_count"] + c_eval["below_count"] == n_total
+            assert round(c_eval["prob_above"] + c_eval["prob_below"], 2) == 100.0
+
+
+def test_kalshi_edge_cases_pure_subset_pending_p0_and_safe_json(client: TestClient) -> None:
+    """
+    Verify zero NaN/Inf and proper handling of:
+      1. 100% pure subset (adverse_count == 0 -> falls back to conservative min_twin floor)
+      2. Upcoming PENDING days without Open_Price (defaults to latest_settled_close, supports custom_base_price)
+      3. Empty 0-row subset / earliest dataset row (2012-01-09 with 0 prior rows)
+    """
+    # 1. 100% pure subset: ELE-PRIM-2='5 AIR' + ELE-PRIM-4='9 EARTH' + Retro_Count='2' (16/16 DOWN, 0 UP)
+    pure_raw = client.post(
+        "/api/manual/query",
+        json={
+            "target_date": "2026-12-17",
+            "day_filter": "ALL",
+            "include_today": False,
+            "filters": [
+                {"col_key": "ELE-PRIM-2", "mode": "categorical", "values": ["5 AIR"], "enabled": True},
+                {"col_key": "ELE-PRIM-4", "mode": "categorical", "values": ["9 EARTH"], "enabled": True},
+                {"col_key": "Retro_Count", "mode": "categorical", "values": ["2"], "enabled": True},
+            ],
+        },
+    )
+    assert pure_raw.status_code == 200
+    assert b"NaN" not in pure_raw.content and b"Infinity" not in pure_raw.content
+    kt_pure = pure_raw.json()["kalshi_targets"]
+    assert kt_pure["total_twins"] == 16
+    assert kt_pure["predicted_dir"] == "DOWN"
+    assert kt_pure["adverse_count"] == 0
+    assert kt_pure["adverse_bound"]["adverse_count"] == 0
+    assert kt_pure["adverse_bound"]["is_pure_fallback"] is True
+    assert kt_pure["adverse_bound"]["price"] == kt_pure["min_twin"]["price"]
+
+    # 2. PENDING day base_price_source: latest_settled_close (3676.5 on 2026-12-16) vs user_override
+    pend_default = client.post("/api/auto/run", json={"target_date": "2026-12-17"}).json()["kalshi_targets"]
+    assert pend_default["base_price"] == 3676.5
+    assert pend_default["base_price_source"] == "latest_settled_close"
+    assert pend_default["tp1"]["hit"] is None
+
+    pend_override = client.post(
+        "/api/auto/run",
+        json={"target_date": "2026-12-17", "custom_base_price": 3800.0, "scaling_mode": "dollar"},
+    ).json()["kalshi_targets"]
+    assert pend_override["base_price"] == 3800.0
+    assert pend_override["base_price_source"] == "user_override"
+    assert pend_override["scaling_mode"] == "dollar"
+
+    # 3. Earliest date 2012-01-09 (0 prior rows < 2012-01-09) & mutually contradictory manual filters
+    first_day_raw = client.post(
+        "/api/manual/query",
+        json={"target_date": "2012-01-09", "day_filter": "ALL", "include_today": False, "filters": []},
+    )
+    assert first_day_raw.status_code == 200
+    assert b"NaN" not in first_day_raw.content and b"Infinity" not in first_day_raw.content
+    kt_empty = first_day_raw.json()["kalshi_targets"]
+    assert kt_empty["total_twins"] == 0
+    assert kt_empty["tp1"] is None
+    assert kt_empty["tp2"] is None
+    assert kt_empty["adverse_bound"] is None
+
+
+def test_weekly_schedule_walk_forward_target_hit_rates(client: TestClient) -> None:
+    """Verify leak-free Historical Target Hit-Rate backtest across scorecard windows (1m, 3m, 6m, 1y)."""
+    for win in ("1m", "3m", "6m", "1y"):
+        res = client.post(
+            "/api/weekly/schedule",
+            json={"window": win, "include_pending_52": True, "min_samples": 5},
+        )
+        assert res.status_code == 200
+        assert b"NaN" not in res.content
+        body = res.json()
+        s = body["summary"]
+        thr = s["target_hit_rates"]
+
+        assert thr["settled_days"] == s["settled_days"] > 0
+        assert thr["win_days"] == s["settled_wins"] > 0
+        # Because TP1 is closer to P0 than TP2, and TP2 is closer than TP3, hit counts must satisfy TP1 >= TP2 >= TP3!
+        assert thr["tp1_hits"] >= thr["tp2_hits"] >= thr["tp3_hits"] >= 0
+        assert thr["win_day_tp1_hits"] >= thr["win_day_tp2_hits"] >= thr["win_day_tp3_hits"] >= 0
+        assert s["overall_tp1_hit_pct"] >= s["overall_tp2_hit_pct"] >= s["overall_tp3_hit_pct"]
+        assert s["win_day_tp1_hit_pct"] >= s["win_day_tp2_hit_pct"] >= s["win_day_tp3_hit_pct"]
+
+        # Cross-verify exact day-by-day hit counts against Actual_Close vs TP1/TP2
+        counted_tp1 = 0
+        counted_tp2 = 0
+        pending_with_targets = 0
+        for wk in body["weeks"]:
+            for day in wk["days"]:
+                assert day["tp1_price"] is not None and day["tp2_price"] is not None
+                if day["actual_dir"] in ("UP", "DOWN"):
+                    cl = day["close_price"]
+                    assert cl is not None
+                    if day["predicted_dir"] == "UP":
+                        expected_tp1 = cl >= day["tp1_price"] - 1e-9
+                        expected_tp2 = cl >= day["tp2_price"] - 1e-9
+                    else:
+                        expected_tp1 = cl <= day["tp1_price"] + 1e-9
+                        expected_tp2 = cl <= day["tp2_price"] + 1e-9
+                    assert day["tp1_hit"] is expected_tp1
+                    assert day["tp2_hit"] is expected_tp2
+                    if day["tp1_hit"]:
+                        counted_tp1 += 1
+                    if day["tp2_hit"]:
+                        counted_tp2 += 1
+                else:
+                    assert day["tp1_hit"] is None and day["tp2_hit"] is None
+                    assert day["base_price"] == 3676.5
+                    pending_with_targets += 1
+
+        assert counted_tp1 == thr["tp1_hits"]
+        assert counted_tp2 == thr["tp2_hits"]
+        assert pending_with_targets == 52
+
 
 

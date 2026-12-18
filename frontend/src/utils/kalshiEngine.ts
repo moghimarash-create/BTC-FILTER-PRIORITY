@@ -1,0 +1,380 @@
+import {
+  KalshiAdverseBound,
+  KalshiBasePriceSource,
+  KalshiScalingMode,
+  KalshiStrikeRow,
+  KalshiTargetLevel,
+  KalshiTargetsPayload,
+  KalshiTwinPoint,
+} from '../types';
+
+function roundTo(val: number, decimals: number): number {
+  const factor = Math.pow(10, decimals);
+  return Math.round((val + Number.EPSILON) * factor) / factor;
+}
+
+interface InternalTwinCalc extends KalshiTwinPoint {
+  proj_close: number;
+  proj_delta: number;
+  mag: number;
+}
+
+export interface RecomputedKalshiView {
+  base_price: number;
+  base_price_source: KalshiBasePriceSource;
+  default_base_price: number;
+  default_base_price_source: 'actual_open' | 'latest_settled_close';
+  scaling_mode: KalshiScalingMode;
+  strike_step: number;
+  k_center: number;
+  tp1: KalshiTargetLevel | null;
+  tp2: KalshiTargetLevel | null;
+  tp3: KalshiTargetLevel | null;
+  min_twin: KalshiTargetLevel | null;
+  best_twin: KalshiTargetLevel | null;
+  adverse_bound: KalshiAdverseBound | null;
+  strike_ladder: KalshiStrikeRow[];
+  custom_strike_eval: KalshiStrikeRow | null;
+}
+
+/**
+ * Pure 100% empirical client-side mirror of backend `_compute_kalshi_empirical_targets`.
+ * Enables 0ms instant UI updates when editing P0, toggling pct/dollar, switching strike_step, or testing a custom strike,
+ * strictly over the leak-free `Date < Target` Excel twins returned by the backend.
+ */
+export function recomputeKalshiEmpiricalView(
+  kalshi: KalshiTargetsPayload | null | undefined,
+  opts: {
+    customBasePrice?: number | null;
+    scalingMode: KalshiScalingMode;
+    strikeStep: number;
+    customStrike?: number | null;
+  }
+): RecomputedKalshiView | null {
+  if (!kalshi) return null;
+
+  const hasValidOverride =
+    opts.customBasePrice !== null &&
+    opts.customBasePrice !== undefined &&
+    Number.isFinite(opts.customBasePrice) &&
+    opts.customBasePrice > 0;
+
+  const basePrice = hasValidOverride
+    ? roundTo(Number(opts.customBasePrice), 2)
+    : kalshi.default_base_price;
+  const basePriceSource: KalshiBasePriceSource = hasValidOverride
+    ? 'user_override'
+    : kalshi.default_base_price_source;
+
+  const cleanMode: KalshiScalingMode = opts.scalingMode === 'dollar' ? 'dollar' : 'pct';
+  const cleanStep =
+    Number.isFinite(opts.strikeStep) && opts.strikeStep > 0
+      ? Math.max(0.01, roundTo(opts.strikeStep, 4))
+      : 10;
+
+  // Fast path: if parameters match backend's precomputed payload and no custom strike is requested
+  const preMode = kalshi.modes?.[cleanMode];
+  const hasCustomStrike =
+    opts.customStrike !== null &&
+    opts.customStrike !== undefined &&
+    Number.isFinite(opts.customStrike) &&
+    opts.customStrike > 0;
+
+  if (
+    !hasValidOverride &&
+    preMode &&
+    Math.abs(basePrice - kalshi.base_price) < 1e-6 &&
+    Math.abs(cleanStep - kalshi.strike_step) < 1e-6 &&
+    !hasCustomStrike
+  ) {
+    return {
+      base_price: basePrice,
+      base_price_source: basePriceSource,
+      default_base_price: kalshi.default_base_price,
+      default_base_price_source: kalshi.default_base_price_source,
+      scaling_mode: cleanMode,
+      strike_step: cleanStep,
+      k_center: preMode.k_center,
+      tp1: preMode.tp1,
+      tp2: preMode.tp2,
+      tp3: preMode.tp3,
+      min_twin: preMode.min_twin,
+      best_twin: preMode.best_twin,
+      adverse_bound: preMode.adverse_bound,
+      strike_ladder: preMode.strike_ladder,
+      custom_strike_eval: null,
+    };
+  }
+
+  const priceDec = basePrice >= 50 ? 2 : 4;
+  const effDir = kalshi.predicted_dir;
+  const isSettled =
+    (kalshi.actual_dir === 'UP' || kalshi.actual_dir === 'DOWN') &&
+    kalshi.actual_close_price !== null &&
+    kalshi.actual_close_price > 0;
+  const actualClose = kalshi.actual_close_price;
+
+  const alignedItems: InternalTwinCalc[] = [];
+  const adverseItems: InternalTwinCalc[] = [];
+  const allProjCloses: number[] = [];
+
+  for (const tw of kalshi.twins || []) {
+    const pClose =
+      cleanMode === 'pct'
+        ? basePrice * (1.0 + tw.return_pct / 100.0)
+        : basePrice + tw.price_change;
+    const pDelta = cleanMode === 'pct' ? pClose - basePrice : tw.price_change;
+    allProjCloses.push(pClose);
+
+    if (tw.actual_dir === effDir) {
+      alignedItems.push({
+        ...tw,
+        proj_close: pClose,
+        proj_delta: pDelta,
+        mag: effDir === 'DOWN' ? -pDelta : pDelta,
+      });
+    } else {
+      adverseItems.push({
+        ...tw,
+        proj_close: pClose,
+        proj_delta: pDelta,
+        mag: effDir === 'UP' ? -pDelta : pDelta,
+      });
+    }
+  }
+
+  const sortByMagThenDate = (a: InternalTwinCalc, b: InternalTwinCalc) => {
+    if (Math.abs(a.mag - b.mag) > 1e-12) return a.mag - b.mag;
+    return a.date.localeCompare(b.date);
+  };
+  alignedItems.sort(sortByMagThenDate);
+  adverseItems.sort(sortByMagThenDate);
+
+  const extractQuantileTarget = (
+    sortedItems: InternalTwinCalc[],
+    q: number,
+    moveIsDown: boolean
+  ): KalshiTargetLevel | null => {
+    const mLen = sortedItems.length;
+    if (mLen === 0 || basePrice <= 0) return null;
+    const posF = q * (mLen - 1);
+    const lo = Math.floor(posF);
+    const hi = Math.ceil(posF);
+    const frac = posF - lo;
+    const magQ = sortedItems[lo].mag + frac * (sortedItems[hi].mag - sortedItems[lo].mag);
+    const rawDelta = moveIsDown ? -magQ : magQ;
+    const rawPrice = basePrice + rawDelta;
+    const rawPct = basePrice > 0 ? (rawDelta / basePrice) * 100.0 : 0.0;
+
+    const tPrice = roundTo(rawPrice, priceDec);
+    const tDelta = roundTo(rawDelta, priceDec);
+    const tPct = roundTo(rawPct, 3);
+
+    let bestRef = sortedItems[0];
+    let bestDist = Math.abs(bestRef.proj_close - rawPrice);
+    for (let i = 1; i < mLen; i++) {
+      const cand = sortedItems[i];
+      const dCand = Math.abs(cand.proj_close - rawPrice);
+      if (
+        dCand < bestDist - 1e-12 ||
+        (Math.abs(dCand - bestDist) <= 1e-12 && cand.date > bestRef.date)
+      ) {
+        bestDist = dCand;
+        bestRef = cand;
+      }
+    }
+
+    let hitVal: boolean | null = null;
+    if (isSettled && actualClose !== null) {
+      hitVal = moveIsDown ? actualClose <= tPrice + 1e-9 : actualClose >= tPrice - 1e-9;
+    }
+
+    return {
+      price: tPrice,
+      delta: tDelta,
+      pct: tPct,
+      ref_date: bestRef.date,
+      ref_return_pct: roundTo(bestRef.return_pct, 3),
+      ref_price_change: roundTo(bestRef.price_change, 2),
+      ref_open_price: roundTo(bestRef.open_price, 2),
+      ref_close_price: roundTo(bestRef.close_price, 2),
+      hit: hitVal,
+    };
+  };
+
+  const isDownSig = effDir === 'DOWN';
+  const tp1 = extractQuantileTarget(alignedItems, 0.25, isDownSig);
+  const tp2 = extractQuantileTarget(alignedItems, 0.5, isDownSig);
+  const tp3 = extractQuantileTarget(alignedItems, 0.75, isDownSig);
+  const minTwin = extractQuantileTarget(alignedItems, 0.0, isDownSig);
+  const bestTwin = extractQuantileTarget(alignedItems, 1.0, isDownSig);
+
+  let adverseBound: KalshiAdverseBound | null = null;
+  if (adverseItems.length > 0) {
+    const advQ = extractQuantileTarget(adverseItems, 0.5, effDir === 'UP');
+    if (advQ) {
+      adverseBound = {
+        ...advQ,
+        adverse_count: adverseItems.length,
+        is_pure_fallback: false,
+        label: 'میانه همزادهای خلاف‌جهت (Adverse P50)',
+      };
+    }
+  } else if (minTwin) {
+    adverseBound = {
+      ...minTwin,
+      adverse_count: 0,
+      is_pure_fallback: true,
+      label: 'کف محافظه‌کارانه هم‌جهت (زیرمجموعه ۱۰۰٪ خالص)',
+    };
+  }
+
+  const kCenter = basePrice > 0 ? roundTo(Math.floor(basePrice / cleanStep + 0.5) * cleanStep, 4) : 0;
+
+  const evalStrike = (kRaw: number): KalshiStrikeRow => {
+    const kVal = roundTo(kRaw, 4);
+    const kUpper = roundTo(kVal + cleanStep, 4);
+    const offUsd = basePrice > 0 ? roundTo(kVal - basePrice, priceDec) : 0;
+    const offPct = basePrice > 0 ? roundTo(((kVal - basePrice) / basePrice) * 100.0, 2) : 0;
+    const nTot = allProjCloses.length;
+
+    if (nTot === 0 || basePrice <= 0) {
+      return {
+        strike: kVal,
+        bracket_upper: kUpper,
+        offset_from_p0: offUsd,
+        offset_pct: offPct,
+        total_count: 0,
+        above_count: 0,
+        below_count: 0,
+        bracket_count: 0,
+        prob_above: 0,
+        prob_below: 0,
+        prob_bracket: 0,
+        fair_yes_cents: 0,
+        fair_no_cents: 0,
+        fair_bracket_cents: 0,
+        is_center: Math.abs(kVal - kCenter) < 1e-6,
+        tags: Math.abs(kVal - kCenter) < 1e-6 ? ['P0'] : [],
+        actual_settled_above: null,
+        actual_in_bracket: null,
+      };
+    }
+
+    let abCnt = 0;
+    let brCnt = 0;
+    for (const c of allProjCloses) {
+      if (c >= kVal) abCnt++;
+      if (c >= kVal && c < kUpper) brCnt++;
+    }
+    const blCnt = nTot - abCnt;
+    const pAb = roundTo((abCnt / nTot) * 100.0, 2);
+    const pBl = roundTo(100.0 - pAb, 2);
+    const pBr = roundTo((brCnt / nTot) * 100.0, 2);
+
+    const tags: string[] = [];
+    if (Math.abs(kVal - kCenter) < 1e-6) tags.push('P0');
+    const halfSt = cleanStep * 0.5;
+    if (tp1 && Math.abs(kVal - tp1.price) <= halfSt) tags.push('TP1');
+    if (tp2 && Math.abs(kVal - tp2.price) <= halfSt) tags.push('TP2');
+    if (tp3 && Math.abs(kVal - tp3.price) <= halfSt) tags.push('TP3');
+    if (adverseBound && !adverseBound.is_pure_fallback && Math.abs(kVal - adverseBound.price) <= halfSt) {
+      tags.push('ADV');
+    }
+
+    let actAb: boolean | null = null;
+    let actBr: boolean | null = null;
+    if (isSettled && actualClose !== null) {
+      actAb = actualClose >= kVal;
+      actBr = actualClose >= kVal && actualClose < kUpper;
+    }
+
+    return {
+      strike: kVal,
+      bracket_upper: kUpper,
+      offset_from_p0: offUsd,
+      offset_pct: offPct,
+      total_count: nTot,
+      above_count: abCnt,
+      below_count: blCnt,
+      bracket_count: brCnt,
+      prob_above: pAb,
+      prob_below: pBl,
+      prob_bracket: pBr,
+      fair_yes_cents: pAb,
+      fair_no_cents: pBl,
+      fair_bracket_cents: pBr,
+      is_center: Math.abs(kVal - kCenter) < 1e-6,
+      tags,
+      actual_settled_above: actAb,
+      actual_in_bracket: actBr,
+    };
+  };
+
+  const strikeLadder: KalshiStrikeRow[] = [];
+  if (basePrice > 0) {
+    const startOff = effDir === 'UP' ? -3 : -6;
+    const endOff = effDir === 'UP' ? 6 : 3;
+    for (let off = startOff; off <= endOff; off++) {
+      const kCand = roundTo(kCenter + off * cleanStep, 4);
+      if (kCand > 0) {
+        strikeLadder.push(evalStrike(kCand));
+      }
+    }
+  }
+
+  const customStrikeEval = hasCustomStrike ? evalStrike(Number(opts.customStrike)) : null;
+
+  return {
+    base_price: basePrice,
+    base_price_source: basePriceSource,
+    default_base_price: kalshi.default_base_price,
+    default_base_price_source: kalshi.default_base_price_source,
+    scaling_mode: cleanMode,
+    strike_step: cleanStep,
+    k_center: kCenter,
+    tp1,
+    tp2,
+    tp3,
+    min_twin: minTwin,
+    best_twin: bestTwin,
+    adverse_bound: adverseBound,
+    strike_ladder: strikeLadder,
+    custom_strike_eval: customStrikeEval,
+  };
+}
+
+/**
+ * Exact Kalshi Binary Contract Edge (¢) & Quarter-Kelly (%) calculator:
+ *   Edge = Fair_Cents - Market_Cents
+ *   Full_Kelly = (p - c) / (1 - c) = (Fair_Cents - Market_Cents) / (100 - Market_Cents)
+ *   Quarter_Kelly_% = 0.25 * Full_Kelly * 100  (clamped to >= 0)
+ */
+export function computeEdgeAndQuarterKelly(
+  fairCents: number,
+  marketCentsRaw: string | number | null | undefined
+): {
+  valid: boolean;
+  marketCents: number | null;
+  edgeCents: number | null;
+  quarterKellyPct: number | null;
+  isPositiveEv: boolean;
+} {
+  if (marketCentsRaw === null || marketCentsRaw === undefined || String(marketCentsRaw).trim() === '') {
+    return { valid: false, marketCents: null, edgeCents: null, quarterKellyPct: null, isPositiveEv: false };
+  }
+  const m = Number(marketCentsRaw);
+  if (!Number.isFinite(m) || m <= 0 || m >= 100) {
+    return { valid: false, marketCents: null, edgeCents: null, quarterKellyPct: null, isPositiveEv: false };
+  }
+  const edge = roundTo(fairCents - m, 2);
+  const fullKelly = edge > 0 ? edge / (100.0 - m) : 0;
+  const qKellyPct = edge > 0 ? roundTo(0.25 * fullKelly * 100.0, 2) : 0;
+  return {
+    valid: true,
+    marketCents: m,
+    edgeCents: edge,
+    quarterKellyPct: qKellyPct,
+    isPositiveEv: edge > 0,
+  };
+}

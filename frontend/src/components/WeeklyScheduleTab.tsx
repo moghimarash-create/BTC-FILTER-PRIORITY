@@ -7,10 +7,17 @@ import {
   Clock,
   Filter,
   ShieldCheck,
+  Target,
   XCircle,
 } from 'lucide-react';
 import { api } from '../api';
-import { AutoRunResponse, PriorityChain, WeeklyScheduleResponse } from '../types';
+import {
+  AutoRunResponse,
+  KalshiScalingMode,
+  PriorityChain,
+  WeeklyScheduleResponse,
+} from '../types';
+import { KalshiTargetLadderPanel } from './KalshiTargetLadderPanel';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 
 interface Props {
@@ -23,6 +30,10 @@ interface Props {
   activeChain: PriorityChain | null;
   data: WeeklyScheduleResponse | null;
   onJumpToManualWithDay: (date: string) => void;
+  scalingMode?: KalshiScalingMode;
+  onChangeScalingMode?: (mode: KalshiScalingMode) => void;
+  strikeStep?: number;
+  onChangeStrikeStep?: (step: number) => void;
 }
 
 export const WeeklyScheduleTab: React.FC<Props> = ({
@@ -35,6 +46,10 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
   activeChain,
   data,
   onJumpToManualWithDay,
+  scalingMode = 'pct',
+  onChangeScalingMode,
+  strikeStep = 10,
+  onChangeStrikeStep,
 }) => {
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
   const [drillCache, setDrillCache] = useState<Record<string, AutoRunResponse>>({});
@@ -60,6 +75,8 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
         order_mode: activeChain?.order_mode || 'priority',
         steps: activeChain?.steps,
         method_badge: activeChain?.method_badge,
+        scaling_mode: scalingMode,
+        strike_step: strikeStep,
       });
       setDrillCache((prev) => ({ ...prev, [dateStr]: res }));
     } finally {
@@ -95,6 +112,20 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
               <span className="px-2.5 py-0.5 rounded bg-slate-900 text-amber-300 font-mono font-extrabold">
                 {summary.settled_wins}/{summary.settled_days} WIN ({summary.overall_win_rate_pct}%)
               </span>
+
+              {summary.overall_tp1_hit_pct !== undefined && (
+                <span
+                  data-testid="weekly-tp-hit-summary"
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-teal-50 text-teal-950 border border-teal-300 font-bold"
+                  title="نرخ اصابت تارگت‌های ۱۷:۰۰ در کل روزهای تسویه‌شده بازه (بدون نشت داده)"
+                >
+                  <Target className="h-3.5 w-3.5 text-teal-700" />
+                  <span>
+                    اصابت TP1: <b className="font-mono">{summary.overall_tp1_hit_pct.toFixed(1)}%</b> | TP2:{' '}
+                    <b className="font-mono">{(summary.overall_tp2_hit_pct ?? 0).toFixed(1)}%</b>
+                  </span>
+                </span>
+              )}
 
               <span className="px-2.5 py-0.5 rounded bg-amber-50 text-amber-950 border border-amber-300 font-bold">
                 هفته‌های ≥۸۰٪:{' '}
@@ -179,6 +210,8 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                 <th className="px-3 py-2 text-center text-emerald-700">WIN</th>
                 <th className="px-3 py-2 text-center text-rose-600">LOSS</th>
                 <th className="px-3 py-2 text-center">WIN RATE %</th>
+                <th className="px-3 py-2 text-center text-teal-800">TP1 HIT %</th>
+                <th className="px-3 py-2 text-center text-amber-800">TP2 HIT %</th>
                 <th className="px-3 py-2 text-right">NET PNL ($)</th>
               </tr>
             </thead>
@@ -191,6 +224,12 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                   <td className="px-3 py-1.5 text-center font-bold text-rose-600">{m.losses}</td>
                   <td className="px-3 py-1.5 text-center font-extrabold text-slate-900">
                     {m.win_rate_pct}%
+                  </td>
+                  <td className="px-3 py-1.5 text-center font-bold text-teal-800">
+                    {m.tp1_hit_pct !== undefined ? `${m.tp1_hit_pct}%` : '—'}
+                  </td>
+                  <td className="px-3 py-1.5 text-center font-bold text-amber-800">
+                    {m.tp2_hit_pct !== undefined ? `${m.tp2_hit_pct}%` : '—'}
                   </td>
                   <td
                     className={`px-3 py-1.5 text-right font-bold ${
@@ -206,7 +245,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
         </section>
       )}
 
-      {/* Week-by-Week Cards with Click-to-Expand Inline Day Narrowing & Excel Rows */}
+      {/* Week-by-Week Cards with Click-to-Expand Inline Kalshi Strike Panel, Day Narrowing & Excel Rows */}
       <div className="space-y-3">
         {(data?.weeks || []).map((wk) => {
           const isPurePending = wk.settled_days === 0 && wk.pending_days > 0;
@@ -250,6 +289,11 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                       >
                         {wk.wins}/{wk.settled_days} برد ({wr}%)
                       </span>
+                      {wk.tp1_hits !== undefined && (
+                        <span className="px-2 py-0.5 rounded bg-teal-50 text-teal-900 border border-teal-200 font-mono text-[11px] font-bold">
+                          TP1: {wk.tp1_hits}/{wk.settled_days} · TP2: {wk.tp2_hits ?? 0}/{wk.settled_days}
+                        </span>
+                      )}
                       <span
                         dir="ltr"
                         className={`font-mono font-extrabold ${
@@ -268,15 +312,16 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* Daily Rows inside Week (Click any row to expand exact Excel rows & narrowing path inline!) */}
+              {/* Daily Rows inside Week (Click any row to expand Kalshi Strike Ladder + exact Excel rows inline!) */}
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-right" dir="rtl">
                   <thead className="bg-slate-50/70 border-b border-slate-100 text-slate-500 text-[10px] font-bold">
                     <tr>
-                      <th className="px-3 py-2">تاریخ (کلیک = بازکردن ردیف‌های اکسل)</th>
+                      <th className="px-3 py-2">تاریخ (کلیک = استرایک کالشی و همزادها)</th>
                       <th className="px-2.5 py-2">روز هفته</th>
                       <th className="px-2.5 py-2">قیمت و تغییر</th>
                       <th className="px-2.5 py-2 text-center">سیگنال اکسل</th>
+                      <th className="px-2.5 py-2">تارگت ۱۷:۰۰ (TP1 / TP2)</th>
                       <th className="px-2.5 py-2 text-center">تسویه واقعی</th>
                       <th className="px-2.5 py-2 text-center">نتیجه</th>
                       <th className="px-2.5 py-2 text-center">زیرمجموعه اکسل (UP/DN)</th>
@@ -310,21 +355,86 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                               {d.day_persian || d.day}
                             </td>
                             <td className="px-2.5 py-2 font-mono text-slate-700 whitespace-nowrap" dir="ltr">
-                              {formatPrice(d.price)}
-                              {d.price_change !== null && (
-                                <span
-                                  className={`text-[10px] ml-1.5 font-bold ${
-                                    d.price_change >= 0 ? 'text-emerald-700' : 'text-rose-600'
-                                  }`}
-                                >
-                                  ({d.price_change >= 0 ? '+' : ''}
-                                  {d.price_change}$)
+                              {d.price !== null ? (
+                                <>
+                                  {formatPrice(d.price)}
+                                  {d.price_change !== null && (
+                                    <span
+                                      className={`text-[10px] ml-1.5 font-bold ${
+                                        d.price_change >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                                      }`}
+                                    >
+                                      ({d.price_change >= 0 ? '+' : ''}
+                                      {d.price_change}$)
+                                    </span>
+                                  )}
+                                </>
+                              ) : d.base_price ? (
+                                <span className="text-[11px] text-sky-800 font-semibold" title="قیمت پایه آخرین تسویه اکسل">
+                                  P₀: ${formatPrice(d.base_price)}
                                 </span>
+                              ) : (
+                                '—'
                               )}
                             </td>
                             <td className="px-2.5 py-2 text-center">
                               <ResultBadge dir={d.predicted_dir} />
                             </td>
+
+                            {/* Compact TP1 & TP2 Expected Settlement Targets + Hit Checkmarks */}
+                            <td className="px-2.5 py-1.5 whitespace-nowrap" dir="ltr">
+                              {d.tp1_price && d.tp2_price ? (
+                                <div className="flex flex-col gap-0.5 font-mono text-[10px] tabular-nums">
+                                  <div className="inline-flex items-center gap-1 text-slate-700">
+                                    <span className="font-bold text-teal-800">TP1:</span>
+                                    <span className="font-semibold">${formatPrice(d.tp1_price)}</span>
+                                    <span
+                                      className={
+                                        (d.tp1_pct ?? 0) >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                                      }
+                                    >
+                                      ({(d.tp1_pct ?? 0) >= 0 ? '+' : ''}
+                                      {(d.tp1_pct ?? 0).toFixed(2)}%)
+                                    </span>
+                                    {d.tp1_hit !== null && d.tp1_hit !== undefined && (
+                                      <span
+                                        className={`font-extrabold ${
+                                          d.tp1_hit ? 'text-emerald-600' : 'text-slate-400'
+                                        }`}
+                                        title={d.tp1_hit ? 'TP1 اصابت کرد' : 'به TP1 نرسید'}
+                                      >
+                                        {d.tp1_hit ? '✓' : '✕'}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="inline-flex items-center gap-1 text-slate-900">
+                                    <span className="font-extrabold text-amber-700">★TP2:</span>
+                                    <span className="font-extrabold">${formatPrice(d.tp2_price)}</span>
+                                    <span
+                                      className={`font-bold ${
+                                        (d.tp2_pct ?? 0) >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                                      }`}
+                                    >
+                                      ({(d.tp2_pct ?? 0) >= 0 ? '+' : ''}
+                                      {(d.tp2_pct ?? 0).toFixed(2)}%)
+                                    </span>
+                                    {d.tp2_hit !== null && d.tp2_hit !== undefined && (
+                                      <span
+                                        className={`font-extrabold ${
+                                          d.tp2_hit ? 'text-emerald-600' : 'text-slate-400'
+                                        }`}
+                                        title={d.tp2_hit ? 'TP2 اصابت کرد' : 'به TP2 نرسید'}
+                                      >
+                                        {d.tp2_hit ? '✓' : '✕'}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+
                             <td className="px-2.5 py-2 text-center">
                               <ResultBadge dir={d.actual_dir} />
                             </td>
@@ -373,16 +483,26 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                             </td>
                           </tr>
 
-                          {/* Inline Expanded Narrowing Steps & Exact Excel Rows for Day T */}
+                          {/* Inline Expanded Kalshi Strike Fair-Value Panel + Narrowing Steps & Exact Excel Rows for Day T */}
                           {isExpanded && (
                             <tr className="bg-slate-50/95">
-                              <td colSpan={9} className="p-3 border-b-2 border-amber-300 space-y-3">
+                              <td colSpan={10} className="p-3 border-b-2 border-amber-300 space-y-3">
                                 {loadingDay === d.date && !detail ? (
                                   <div className="py-4 text-center text-xs text-slate-500">
-                                    در حال استخراج مسیر باریک‌سازی و ردیف‌های اکسل روز {d.date}...
+                                    در حال استخراج تارگت‌های ۱۷:۰۰ کالشی، مسیر باریک‌سازی و ردیف‌های اکسل روز {d.date}...
                                   </div>
                                 ) : detail ? (
-                                  <div className="space-y-2.5">
+                                  <div className="space-y-3">
+                                    {/* Full Inline Kalshi Barbell Target & Strike Fair-Value Panel */}
+                                    <KalshiTargetLadderPanel
+                                      kalshi={detail.kalshi_targets}
+                                      scalingMode={scalingMode}
+                                      onChangeScalingMode={onChangeScalingMode}
+                                      strikeStep={strikeStep}
+                                      onChangeStrikeStep={onChangeStrikeStep}
+                                      titlePrefix={`روز ${d.date}`}
+                                    />
+
                                     {/* Step pills summary */}
                                     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                                       <span className="font-extrabold text-slate-800">
@@ -420,6 +540,8 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                                             <th className="px-2 py-1.5">DAY</th>
                                             <th className="px-2 py-1.5">PRICE</th>
                                             <th className="px-2 py-1.5">Δ USD</th>
+                                            <th className="px-2 py-1.5">RET %</th>
+                                            <th className="px-2 py-1.5 bg-amber-50 text-amber-950">PROJ 17:00</th>
                                             <th className="px-2 py-1.5 text-center">RESULT</th>
                                             <th className="px-2 py-1.5 text-center">PRIM-1..4</th>
                                             <th className="px-2 py-1.5 text-center">FINAL-1..4</th>
@@ -452,6 +574,26 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                                               >
                                                 {r.price_change !== null
                                                   ? `${r.price_change >= 0 ? '+' : ''}${r.price_change.toFixed(1)}`
+                                                  : '—'}
+                                              </td>
+                                              <td
+                                                dir="ltr"
+                                                className={`px-2 py-1 font-mono font-semibold ${
+                                                  (r.return_pct || 0) >= 0
+                                                    ? 'text-emerald-700'
+                                                    : 'text-rose-600'
+                                                }`}
+                                              >
+                                                {r.return_pct !== null
+                                                  ? `${r.return_pct >= 0 ? '+' : ''}${r.return_pct.toFixed(2)}%`
+                                                  : '—'}
+                                              </td>
+                                              <td
+                                                dir="ltr"
+                                                className="px-2 py-1 font-mono font-extrabold text-amber-950 bg-amber-50/50"
+                                              >
+                                                {r.projected_close !== null && r.projected_close !== undefined
+                                                  ? `$${formatPrice(r.projected_close)}`
                                                   : '—'}
                                               </td>
                                               <td className="px-2 py-1 text-center">

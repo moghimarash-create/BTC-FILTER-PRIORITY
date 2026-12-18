@@ -171,6 +171,10 @@ export const api = {
     page_size: number;
     full_columns: boolean;
     extra_dropdown_cols: string[];
+    custom_base_price?: number | null;
+    scaling_mode?: 'pct' | 'dollar';
+    strike_step?: number;
+    custom_strike?: number | null;
   }): Promise<ManualDayResponse> {
     const encoded = encodeURIComponent(JSON.stringify(payload));
     return requestJson(`/api/manual/query?q=${encoded}`);
@@ -185,6 +189,10 @@ export const api = {
     order_mode?: string;
     method_badge?: string;
     steps?: ChainStep[];
+    custom_base_price?: number | null;
+    scaling_mode?: 'pct' | 'dollar';
+    strike_step?: number;
+    custom_strike?: number | null;
   }): Promise<AutoRunResponse> {
     const encoded = encodeURIComponent(JSON.stringify(payload));
     return requestJson(`/api/auto/run?q=${encoded}`);
@@ -200,6 +208,7 @@ export const api = {
     start_date?: string;
     end_date?: string;
     steps?: ChainStep[];
+    scaling_mode?: 'pct' | 'dollar';
   }): Promise<WeeklyScheduleResponse> {
     const encoded = encodeURIComponent(JSON.stringify(payload));
     return requestJson(`/api/weekly/schedule?q=${encoded}`);
@@ -222,6 +231,10 @@ export const api = {
     target_date?: string;
     walk_forward: boolean;
     daily_only: boolean;
+    day_filter?: string;
+    custom_base_price?: number | null;
+    scaling_mode?: 'pct' | 'dollar';
+    strike_step?: number;
   }): Promise<void> {
     const encoded = encodeURIComponent(JSON.stringify(payload));
     const res = await fetch(`/api/export/xlsx?q=${encoded}`);

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import bisect
 import datetime
+import math
 import threading
 import time
 from pathlib import Path
@@ -201,13 +202,38 @@ class _IndexedDataset:
 
         self.settled_dates: List[str] = [self.dates[p] for p in self.settled_positions]
         self.up_mask: int = 0
+        self.valid_settled_mask: int = 0
+        self.settled_opens: List[Optional[float]] = []
+        self.settled_closes: List[Optional[float]] = []
         self.settled_price_changes: List[float] = []
-        p_chg_list = self.num_by_col.get(91, [0.0] * self.total_daily)
+        self.settled_returns: List[float] = []
+        p_open_list = self.num_by_col.get(89, [None] * self.total_daily)
+        p_close_list = self.num_by_col.get(90, [None] * self.total_daily)
+        p_chg_list = self.num_by_col.get(91, [None] * self.total_daily)
+        p_ret_list = self.num_by_col.get(92, [None] * self.total_daily)
 
         for s_bit, pos in enumerate(self.settled_positions):
             if self.actual_dirs[pos] == "UP":
                 self.up_mask |= 1 << s_bit
-            self.settled_price_changes.append(float(p_chg_list[pos] or 0.0))
+            op_v = p_open_list[pos]
+            cl_v = p_close_list[pos]
+            ch_v = p_chg_list[pos]
+            rt_v = p_ret_list[pos]
+            self.settled_opens.append(op_v)
+            self.settled_closes.append(cl_v)
+            self.settled_price_changes.append(float(ch_v) if ch_v is not None else 0.0)
+            self.settled_returns.append(float(rt_v) if rt_v is not None else 0.0)
+            if (
+                op_v is not None
+                and op_v > 0
+                and cl_v is not None
+                and cl_v > 0
+                and ch_v is not None
+                and rt_v is not None
+                and not (math.isnan(op_v) or math.isnan(cl_v) or math.isnan(ch_v) or math.isnan(rt_v))
+                and not (math.isinf(op_v) or math.isinf(cl_v) or math.isinf(ch_v) or math.isinf(rt_v))
+            ):
+                self.valid_settled_mask |= 1 << s_bit
         self.down_mask: int = ((1 << self.num_settled) - 1) ^ self.up_mask
 
         # Pre-index exact formatted string masks over settled_positions for ALL non-blank columns (1..94)
@@ -741,6 +767,408 @@ class SmartNarrowingEngine:
             resolved.append((sp, mode, tol))
         return resolved
 
+    # ---- Kalshi 17:00 ET Empirical Barbell Target & Strike Fair-Value Engine ----
+    def _compute_kalshi_empirical_targets(
+        self,
+        idx_ds: _IndexedDataset,
+        target_pos: int,
+        pool_mask: int,
+        predicted_dir: str,
+        custom_base_price: Optional[float] = None,
+        scaling_mode: str = "pct",
+        strike_step: float = 10.0,
+        custom_strike: Optional[float] = None,
+        include_ladder: bool = True,
+        include_twins: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Pure 100% empirical database target & Kalshi 17:00 ET strike fair-value engine.
+        - Strictly enforces Walk-Forward `Date < Target` and valid settled price/return fields (zero leakage).
+        - Zero linear regression, zero normal distribution assumptions — 100% empirical Excel row quantiles & counts.
+        - Unbiased total denominator `N = N_UP + N_DOWN` for all strike probabilities (`0..100¢`).
+        """
+        t_date = idx_ds.dates[target_pos]
+        actual_dir = idx_ds.actual_dirs[target_pos]
+        actual_open = idx_ds.num_by_col[89][target_pos]
+        actual_close = idx_ds.num_by_col[90][target_pos]
+
+        # Resolve latest settled close strictly prior to t_date (for PENDING / missing Open_Price fallback)
+        cutoff_sb = bisect.bisect_left(idx_ds.settled_dates, t_date)
+        latest_settled_date: Optional[str] = None
+        latest_settled_close: Optional[float] = None
+        search_from = (cutoff_sb - 1) if cutoff_sb > 0 else (idx_ds.num_settled - 1)
+        for sb_chk in range(search_from, -1, -1):
+            cl_chk = idx_ds.settled_closes[sb_chk]
+            if cl_chk is not None and not math.isnan(cl_chk) and not math.isinf(cl_chk) and cl_chk > 0:
+                latest_settled_close = round(float(cl_chk), 4)
+                latest_settled_date = idx_ds.settled_dates[sb_chk]
+                break
+
+        if (
+            actual_open is not None
+            and not math.isnan(actual_open)
+            and not math.isinf(actual_open)
+            and actual_open > 0
+        ):
+            default_base_price = round(float(actual_open), 2)
+            default_base_source = "actual_open"
+        elif latest_settled_close is not None and latest_settled_close > 0:
+            default_base_price = round(float(latest_settled_close), 2)
+            default_base_source = "latest_settled_close"
+        else:
+            default_base_price = 0.0
+            default_base_source = "latest_settled_close"
+
+        use_override = False
+        if custom_base_price is not None:
+            try:
+                cbp = float(custom_base_price)
+                if not math.isnan(cbp) and not math.isinf(cbp) and cbp > 0:
+                    use_override = True
+                    base_price = round(cbp, 2)
+            except (TypeError, ValueError):
+                use_override = False
+
+        if not use_override:
+            base_price = default_base_price
+            base_price_source = default_base_source
+        else:
+            base_price_source = "user_override"
+
+        price_dec = 2 if base_price >= 50.0 else 4
+        clean_mode = "dollar" if str(scaling_mode).strip().lower() == "dollar" else "pct"
+        try:
+            clean_step = float(strike_step) if strike_step is not None else 10.0
+            if math.isnan(clean_step) or math.isinf(clean_step) or clean_step <= 0:
+                clean_step = 10.0
+        except (TypeError, ValueError):
+            clean_step = 10.0
+        clean_step = max(0.01, round(clean_step, 4))
+
+        # Strictly enforce Walk-Forward Date < Target & valid settled price/return mask
+        wf_strict_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=False)
+        safe_mask = pool_mask & wf_strict_mask & idx_ds.valid_settled_mask
+
+        # Extract all surviving leak-free settled twin bits
+        s_bits_asc: List[int] = []
+        m_iter = safe_mask
+        sum_chg_safe = 0.0
+        while m_iter:
+            lsb = m_iter & -m_iter
+            sb = lsb.bit_length() - 1
+            s_bits_asc.append(sb)
+            sum_chg_safe += idx_ds.settled_price_changes[sb]
+            m_iter ^= lsb
+
+        total_twins = len(s_bits_asc)
+        up_twins = (safe_mask & idx_ds.up_mask).bit_count()
+        down_twins = total_twins - up_twins
+        max_twin_date = idx_ds.settled_dates[s_bits_asc[-1]] if s_bits_asc else None
+
+        if predicted_dir in ("UP", "DOWN"):
+            eff_dir = predicted_dir
+        elif up_twins > down_twins:
+            eff_dir = "UP"
+        elif down_twins > up_twins:
+            eff_dir = "DOWN"
+        else:
+            eff_dir = "UP" if sum_chg_safe >= 0 else "DOWN"
+
+        aligned_count = up_twins if eff_dir == "UP" else down_twins
+        adverse_count = total_twins - aligned_count
+        is_settled_day = actual_dir in ("UP", "DOWN") and actual_close is not None and actual_close > 0
+
+        def _extract_quantile_target(
+            sorted_items: List[Dict[str, Any]],
+            q: float,
+            move_is_down: bool,
+        ) -> Optional[Dict[str, Any]]:
+            m_len = len(sorted_items)
+            if m_len == 0 or base_price <= 0:
+                return None
+            pos_f = q * (m_len - 1)
+            lo_i = int(math.floor(pos_f))
+            hi_i = int(math.ceil(pos_f))
+            frac = pos_f - lo_i
+            mag_q = sorted_items[lo_i]["mag"] + frac * (sorted_items[hi_i]["mag"] - sorted_items[lo_i]["mag"])
+            raw_delta = -mag_q if move_is_down else mag_q
+            raw_price = base_price + raw_delta
+            raw_pct = (raw_delta / base_price * 100.0) if base_price > 0 else 0.0
+
+            t_price = round(raw_price, price_dec)
+            t_delta = round(raw_delta, price_dec)
+            t_pct = round(raw_pct, 3)
+
+            # Closest real Excel reference row inside sorted_items
+            best_ref = sorted_items[0]
+            best_dist = abs(best_ref["proj_close"] - raw_price)
+            for cand in sorted_items[1:]:
+                d_cand = abs(cand["proj_close"] - raw_price)
+                if d_cand < best_dist - 1e-12 or (abs(d_cand - best_dist) <= 1e-12 and cand["date"] > best_ref["date"]):
+                    best_dist = d_cand
+                    best_ref = cand
+
+            hit_val: Optional[bool] = None
+            if is_settled_day and actual_close is not None:
+                if move_is_down:
+                    hit_val = bool(actual_close <= t_price + 1e-9)
+                else:
+                    hit_val = bool(actual_close >= t_price - 1e-9)
+
+            return {
+                "price": t_price,
+                "delta": t_delta,
+                "pct": t_pct,
+                "ref_date": best_ref["date"],
+                "ref_return_pct": round(best_ref["return_pct"], 3),
+                "ref_price_change": round(best_ref["price_change"], 2),
+                "ref_open_price": round(best_ref["open_price"], 2),
+                "ref_close_price": round(best_ref["close_price"], 2),
+                "hit": hit_val,
+            }
+
+        def _build_mode_payload(mode_key: str) -> Dict[str, Any]:
+            aligned_items: List[Dict[str, Any]] = []
+            adverse_items: List[Dict[str, Any]] = []
+            all_proj_closes: List[float] = []
+
+            for sb in s_bits_asc:
+                d_str = idx_ds.settled_dates[sb]
+                is_up_twin = bool((idx_ds.up_mask >> sb) & 1)
+                t_dir = "UP" if is_up_twin else "DOWN"
+                ret_v = idx_ds.settled_returns[sb]
+                chg_v = idx_ds.settled_price_changes[sb]
+                op_v = float(idx_ds.settled_opens[sb] or 0.0)
+                cl_v = float(idx_ds.settled_closes[sb] or 0.0)
+
+                if mode_key == "pct":
+                    p_close = base_price * (1.0 + ret_v / 100.0)
+                    p_delta = p_close - base_price
+                else:
+                    p_close = base_price + chg_v
+                    p_delta = chg_v
+
+                all_proj_closes.append(p_close)
+                item = {
+                    "date": d_str,
+                    "actual_dir": t_dir,
+                    "open_price": op_v,
+                    "close_price": cl_v,
+                    "price_change": chg_v,
+                    "return_pct": ret_v,
+                    "proj_close": p_close,
+                    "proj_delta": p_delta,
+                    "mag": 0.0,
+                }
+                if t_dir == eff_dir:
+                    # Directional magnitude in signal direction: +delta for UP, -delta (abs drop) for DOWN
+                    item["mag"] = (-p_delta) if eff_dir == "DOWN" else p_delta
+                    aligned_items.append(item)
+                else:
+                    # Adverse move magnitude against signal direction
+                    item["mag"] = (-p_delta) if eff_dir == "UP" else p_delta
+                    adverse_items.append(item)
+
+            aligned_items.sort(key=lambda x: (x["mag"], x["date"]))
+            adverse_items.sort(key=lambda x: (x["mag"], x["date"]))
+
+            is_down_sig = eff_dir == "DOWN"
+            tp1 = _extract_quantile_target(aligned_items, 0.25, is_down_sig)
+            tp2 = _extract_quantile_target(aligned_items, 0.50, is_down_sig)
+            tp3 = _extract_quantile_target(aligned_items, 0.75, is_down_sig)
+            min_twin = _extract_quantile_target(aligned_items, 0.00, is_down_sig)
+            best_twin = _extract_quantile_target(aligned_items, 1.00, is_down_sig)
+
+            adverse_bound: Optional[Dict[str, Any]] = None
+            if len(adverse_items) > 0:
+                # Adverse moves are DOWN when signal is UP, and UP when signal is DOWN
+                adv_q = _extract_quantile_target(adverse_items, 0.50, move_is_down=(eff_dir == "UP"))
+                if adv_q is not None:
+                    adverse_bound = {
+                        **adv_q,
+                        "adverse_count": len(adverse_items),
+                        "is_pure_fallback": False,
+                        "label": "میانه همزادهای خلاف‌جهت (Adverse P50)",
+                    }
+            elif min_twin is not None:
+                # 100% pure subset (N_adverse == 0): report smallest aligned move as conservative floor
+                adverse_bound = {
+                    **min_twin,
+                    "adverse_count": 0,
+                    "is_pure_fallback": True,
+                    "label": "کف محافظه‌کارانه هم‌جهت (زیرمجموعه ۱۰۰٪ خالص)",
+                }
+
+            k_center = round(math.floor(base_price / clean_step + 0.5) * clean_step, 4) if base_price > 0 else 0.0
+
+            def _eval_strike(k_raw: float) -> Dict[str, Any]:
+                k_val = round(float(k_raw), 4)
+                k_up_bound = round(k_val + clean_step, 4)
+                off_usd = round(k_val - base_price, price_dec) if base_price > 0 else 0.0
+                off_pct = round((k_val - base_price) / base_price * 100.0, 2) if base_price > 0 else 0.0
+                n_tot = len(all_proj_closes)
+
+                if n_tot == 0 or base_price <= 0:
+                    return {
+                        "strike": k_val,
+                        "bracket_upper": k_up_bound,
+                        "offset_from_p0": off_usd,
+                        "offset_pct": off_pct,
+                        "total_count": 0,
+                        "above_count": 0,
+                        "below_count": 0,
+                        "bracket_count": 0,
+                        "prob_above": 0.0,
+                        "prob_below": 0.0,
+                        "prob_bracket": 0.0,
+                        "fair_yes_cents": 0.0,
+                        "fair_no_cents": 0.0,
+                        "fair_bracket_cents": 0.0,
+                        "is_center": abs(k_val - k_center) < 1e-6,
+                        "tags": ["P0"] if abs(k_val - k_center) < 1e-6 else [],
+                        "actual_settled_above": None,
+                        "actual_in_bracket": None,
+                    }
+
+                ab_cnt = sum(1 for c in all_proj_closes if c >= k_val)
+                bl_cnt = n_tot - ab_cnt
+                br_cnt = sum(1 for c in all_proj_closes if k_val <= c < k_up_bound)
+                p_ab = round(ab_cnt / n_tot * 100.0, 2)
+                p_bl = round(100.0 - p_ab, 2)
+                p_br = round(br_cnt / n_tot * 100.0, 2)
+
+                tags: List[str] = []
+                if abs(k_val - k_center) < 1e-6:
+                    tags.append("P0")
+                half_st = clean_step * 0.5
+                if tp1 and abs(k_val - tp1["price"]) <= half_st:
+                    tags.append("TP1")
+                if tp2 and abs(k_val - tp2["price"]) <= half_st:
+                    tags.append("TP2")
+                if tp3 and abs(k_val - tp3["price"]) <= half_st:
+                    tags.append("TP3")
+                if adverse_bound and not adverse_bound["is_pure_fallback"] and abs(k_val - adverse_bound["price"]) <= half_st:
+                    tags.append("ADV")
+
+                act_ab: Optional[bool] = None
+                act_br: Optional[bool] = None
+                if is_settled_day and actual_close is not None:
+                    act_ab = bool(actual_close >= k_val)
+                    act_br = bool(k_val <= actual_close < k_up_bound)
+
+                return {
+                    "strike": k_val,
+                    "bracket_upper": k_up_bound,
+                    "offset_from_p0": off_usd,
+                    "offset_pct": off_pct,
+                    "total_count": n_tot,
+                    "above_count": ab_cnt,
+                    "below_count": bl_cnt,
+                    "bracket_count": br_cnt,
+                    "prob_above": p_ab,
+                    "prob_below": p_bl,
+                    "prob_bracket": p_br,
+                    "fair_yes_cents": p_ab,
+                    "fair_no_cents": p_bl,
+                    "fair_bracket_cents": p_br,
+                    "is_center": abs(k_val - k_center) < 1e-6,
+                    "tags": tags,
+                    "actual_settled_above": act_ab,
+                    "actual_in_bracket": act_br,
+                }
+
+            strike_ladder: List[Dict[str, Any]] = []
+            custom_eval: Optional[Dict[str, Any]] = None
+            if include_ladder and base_price > 0:
+                offsets = range(-3, 7) if eff_dir == "UP" else range(-6, 4)
+                for off in offsets:
+                    k_cand = round(k_center + off * clean_step, 4)
+                    if k_cand > 0:
+                        strike_ladder.append(_eval_strike(k_cand))
+                if custom_strike is not None:
+                    try:
+                        cs_f = float(custom_strike)
+                        if not math.isnan(cs_f) and not math.isinf(cs_f) and cs_f > 0:
+                            custom_eval = _eval_strike(cs_f)
+                    except (TypeError, ValueError):
+                        custom_eval = None
+
+            return {
+                "scaling_mode": mode_key,
+                "k_center": k_center,
+                "tp1": tp1,
+                "tp2": tp2,
+                "tp3": tp3,
+                "min_twin": min_twin,
+                "best_twin": best_twin,
+                "adverse_bound": adverse_bound,
+                "strike_ladder": strike_ladder,
+                "custom_strike_eval": custom_eval,
+            }
+
+        if include_ladder:
+            pct_payload = _build_mode_payload("pct")
+            dollar_payload = _build_mode_payload("dollar")
+            active_payload = dollar_payload if clean_mode == "dollar" else pct_payload
+            modes_dict = {"pct": pct_payload, "dollar": dollar_payload}
+        else:
+            active_payload = _build_mode_payload(clean_mode)
+            modes_dict = {clean_mode: active_payload}
+
+        twins_list: List[Dict[str, Any]] = []
+        if include_twins:
+            for sb in reversed(s_bits_asc):
+                ret_v = idx_ds.settled_returns[sb]
+                chg_v = idx_ds.settled_price_changes[sb]
+                p_cl_pct = round(base_price * (1.0 + ret_v / 100.0), price_dec) if base_price > 0 else 0.0
+                p_cl_usd = round(base_price + chg_v, price_dec) if base_price > 0 else 0.0
+                twins_list.append(
+                    {
+                        "date": idx_ds.settled_dates[sb],
+                        "actual_dir": "UP" if ((idx_ds.up_mask >> sb) & 1) else "DOWN",
+                        "open_price": round(float(idx_ds.settled_opens[sb] or 0.0), 2),
+                        "close_price": round(float(idx_ds.settled_closes[sb] or 0.0), 2),
+                        "price_change": round(chg_v, 2),
+                        "return_pct": round(ret_v, 4),
+                        "projected_close_pct": p_cl_pct,
+                        "projected_close_dollar": p_cl_usd,
+                    }
+                )
+
+        return {
+            "target_date": t_date,
+            "strict_walk_forward": True,
+            "max_twin_date": max_twin_date,
+            "predicted_dir": eff_dir,
+            "actual_dir": actual_dir,
+            "actual_open_price": round(float(actual_open), 2) if (actual_open is not None and actual_open > 0) else None,
+            "actual_close_price": round(float(actual_close), 2) if (actual_close is not None and actual_close > 0) else None,
+            "latest_settled_date": latest_settled_date,
+            "latest_settled_close": round(float(latest_settled_close), 2) if latest_settled_close else None,
+            "default_base_price": default_base_price,
+            "default_base_price_source": default_base_source,
+            "base_price": base_price,
+            "base_price_source": base_price_source,
+            "scaling_mode": clean_mode,
+            "strike_step": clean_step,
+            "total_twins": total_twins,
+            "up_twins": up_twins,
+            "down_twins": down_twins,
+            "aligned_count": aligned_count,
+            "adverse_count": adverse_count,
+            "k_center": active_payload["k_center"],
+            "tp1": active_payload["tp1"],
+            "tp2": active_payload["tp2"],
+            "tp3": active_payload["tp3"],
+            "min_twin": active_payload["min_twin"],
+            "best_twin": active_payload["best_twin"],
+            "adverse_bound": active_payload["adverse_bound"],
+            "strike_ladder": active_payload["strike_ladder"],
+            "custom_strike_eval": active_payload["custom_strike_eval"],
+            "modes": modes_dict,
+            "twins": twins_list,
+        }
+
     # ---- 1. Single-Day Auto Narrowing (Powers Tab 2 & Sticky Live Target Badge) ----
     def run_auto_for_target(
         self,
@@ -755,6 +1183,10 @@ class SmartNarrowingEngine:
         include_today: bool = False,
         method_badge: str = "GOLD-WEEKLY-90+",
         order_mode: str = "priority",
+        custom_base_price: Optional[float] = None,
+        scaling_mode: str = "pct",
+        strike_step: float = 10.0,
+        custom_strike: Optional[float] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl)
@@ -795,11 +1227,34 @@ class SmartNarrowingEngine:
         else:
             outcome = "UNKNOWN"
 
+        kalshi_targets = self._compute_kalshi_empirical_targets(
+            idx_ds=idx_ds,
+            target_pos=t_pos,
+            pool_mask=pool_mask,
+            predicted_dir=pred_dir,
+            custom_base_price=custom_base_price,
+            scaling_mode=scaling_mode,
+            strike_step=strike_step,
+            custom_strike=custom_strike,
+            include_ladder=True,
+            include_twins=True,
+        )
+        p0_val = kalshi_targets["base_price"]
+        p_dec = 2 if p0_val >= 50.0 else 4
+        use_dollar = kalshi_targets["scaling_mode"] == "dollar"
+
         chain_col_keys = [sp.col_key for sp, _, _ in resolved_chain]
-        final_rows = [
-            idx_ds.format_row_summary(pos, compact=True, extra_keys=chain_col_keys)
-            for pos in matched_positions[:200]
-        ]
+        final_rows = []
+        for pos in matched_positions[:200]:
+            r_sum = idx_ds.format_row_summary(pos, compact=True, extra_keys=chain_col_keys)
+            ret_v = r_sum["return_pct"]
+            chg_v = r_sum["price_change"]
+            proj_pct = round(p0_val * (1.0 + float(ret_v) / 100.0), p_dec) if (p0_val > 0 and ret_v is not None) else None
+            proj_usd = round(p0_val + float(chg_v), p_dec) if (p0_val > 0 and chg_v is not None) else None
+            r_sum["projected_close_pct"] = proj_pct
+            r_sum["projected_close_dollar"] = proj_usd
+            r_sum["projected_close"] = proj_usd if use_dollar else proj_pct
+            final_rows.append(r_sum)
 
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -823,6 +1278,7 @@ class SmartNarrowingEngine:
             "avg_price_change": round(sum_chg / final_n, 2) if final_n > 0 else 0.0,
             "steps": ev["steps_trace"],
             "final_rows": final_rows,
+            "kalshi_targets": kalshi_targets,
         }
 
     # ---- Helper: Compile a single Manual/Excel AutoFilter rule into a bitmask ----
@@ -1042,6 +1498,10 @@ class SmartNarrowingEngine:
         page_size: int = 20,
         full_columns: bool = False,
         extra_dropdown_cols: Sequence[str] = (),
+        custom_base_price: Optional[float] = None,
+        scaling_mode: str = "pct",
+        strike_step: float = 10.0,
+        custom_strike: Optional[float] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl)
@@ -1056,6 +1516,7 @@ class SmartNarrowingEngine:
         target_day_name = target_row["day"]
 
         base_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=include_today)
+        wf_strict_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=False)
 
         resolved_day_name = ""
         if day_filter == "TARGET_DAY" and target_day_name in PERSIAN_WEEKDAY_LABELS:
@@ -1066,8 +1527,10 @@ class SmartNarrowingEngine:
         if resolved_day_name:
             day_mask = idx_ds.cat_masks.get(1, {}).get(resolved_day_name, 0)
             day_pool_mask = base_mask & day_mask
+            kalshi_pool_mask = wf_strict_mask & day_mask
         else:
             day_pool_mask = base_mask
+            kalshi_pool_mask = wf_strict_mask
 
         # Pre-compile each active filter mask so we can compute true Excel contextual facets (excluding self column)
         compiled_filters: List[Tuple[ColumnSpec, int, Dict[str, Any]]] = []
@@ -1087,6 +1550,9 @@ class SmartNarrowingEngine:
             if col_m is not None:
                 compiled_filters.append((sp, col_m, f_st))
                 filtered_mask &= col_m
+                # Never allow outcome/settlement columns (CJ..CP or DAILY PRIC) to leak into Kalshi target pool
+                if not sp.is_outcome:
+                    kalshi_pool_mask &= col_m
                 sub_u = (filtered_mask & idx_ds.up_mask).bit_count()
                 sub_tot = filtered_mask.bit_count()
                 applied_filters_out.append(
@@ -1142,7 +1608,7 @@ class SmartNarrowingEngine:
         q_date = (date_search or "").strip().lower()
         if q_date:
             date_m = 0
-            m_tmp = filtered_mask
+            m_tmp = filtered_mask | kalshi_pool_mask
             while m_tmp:
                 lsb = m_tmp & -m_tmp
                 sb = lsb.bit_length() - 1
@@ -1152,7 +1618,8 @@ class SmartNarrowingEngine:
                 if q_date in raw_b or q_date in iso_u:
                     date_m |= lsb
                 m_tmp ^= lsb
-            filtered_mask = date_m
+            filtered_mask &= date_m
+            kalshi_pool_mask &= date_m
 
         # Recommend Next Largest-Count Target Filter (matching GOLD-FORMULA-PRIORITY `انتخاب بعدی ★ بیشترین تکرار`)
         active_col_indices = {sp.index for sp, _, _ in compiled_filters}
@@ -1193,6 +1660,24 @@ class SmartNarrowingEngine:
 
         up_c, dn_c, avg_up, avg_dn, sum_chg, matched_positions = self._decode_pool_stats(idx_ds, filtered_mask)
         total_matched = len(matched_positions)
+
+        # Compute leak-free Date < Target Kalshi empirical targets on kalshi_pool_mask
+        k_up = (kalshi_pool_mask & idx_ds.up_mask).bit_count()
+        k_tot = kalshi_pool_mask.bit_count()
+        k_dn = k_tot - k_up
+        k_pred_dir = "UP" if k_up > k_dn else ("DOWN" if k_dn > k_up else "NEUTRAL")
+        kalshi_targets = self._compute_kalshi_empirical_targets(
+            idx_ds=idx_ds,
+            target_pos=t_pos,
+            pool_mask=kalshi_pool_mask,
+            predicted_dir=k_pred_dir,
+            custom_base_price=custom_base_price,
+            scaling_mode=scaling_mode,
+            strike_step=strike_step,
+            custom_strike=custom_strike,
+            include_ladder=True,
+            include_twins=True,
+        )
 
         safe_page = max(1, int(page))
         safe_size = max(10, min(200, int(page_size)))
@@ -1239,6 +1724,7 @@ class SmartNarrowingEngine:
                 "to_row": min(total_matched, start_i + safe_size),
             },
             "rows": rows_out,
+            "kalshi_targets": kalshi_targets,
         }
 
     # ---- 3. Week-by-Week, Monthly Rollup & 52-Day Forward Schedule (100% Day Coverage) ----
@@ -1256,6 +1742,7 @@ class SmartNarrowingEngine:
         include_pending_52: bool = True,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        scaling_mode: str = "pct",
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl)
@@ -1302,6 +1789,14 @@ class SmartNarrowingEngine:
         pending_up = 0
         pending_dn = 0
 
+        # Leak-free Walk-Forward Historical Target Hit-Rate counters
+        tp1_hits = 0
+        tp2_hits = 0
+        tp3_hits = 0
+        win_day_tp1_hits = 0
+        win_day_tp2_hits = 0
+        win_day_tp3_hits = 0
+
         for pos in eval_positions:
             d_iso = idx_ds.dates[pos]
             init_pool = idx_ds.walk_forward_pool_mask(d_iso, include_today=False)
@@ -1325,6 +1820,24 @@ class SmartNarrowingEngine:
             pchg = float(idx_ds.num_by_col[91][pos] or 0.0)
             day_pnl = 0.0
 
+            kt = self._compute_kalshi_empirical_targets(
+                idx_ds=idx_ds,
+                target_pos=pos,
+                pool_mask=ev["pool_mask"],
+                predicted_dir=pred_dir,
+                scaling_mode=scaling_mode,
+                include_ladder=False,
+                include_twins=False,
+            )
+            tp1_obj = kt["tp1"]
+            tp2_obj = kt["tp2"]
+            tp3_obj = kt["tp3"]
+            adv_obj = kt["adverse_bound"]
+
+            tp1_hit_flag: Optional[bool] = None
+            tp2_hit_flag: Optional[bool] = None
+            tp3_hit_flag: Optional[bool] = None
+
             if act_dir in ("UP", "DOWN"):
                 is_win = pred_dir == act_dir
                 outcome = "WIN" if is_win else "LOSS"
@@ -1343,13 +1856,40 @@ class SmartNarrowingEngine:
                 day_pnl = pchg if pred_dir == "UP" else -pchg
                 total_pnl += day_pnl
 
+                tp1_hit_flag = bool(tp1_obj["hit"]) if (tp1_obj and tp1_obj["hit"] is not None) else False
+                tp2_hit_flag = bool(tp2_obj["hit"]) if (tp2_obj and tp2_obj["hit"] is not None) else False
+                tp3_hit_flag = bool(tp3_obj["hit"]) if (tp3_obj and tp3_obj["hit"] is not None) else False
+
+                if tp1_hit_flag:
+                    tp1_hits += 1
+                    if is_win:
+                        win_day_tp1_hits += 1
+                if tp2_hit_flag:
+                    tp2_hits += 1
+                    if is_win:
+                        win_day_tp2_hits += 1
+                if tp3_hit_flag:
+                    tp3_hits += 1
+                    if is_win:
+                        win_day_tp3_hits += 1
+
                 ym = d_iso[:7]
                 if ym not in months_dict:
-                    months_dict[ym] = {"month": ym, "days": 0, "wins": 0, "losses": 0, "pnl_usd": 0.0}
+                    months_dict[ym] = {
+                        "month": ym,
+                        "days": 0,
+                        "wins": 0,
+                        "losses": 0,
+                        "pnl_usd": 0.0,
+                        "tp1_hits": 0,
+                        "tp2_hits": 0,
+                    }
                 months_dict[ym]["days"] += 1
                 months_dict[ym]["wins"] += 1 if is_win else 0
                 months_dict[ym]["losses"] += 0 if is_win else 1
                 months_dict[ym]["pnl_usd"] = round(months_dict[ym]["pnl_usd"] + day_pnl, 2)
+                months_dict[ym]["tp1_hits"] += 1 if tp1_hit_flag else 0
+                months_dict[ym]["tp2_hits"] += 1 if tp2_hit_flag else 0
             else:
                 outcome = "PENDING"
                 if pred_dir == "UP":
@@ -1368,6 +1908,8 @@ class SmartNarrowingEngine:
                     "dropped_days": 0,
                     "wins": 0,
                     "losses": 0,
+                    "tp1_hits": 0,
+                    "tp2_hits": 0,
                     "win_rate_pct": None,
                     "pnl_usd": 0.0,
                     "days": [],
@@ -1380,6 +1922,10 @@ class SmartNarrowingEngine:
                     wk["wins"] += 1
                 else:
                     wk["losses"] += 1
+                if tp1_hit_flag:
+                    wk["tp1_hits"] += 1
+                if tp2_hit_flag:
+                    wk["tp2_hits"] += 1
                 wk["pnl_usd"] = round(wk["pnl_usd"] + day_pnl, 2)
             else:
                 wk["pending_days"] += 1
@@ -1392,6 +1938,10 @@ class SmartNarrowingEngine:
                     "day_persian": PERSIAN_WEEKDAY_LABELS.get(idx_ds.str_by_col[1][pos], idx_ds.str_by_col[1][pos]),
                     "weekday": idx_ds.str_by_col[22][pos],
                     "price": idx_ds.num_by_col[90][pos] or idx_ds.num_by_col[89][pos],
+                    "open_price": kt["actual_open_price"],
+                    "close_price": kt["actual_close_price"],
+                    "base_price": kt["base_price"],
+                    "base_price_source": kt["base_price_source"],
                     "price_change": round(pchg, 2) if act_dir in ("UP", "DOWN") else None,
                     "actual_dir": act_dir,
                     "predicted_dir": pred_dir,
@@ -1407,6 +1957,20 @@ class SmartNarrowingEngine:
                     "applied_preview": " ➔ ".join(ev["applied_summary"][:5]),
                     "geo_fig": idx_ds.str_by_col[19][pos],
                     "bcd_phase": idx_ds.str_by_col[50][pos],
+                    "tp1_price": tp1_obj["price"] if tp1_obj else None,
+                    "tp1_pct": tp1_obj["pct"] if tp1_obj else None,
+                    "tp1_delta": tp1_obj["delta"] if tp1_obj else None,
+                    "tp1_hit": tp1_hit_flag,
+                    "tp2_price": tp2_obj["price"] if tp2_obj else None,
+                    "tp2_pct": tp2_obj["pct"] if tp2_obj else None,
+                    "tp2_delta": tp2_obj["delta"] if tp2_obj else None,
+                    "tp2_hit": tp2_hit_flag,
+                    "tp3_price": tp3_obj["price"] if tp3_obj else None,
+                    "tp3_pct": tp3_obj["pct"] if tp3_obj else None,
+                    "tp3_delta": tp3_obj["delta"] if tp3_obj else None,
+                    "tp3_hit": tp3_hit_flag,
+                    "adverse_price": adv_obj["price"] if adv_obj else None,
+                    "adverse_pct": adv_obj["pct"] if adv_obj else None,
                 }
             )
 
@@ -1430,13 +1994,23 @@ class SmartNarrowingEngine:
             m_item = months_dict[ym_key]
             m_item["win_rate_pct"] = round(m_item["wins"] / m_item["days"] * 100.0, 2) if m_item["days"] > 0 else 0.0
             m_item["net_wins"] = m_item["wins"] - m_item["losses"]
+            m_item["tp1_hit_pct"] = round(m_item["tp1_hits"] / m_item["days"] * 100.0, 1) if m_item["days"] > 0 else 0.0
+            m_item["tp2_hit_pct"] = round(m_item["tp2_hits"] / m_item["days"] * 100.0, 1) if m_item["days"] > 0 else 0.0
             monthly_list.append(m_item)
 
         settled_losses = settled_total - settled_wins
+        overall_tp1_pct = round(tp1_hits / settled_total * 100.0, 1) if settled_total > 0 else 0.0
+        overall_tp2_pct = round(tp2_hits / settled_total * 100.0, 1) if settled_total > 0 else 0.0
+        overall_tp3_pct = round(tp3_hits / settled_total * 100.0, 1) if settled_total > 0 else 0.0
+        win_tp1_pct = round(win_day_tp1_hits / settled_wins * 100.0, 1) if settled_wins > 0 else 0.0
+        win_tp2_pct = round(win_day_tp2_hits / settled_wins * 100.0, 1) if settled_wins > 0 else 0.0
+        win_tp3_pct = round(win_day_tp3_hits / settled_wins * 100.0, 1) if settled_wins > 0 else 0.0
+
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "window": window,
             "order_mode": order_mode,
+            "scaling_mode": "dollar" if str(scaling_mode).strip().lower() == "dollar" else "pct",
             "min_samples": safe_min,
             "coverage_pct": 100.0,
             "dropped_days": 0,
@@ -1469,6 +2043,34 @@ class SmartNarrowingEngine:
                 "pending_days": len(idx_ds.pending_positions) if (include_pending_52 and not end_iso) else 0,
                 "pending_up": pending_up,
                 "pending_down": pending_dn,
+                "tp1_hits": tp1_hits,
+                "tp2_hits": tp2_hits,
+                "tp3_hits": tp3_hits,
+                "overall_tp1_hit_pct": overall_tp1_pct,
+                "overall_tp2_hit_pct": overall_tp2_pct,
+                "overall_tp3_hit_pct": overall_tp3_pct,
+                "win_day_tp1_hits": win_day_tp1_hits,
+                "win_day_tp2_hits": win_day_tp2_hits,
+                "win_day_tp3_hits": win_day_tp3_hits,
+                "win_day_tp1_hit_pct": win_tp1_pct,
+                "win_day_tp2_hit_pct": win_tp2_pct,
+                "win_day_tp3_hit_pct": win_tp3_pct,
+                "target_hit_rates": {
+                    "settled_days": settled_total,
+                    "win_days": settled_wins,
+                    "tp1_hits": tp1_hits,
+                    "tp2_hits": tp2_hits,
+                    "tp3_hits": tp3_hits,
+                    "overall_tp1_hit_pct": overall_tp1_pct,
+                    "overall_tp2_hit_pct": overall_tp2_pct,
+                    "overall_tp3_hit_pct": overall_tp3_pct,
+                    "win_day_tp1_hits": win_day_tp1_hits,
+                    "win_day_tp2_hits": win_day_tp2_hits,
+                    "win_day_tp3_hits": win_day_tp3_hits,
+                    "win_day_tp1_hit_pct": win_tp1_pct,
+                    "win_day_tp2_hit_pct": win_tp2_pct,
+                    "win_day_tp3_hit_pct": win_tp3_pct,
+                },
             },
             "monthly_breakdown": monthly_list,
             "weeks": weeks_list,
