@@ -20,10 +20,12 @@ import {
   ManualDayResponse,
   ManualFilterInput,
   PriorityChain,
+  TimeframeMode,
   WeeklyScheduleResponse,
 } from './types';
 
 export const App: React.FC = () => {
+  const [timeframe, setTimeframe] = useState<TimeframeMode>('daily');
   const [activeTab, setActiveTab] = useState<ActiveTab>('manual');
   const [allColumns, setAllColumns] = useState<ColumnSchemaItem[]>([]);
 
@@ -32,7 +34,7 @@ export const App: React.FC = () => {
   const [audit, setAudit] = useState<DatasetAudit | null>(null);
   const [hasServiceAccountEnv, setHasServiceAccountEnv] = useState<boolean>(false);
 
-  // Header switch: شمول تاریخ خودِ روز (controls Manual Day grid pool; Auto, Weekly & Kalshi Targets are always leak-safe Date < Target)
+  // Header switch: شمول تاریخ خودِ روز / هفته (controls Manual grid pool; Auto, Weekly & Kalshi Targets are always leak-safe Date < Target)
   const [includeToday, setIncludeToday] = useState<boolean>(false);
   const [targetDate, setTargetDate] = useState<string>('2026-12-16');
 
@@ -51,6 +53,14 @@ export const App: React.FC = () => {
   const [manualData, setManualData] = useState<ManualDayResponse | null>(null);
 
   // Priority Chains & Live Scorecard / Auto / Weekly states
+  const [chainsByTf, setChainsByTf] = useState<Record<TimeframeMode, PriorityChain[]>>({
+    daily: [],
+    weekly: [],
+  });
+  const [activeChainIdByTf, setActiveChainIdByTf] = useState<Record<TimeframeMode, string>>({
+    daily: 'gold-weekly-90plus',
+    weekly: 'gold-weekly-raw-default',
+  });
   const [chains, setChains] = useState<PriorityChain[]>([]);
   const [activeChainId, setActiveChainId] = useState<string>('gold-weekly-90plus');
   const [minSamples, setMinSamples] = useState<number>(5);
@@ -80,12 +90,68 @@ export const App: React.FC = () => {
     setTargetDate(nextDate);
   }, []);
 
+  const handleSwitchTimeframe = useCallback(
+    async (nextTf: TimeframeMode, explicitTargetDate?: string) => {
+      if (nextTf === timeframe) {
+        if (explicitTargetDate) {
+          handleSelectTargetDate(explicitTargetDate);
+        }
+        return;
+      }
+      if (nextTf === 'weekly' && audit && (audit.weekly_rows ?? 0) === 0) {
+        notify('این دیتاست ردیف WEEKLY ندارد؛ ابتدا دیتاست کامل روزانه+هفتگی را انتخاب کنید.', true);
+        return;
+      }
+      try {
+        let tfChains = chainsByTf[nextTf];
+        let tfActiveId = activeChainIdByTf[nextTf];
+        if (!tfChains || tfChains.length === 0) {
+          const chainRes = await api.getPriorityChains(nextTf);
+          tfChains = chainRes.chains;
+          tfActiveId = chainRes.active_chain_id;
+          setChainsByTf((prev) => ({ ...prev, [nextTf]: tfChains }));
+          setActiveChainIdByTf((prev) => ({ ...prev, [nextTf]: tfActiveId }));
+        }
+        const tfActiveChain = tfChains.find((c) => c.id === tfActiveId) || tfChains[0] || null;
+        const nextTarget =
+          explicitTargetDate ||
+          (nextTf === 'weekly'
+            ? audit?.weekly_first_pending_date ||
+              audit?.weekly_last_settled_date ||
+              audit?.weekly_max_date ||
+              '2026-12-18'
+            : audit?.last_settled_date || audit?.max_date || '2026-12-16');
+
+        setTimeframe(nextTf);
+        setChains(tfChains);
+        setActiveChainId(tfActiveId);
+        setMinSamples(tfActiveChain?.min_samples ?? (nextTf === 'weekly' ? 4 : 5));
+        setCustomBasePrice(null);
+        setManualFilters([]);
+        setIncludeToday(false);
+        setPage(1);
+        setDayFilter(nextTf === 'weekly' ? 'ALL' : 'TARGET_DAY');
+        setKalshiStrikeStep(nextTf === 'weekly' ? 25 : 10);
+        setWeeklyWindow((prev) => {
+          if (nextTf === 'weekly' && prev === '1m') return '3m';
+          if (nextTf === 'daily' && prev === '2y') return '1m';
+          return prev;
+        });
+        setTargetDate(nextTarget);
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : 'خطا در تغییر افق زمانی', true);
+      }
+    },
+    [timeframe, audit, chainsByTf, activeChainIdByTf, handleSelectTargetDate, notify]
+  );
+
   const loadInitial = useCallback(async () => {
     try {
-      const [schemaRes, profRes, chainRes] = await Promise.all([
+      const [schemaRes, profRes, dailyChainRes, weeklyChainRes] = await Promise.all([
         api.getSchema(),
         api.getProfiles(),
-        api.getPriorityChains(),
+        api.getPriorityChains('daily'),
+        api.getPriorityChains('weekly'),
       ]);
       setAllColumns(schemaRes.columns);
       setProfiles(profRes.profiles);
@@ -97,9 +163,17 @@ export const App: React.FC = () => {
           profRes.active_audit.last_settled_date || profRes.active_audit.max_date || '2026-12-16'
         );
       }
-      setChains(chainRes.chains);
-      setActiveChainId(chainRes.active_chain_id);
-      setMinSamples(chainRes.active_chain?.min_samples ?? 5);
+      setChainsByTf({
+        daily: dailyChainRes.chains,
+        weekly: weeklyChainRes.chains,
+      });
+      setActiveChainIdByTf({
+        daily: dailyChainRes.active_chain_id,
+        weekly: weeklyChainRes.active_chain_id,
+      });
+      setChains(dailyChainRes.chains);
+      setActiveChainId(dailyChainRes.active_chain_id);
+      setMinSamples(dailyChainRes.active_chain?.min_samples ?? 5);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در راه‌اندازی اولیه', true);
     }
@@ -117,6 +191,7 @@ export const App: React.FC = () => {
     try {
       const res = await api.runAutoNarrowing({
         profile_id: activeProfileId,
+        timeframe,
         target_date: targetDate,
         include_today: false,
         min_samples: minSamples,
@@ -127,20 +202,21 @@ export const App: React.FC = () => {
       });
       setAutoData(res);
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'خطا در اجرای خودکار روز هدف', true);
+      notify(err instanceof Error ? err.message : 'خطا در اجرای خودکار هدف', true);
     }
-  }, [activeProfileId, targetDate, minSamples, activeChain, notify]);
+  }, [activeProfileId, timeframe, targetDate, minSamples, activeChain, notify]);
 
   useEffect(() => {
     refreshAuto();
   }, [refreshAuto]);
 
-  // Always keep Live Win/Loss Scorecard & Weekly Schedule synced (~8ms query)
+  // Always keep Live Win/Loss Scorecard & Weekly Schedule synced (~5-8ms query)
   const refreshWeekly = useCallback(async () => {
     if (!activeProfileId || !activeChain) return;
     try {
       const res = await api.getWeeklySchedule({
         profile_id: activeProfileId,
+        timeframe,
         window: weeklyWindow,
         min_samples: minSamples,
         max_cap: activeChain.max_cap ?? null,
@@ -151,20 +227,30 @@ export const App: React.FC = () => {
       });
       setWeeklyData(res);
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'خطا در محاسبه کارنامه هفتگی', true);
+      notify(err instanceof Error ? err.message : 'خطا در محاسبه کارنامه', true);
     }
-  }, [activeProfileId, weeklyWindow, minSamples, activeChain, includePending52, kalshiScalingMode, notify]);
+  }, [
+    activeProfileId,
+    timeframe,
+    weeklyWindow,
+    minSamples,
+    activeChain,
+    includePending52,
+    kalshiScalingMode,
+    notify,
+  ]);
 
   useEffect(() => {
     refreshWeekly();
   }, [refreshWeekly]);
 
-  // Refresh Manual Day Query whenever activeTab is manual (or filters/target change)
+  // Refresh Manual Query whenever activeTab is manual (or filters/target/timeframe change)
   const refreshManual = useCallback(async () => {
     if (!activeProfileId) return;
     try {
       const res = await api.queryManualDay({
         profile_id: activeProfileId,
+        timeframe,
         target_date: targetDate,
         day_filter: dayFilter,
         include_today: includeToday,
@@ -181,6 +267,7 @@ export const App: React.FC = () => {
     }
   }, [
     activeProfileId,
+    timeframe,
     targetDate,
     dayFilter,
     includeToday,
@@ -198,7 +285,7 @@ export const App: React.FC = () => {
     }
   }, [activeTab, refreshManual]);
 
-  // Copy applied steps of the active Priority Chain on Target Day T directly into Manual Excel AutoFilters!
+  // Copy applied steps of the active Priority Chain on Target Day/Week T directly into Manual Excel AutoFilters!
   const handleCopyChainToManualFilters = useCallback(() => {
     if (!autoData) return;
     const appliedSteps = autoData.steps.filter((s) => s.status === 'APPLIED');
@@ -207,7 +294,7 @@ export const App: React.FC = () => {
     const nextExtras = new Set<string>(extraCols);
 
     for (const st of appliedSteps) {
-      if (st.col_key === 'DAY') {
+      if (st.col_key === 'DAY' && timeframe === 'daily') {
         nextDayFilter = 'TARGET_DAY';
         continue;
       }
@@ -241,9 +328,9 @@ export const App: React.FC = () => {
     setPage(1);
     setActiveTab('manual');
     notify(
-      `${appliedSteps.length} پله اعمال‌شده روز ${autoData.target_date} (${autoData.up_count}U/${autoData.down_count}D) به پنل فیلتر دستی AutoFilter منتقل شد.`
+      `${appliedSteps.length} پله اعمال‌شده ${timeframe === 'weekly' ? 'هفته' : 'روز'} ${autoData.target_date} (${autoData.up_count}U/${autoData.down_count}D) به پنل فیلتر دستی AutoFilter منتقل شد.`
     );
-  }, [autoData, extraCols, notify]);
+  }, [autoData, extraCols, timeframe, notify]);
 
   const handleSync = async () => {
     setIsSyncing(true);
@@ -266,7 +353,17 @@ export const App: React.FC = () => {
     try {
       const res = await api.uploadDataset(activeProfileId, file);
       setAudit(res.audit);
-      if (res.audit.last_settled_date) handleSelectTargetDate(res.audit.last_settled_date);
+      if (timeframe === 'weekly' && (res.audit.weekly_rows ?? 0) === 0) {
+        await handleSwitchTimeframe('daily', res.audit.last_settled_date || res.audit.max_date);
+      } else if (timeframe === 'weekly') {
+        if (res.audit.weekly_first_pending_date || res.audit.weekly_last_settled_date) {
+          handleSelectTargetDate(
+            res.audit.weekly_first_pending_date || res.audit.weekly_last_settled_date || targetDate
+          );
+        }
+      } else if (res.audit.last_settled_date) {
+        handleSelectTargetDate(res.audit.last_settled_date);
+      }
       notify(res.message);
       refreshManual();
       refreshAuto();
@@ -289,10 +386,12 @@ export const App: React.FC = () => {
     reset_defaults?: boolean;
     delete_chain_id?: string;
   }) => {
-    const res = await api.savePriorityChain(payload);
+    const res = await api.savePriorityChain({ ...payload, timeframe });
+    setChainsByTf((prev) => ({ ...prev, [timeframe]: res.chains }));
+    setActiveChainIdByTf((prev) => ({ ...prev, [timeframe]: res.active_chain_id }));
     setChains(res.chains);
     setActiveChainId(res.active_chain_id);
-    setMinSamples(res.active_chain?.min_samples ?? 5);
+    setMinSamples(res.active_chain?.min_samples ?? (timeframe === 'weekly' ? 4 : 5));
   };
 
   const handleDownloadXlsx = async () => {
@@ -300,10 +399,11 @@ export const App: React.FC = () => {
     try {
       await api.downloadXlsx({
         profile_id: activeProfileId,
+        timeframe,
         filters: manualFilters,
         target_date: targetDate,
         walk_forward: !includeToday,
-        daily_only: true,
+        daily_only: timeframe === 'daily',
         day_filter: dayFilter,
         custom_base_price: customBasePrice,
         scaling_mode: kalshiScalingMode,
@@ -341,6 +441,8 @@ export const App: React.FC = () => {
       )}
 
       <HeaderBar
+        timeframe={timeframe}
+        onChangeTimeframe={(tf) => handleSwitchTimeframe(tf)}
         activeTab={activeTab}
         onChangeTab={setActiveTab}
         includeToday={includeToday}
@@ -361,6 +463,7 @@ export const App: React.FC = () => {
       <main className="flex-1 max-w-[1640px] mx-auto w-full px-4 py-3 flex flex-col gap-3">
         {/* 1. Win/Loss Scorecard + Ordered Priority Column Chain Panel */}
         <PriorityFormulaPanel
+          timeframe={timeframe}
           allColumns={allColumns}
           chains={chains}
           activeChain={activeChain}
@@ -377,6 +480,7 @@ export const App: React.FC = () => {
 
         {/* 2. Sticky Target Day & Week Navigation + Live Signal & TP2 17:00 Strip */}
         <StickyTargetNavBar
+          timeframe={timeframe}
           audit={audit}
           targetDate={targetDate}
           onChangeTargetDate={handleSelectTargetDate}
@@ -391,6 +495,8 @@ export const App: React.FC = () => {
         {activeTab === 'manual' && (
           <ManualDayTab
             profileId={activeProfileId}
+            timeframe={timeframe}
+            onSwitchTimeframe={handleSwitchTimeframe}
             allColumns={allColumns}
             targetDate={targetDate}
             onChangeTargetDate={handleSelectTargetDate}
@@ -423,6 +529,8 @@ export const App: React.FC = () => {
 
         {activeTab === 'auto' && (
           <AutoRunTab
+            timeframe={timeframe}
+            onSwitchTimeframe={handleSwitchTimeframe}
             targetDate={targetDate}
             onChangeTargetDate={handleSelectTargetDate}
             data={autoData}
@@ -439,6 +547,8 @@ export const App: React.FC = () => {
         {activeTab === 'weekly' && (
           <WeeklyScheduleTab
             profileId={activeProfileId}
+            timeframe={timeframe}
+            onSwitchTimeframe={handleSwitchTimeframe}
             windowRange={weeklyWindow}
             onChangeWindowRange={setWeeklyWindow}
             includePending52={includePending52}
@@ -460,6 +570,7 @@ export const App: React.FC = () => {
         {activeTab === 'optimizer' && (
           <PriorityOptimizerTab
             profileId={activeProfileId}
+            timeframe={timeframe}
             allColumns={allColumns}
             activeChain={activeChain}
             chains={chains}
@@ -483,7 +594,21 @@ export const App: React.FC = () => {
           setCustomBasePrice(null);
           if (res.active_audit) {
             setAudit(res.active_audit);
-            setTargetDate(res.active_audit.last_settled_date || res.active_audit.max_date);
+            if (timeframe === 'weekly' && (res.active_audit.weekly_rows ?? 0) === 0) {
+              await handleSwitchTimeframe(
+                'daily',
+                res.active_audit.last_settled_date || res.active_audit.max_date
+              );
+            } else if (timeframe === 'weekly') {
+              setTargetDate(
+                res.active_audit.weekly_first_pending_date ||
+                  res.active_audit.weekly_last_settled_date ||
+                  res.active_audit.weekly_max_date ||
+                  '2026-12-18'
+              );
+            } else {
+              setTargetDate(res.active_audit.last_settled_date || res.active_audit.max_date);
+            }
           }
         }}
         onCreateProfile={async (p) => {

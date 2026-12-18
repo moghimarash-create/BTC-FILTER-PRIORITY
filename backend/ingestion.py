@@ -268,13 +268,22 @@ def rows_to_parquet(
                 padded[18] = geo_raw.zfill(4)
             data_rows.append(padded)
 
-    num_rows = len(data_rows)
-    if num_rows == 0:
+    num_rows_in = len(data_rows)
+    if num_rows_in == 0:
         raise ValueError("هیچ ردیف داده‌ای پس از هدر یافت نشد.")
+
+    from .weekly_aggregator import enrich_rows_with_raw_sum_weekly
+
+    enriched_rows, enriched_meta = enrich_rows_with_raw_sum_weekly(data_rows)
+    num_rows = len(enriched_rows)
 
     row_orders: List[int] = list(range(1, num_rows + 1))
     norm_dates: List[str] = []
     is_daily_list: List[bool] = []
+    is_weekly_list: List[bool] = []
+    week_start_dates: List[str] = []
+    week_end_dates: List[str] = []
+    trading_days_counts: List[int] = []
     actual_dir_list: List[str] = []
 
     str_cols_data: List[List[str]] = [[] for _ in range(94)]
@@ -288,22 +297,28 @@ def rows_to_parquet(
     up_count = 0
     down_count = 0
 
-    for r in data_rows:
-        day_raw = r[0].strip().upper()
-        is_daily = day_raw not in ("WEEKLY", "MONTHLY", "")
+    weekly_count = 0
+    weekly_settled_count = 0
+    weekly_pending_count = 0
+    weekly_up_count = 0
+    weekly_down_count = 0
+
+    for r, meta in zip(enriched_rows, enriched_meta):
+        is_daily = bool(meta["is_daily"])
+        is_weekly = bool(meta["is_weekly"])
+        nd = str(meta["norm_date"] or "")
+        act_dir = str(meta["actual_dir_norm"] or "")
+
         is_daily_list.append(is_daily)
+        is_weekly_list.append(is_weekly)
+        norm_dates.append(nd)
+        week_start_dates.append(str(meta["week_start_date"] or nd))
+        week_end_dates.append(str(meta["week_end_date"] or nd))
+        trading_days_counts.append(int(meta["trading_days_count"] or (1 if is_daily else 0)))
+        actual_dir_list.append(act_dir)
+
         if is_daily:
             daily_count += 1
-
-        nd = normalize_date_str(r[20], r[1])
-        norm_dates.append(nd)
-        # If col U (index 20) was blank on a daily row, populate display Date with normalized date
-        if not r[20].strip() and nd:
-            r[20] = nd
-
-        act_dir = r[92].strip().upper()
-        actual_dir_list.append(act_dir)
-        if is_daily:
             if act_dir == "UP":
                 settled_count += 1
                 up_count += 1
@@ -312,6 +327,16 @@ def rows_to_parquet(
                 down_count += 1
             elif act_dir == "PENDING":
                 pending_count += 1
+        elif is_weekly:
+            weekly_count += 1
+            if act_dir == "UP":
+                weekly_settled_count += 1
+                weekly_up_count += 1
+            elif act_dir == "DOWN":
+                weekly_settled_count += 1
+                weekly_down_count += 1
+            elif act_dir == "PENDING":
+                weekly_pending_count += 1
 
         for idx_0, spec in enumerate(COLUMNS_94):
             val_str = r[idx_0]
@@ -323,9 +348,22 @@ def rows_to_parquet(
         pa.array(row_orders, type=pa.int32()),
         pa.array(norm_dates, type=pa.string()),
         pa.array(is_daily_list, type=pa.bool_()),
+        pa.array(is_weekly_list, type=pa.bool_()),
+        pa.array(week_start_dates, type=pa.string()),
+        pa.array(week_end_dates, type=pa.string()),
+        pa.array(trading_days_counts, type=pa.int32()),
         pa.array(actual_dir_list, type=pa.string()),
     ]
-    field_names: List[str] = ["row_order", "norm_date", "is_daily", "actual_dir_norm"]
+    field_names: List[str] = [
+        "row_order",
+        "norm_date",
+        "is_daily",
+        "is_weekly",
+        "week_start_date",
+        "week_end_date",
+        "trading_days_count",
+        "actual_dir_norm",
+    ]
 
     for idx_0, spec in enumerate(COLUMNS_94):
         field_names.append(spec.str_col)
@@ -348,6 +386,11 @@ def rows_to_parquet(
         "total_rows": num_rows,
         "daily_rows": daily_count,
         "weekly_monthly_rows": num_rows - daily_count,
+        "weekly_rows": weekly_count,
+        "weekly_settled_rows": weekly_settled_count,
+        "weekly_up_rows": weekly_up_count,
+        "weekly_down_rows": weekly_down_count,
+        "weekly_pending_rows": weekly_pending_count,
         "settled_rows": settled_count,
         "up_rows": up_count,
         "down_rows": down_count,

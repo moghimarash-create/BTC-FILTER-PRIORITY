@@ -20,6 +20,7 @@ import {
   ManualDayResponse,
   ManualFilterInput,
   RowSummary,
+  TimeframeMode,
 } from '../types';
 import { ColumnHeaderFilterBtn, ExcelAutoFilterPopover } from './ExcelAutoFilterPopover';
 import { KalshiTargetLadderPanel } from './KalshiTargetLadderPanel';
@@ -27,6 +28,8 @@ import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 
 interface Props {
   profileId: string;
+  timeframe?: TimeframeMode;
+  onSwitchTimeframe?: (next: TimeframeMode, targetDate?: string) => void;
   allColumns: ColumnSchemaItem[];
   targetDate: string;
   onChangeTargetDate: (date: string) => void;
@@ -82,6 +85,8 @@ const GROUP_SHORT_LABELS: Record<number, string> = {
 
 export const ManualDayTab: React.FC<Props> = ({
   profileId,
+  timeframe = 'daily',
+  onSwitchTimeframe,
   allColumns,
   targetDate,
   onChangeTargetDate,
@@ -110,6 +115,7 @@ export const ManualDayTab: React.FC<Props> = ({
   strikeStep = 10,
   onChangeStrikeStep,
 }) => {
+  const isWeekly = timeframe === 'weekly';
   const [checkedRows, setCheckedRows] = useState<Record<number, boolean>>({});
   const [colSearch94, setColSearch94] = useState<string>('');
   const [selectedGroupView, setSelectedGroupView] = useState<number>(0); // 0 = compact key cols, 99 = all 94, 1..7 = group
@@ -434,9 +440,11 @@ export const ManualDayTab: React.FC<Props> = ({
       {/* 1. Manual Mode Helper Controls Card (matching GOLD-FORMULA-PRIORITY FormulaPriorityTab) */}
       <section className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-xs space-y-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
-          {/* DAY Filter */}
+          {/* DAY / WEEK-DAYS Filter */}
           <div className="flex items-center gap-1.5">
-            <span className="text-xs text-slate-500 font-medium">روز:</span>
+            <span className="text-xs text-slate-500 font-medium">
+              {isWeekly ? 'نوع هفته:' : 'روز:'}
+            </span>
             <select
               id="day-filter-select"
               value={dayFilter}
@@ -446,15 +454,29 @@ export const ManualDayTab: React.FC<Props> = ({
               }}
               className="h-8 rounded-md border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-1 focus:ring-sky-600"
             >
-              <option value="TARGET_DAY">
-                ★ {data?.target_day_persian || 'روز هدف'} (هدف)
-              </option>
-              <option value="ALL">همه روزهای هفته (ALL)</option>
-              <option value="MONDAY">دوشنبه (Mon)</option>
-              <option value="TUESDAY">سه‌شنبه (Tue)</option>
-              <option value="WEDNESDAY">چهارشنبه (Wed)</option>
-              <option value="THURSDAY">پنجشنبه (Thu)</option>
-              <option value="FRIDAY">جمعه (Fri)</option>
+              {isWeekly ? (
+                <>
+                  <option value="ALL">همه هفته‌ها · ۷۹۰ هفته (ALL)</option>
+                  <option value="TARGET_DAY">
+                    ★ هم‌تعداد روز هفته هدف ({targetRow?.days_badge || targetRow?.cells?.Is_Same_Weekday || '5D'})
+                  </option>
+                  <option value="5D">هفته‌های کامل ۵ روزه (5D)</option>
+                  <option value="4D">هفته‌های تعطیل ۴ روزه (4D)</option>
+                  <option value="3D">هفته‌های کوتاه ۳ روزه (3D)</option>
+                </>
+              ) : (
+                <>
+                  <option value="TARGET_DAY">
+                    ★ {data?.target_day_persian || 'روز هدف'} (هدف)
+                  </option>
+                  <option value="ALL">همه روزهای هفته (ALL)</option>
+                  <option value="MONDAY">دوشنبه (Mon)</option>
+                  <option value="TUESDAY">سه‌شنبه (Tue)</option>
+                  <option value="WEDNESDAY">چهارشنبه (Wed)</option>
+                  <option value="THURSDAY">پنجشنبه (Thu)</option>
+                  <option value="FRIDAY">جمعه (Fri)</option>
+                </>
+              )}
             </select>
           </div>
 
@@ -719,6 +741,8 @@ export const ManualDayTab: React.FC<Props> = ({
       <KalshiTargetLadderPanel
         kalshi={data?.kalshi_targets}
         profileId={profileId}
+        timeframe={timeframe}
+        onSwitchTimeframe={onSwitchTimeframe}
         sourceMode="manual"
         manualFilters={filters}
         dayFilter={dayFilter}
@@ -755,10 +779,10 @@ export const ManualDayTab: React.FC<Props> = ({
                 </th>
                 <th className="px-2 py-2 text-right">
                   <ColumnHeaderFilterBtn
-                    label="DAY"
-                    excelLetter="A"
-                    colKey="DAY"
-                    activeFilter={filterMap['DAY']}
+                    label={isWeekly ? 'DAYS' : 'DAY'}
+                    excelLetter={isWeekly ? 'W' : 'A'}
+                    colKey={isWeekly ? 'Is_Same_Weekday' : 'DAY'}
+                    activeFilter={filterMap[isWeekly ? 'Is_Same_Weekday' : 'DAY']}
                     onOpen={setOpenAutoFilterCol}
                     align="right"
                   />
@@ -780,7 +804,7 @@ export const ManualDayTab: React.FC<Props> = ({
                     colKey="Actual_Dir"
                     activeFilter={filterMap['Actual_Dir']}
                     onOpen={setOpenAutoFilterCol}
-                  />
+                    />
                 </th>
                 {[1, 2, 3, 4].map((idx) => (
                   <th key={`hp-${idx}`} className="px-1.5 py-2 text-center">
@@ -840,13 +864,18 @@ export const ManualDayTab: React.FC<Props> = ({
                     </span>
                   </td>
                   <td className="px-2.5 py-2 ltr-num text-[12px] font-bold text-slate-900 whitespace-nowrap">
-                    {targetRow.date_raw || targetRow.date}
+                    {isWeekly ? targetRow.date : targetRow.date_raw || targetRow.date}
                   </td>
                   <td className="px-2.5 py-2 ltr-num text-[11px] font-semibold text-slate-700 whitespace-nowrap">
                     {targetRow.day}
+                    {isWeekly && (targetRow.days_badge || targetRow.cells?.Is_Same_Weekday) ? (
+                      <span className="ml-1 px-1 py-0.2 rounded bg-indigo-100 border border-indigo-300 text-indigo-900 text-[10px] font-extrabold">
+                        {targetRow.days_badge || targetRow.cells?.Is_Same_Weekday}
+                      </span>
+                    ) : null}
                   </td>
                   <td className="px-2.5 py-2 ltr-num text-[12px] font-semibold text-slate-800 whitespace-nowrap">
-                    {formatPrice(targetRow.price)}
+                    {formatPrice(targetRow.price ?? targetRow.open_price)}
                   </td>
                   <td className="px-2.5 py-2 text-center">
                     <ResultBadge dir={targetRow.actual_dir} />
@@ -926,13 +955,18 @@ export const ManualDayTab: React.FC<Props> = ({
                           type="button"
                           onClick={() => onChangeTargetDate(row.date)}
                           className="hover:text-sky-700 hover:underline"
-                          title="کلیک برای انتخاب به عنوان روز هدف ★"
+                          title="کلیک برای انتخاب به عنوان هدف ★"
                         >
-                          {row.date_raw || row.date}
+                          {isWeekly ? row.date : row.date_raw || row.date}
                         </button>
                       </td>
                       <td className="px-2.5 py-2 ltr-num text-[11px] text-slate-500 whitespace-nowrap">
                         {row.day}
+                        {isWeekly && (row.days_badge || row.cells?.Is_Same_Weekday) ? (
+                          <span className="ml-1 px-1 py-0.2 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-extrabold">
+                            {row.days_badge || row.cells?.Is_Same_Weekday}
+                          </span>
+                        ) : null}
                       </td>
                       <td className="px-2.5 py-2 ltr-num text-[12px] text-slate-700 whitespace-nowrap">
                         {formatPrice(row.price)}
@@ -1055,7 +1089,7 @@ export const ManualDayTab: React.FC<Props> = ({
           <span className="ltr-num font-bold text-slate-700">
             {(data?.pagination.total_rows ?? 0).toLocaleString()}
           </span>
-          <span>ردیف تسویه‌شده اکسل</span>
+          <span>{isWeekly ? 'هفته تسویه‌شده اکسل' : 'ردیف تسویه‌شده اکسل'}</span>
           <span className="text-[11px] text-slate-400 ltr-num">({data?.query_ms ?? 0} ms)</span>
 
           {checkedList.length > 0 && (
@@ -1100,6 +1134,7 @@ export const ManualDayTab: React.FC<Props> = ({
         isOpen={Boolean(openAutoFilterCol)}
         colKey={openAutoFilterCol}
         profileId={profileId}
+        timeframe={timeframe}
         targetDate={targetDate}
         dayFilter={dayFilter}
         includeToday={includeToday}

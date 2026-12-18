@@ -37,6 +37,7 @@ import {
   KalshiTargetLevel,
   KalshiTargetsPayload,
   ManualFilterInput,
+  TimeframeMode,
 } from '../types';
 import {
   computeEdgeAndQuarterKelly,
@@ -54,6 +55,8 @@ import { formatPrice } from './TableBadges';
 interface Props {
   kalshi: KalshiTargetsPayload | null | undefined;
   profileId?: string;
+  timeframe?: TimeframeMode;
+  onSwitchTimeframe?: (next: TimeframeMode, targetDate?: string) => void;
   sourceMode?: 'auto' | 'manual';
   manualFilters?: ManualFilterInput[];
   dayFilter?: string;
@@ -77,9 +80,17 @@ const SOURCE_LABELS: Record<KalshiBasePriceSource, { text: string; badgeClass: s
     text: 'Open واقعی اکسل',
     badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-300',
   },
+  week_open: {
+    text: 'Open ابتدای هفته (تسویه جمعه ۱۷:۰۰ قبل)',
+    badgeClass: 'bg-indigo-50 text-indigo-900 border-indigo-300',
+  },
   latest_settled_close: {
     text: 'آخرین Close تسویه‌شده اکسل',
     badgeClass: 'bg-sky-50 text-sky-800 border-sky-300',
+  },
+  kalshi_implied_spot: {
+    text: 'قیمت ضمنی لحظه‌ای کالشی (شیت عقب‌تر)',
+    badgeClass: 'bg-emerald-100 text-emerald-950 border-emerald-400',
   },
   user_override: {
     text: 'دستی کاربر',
@@ -109,6 +120,8 @@ function formatCentsQuote(val: number | null | undefined): string {
 export const KalshiTargetLadderPanel: React.FC<Props> = ({
   kalshi,
   profileId = 'gold',
+  timeframe = 'daily',
+  onSwitchTimeframe,
   sourceMode = 'auto',
   manualFilters,
   dayFilter = 'TARGET_DAY',
@@ -124,12 +137,13 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   onSelectRefDate,
   onNotify,
 }) => {
+  const isWeekly = timeframe === 'weekly';
   const [expanded, setExpanded] = useState<boolean>(defaultExpanded);
 
   // Support both controlled (shared across App) and uncontrolled (inline per-day Weekly drilldown) modes
   const [localBaseOverride, setLocalBaseOverride] = useState<number | null>(null);
   const [localScalingMode, setLocalScalingMode] = useState<KalshiScalingMode>('pct');
-  const [localStrikeStep, setLocalStrikeStep] = useState<number>(10);
+  const [localStrikeStep, setLocalStrikeStep] = useState<number>(isWeekly ? 25 : 10);
 
   const effCustomBase = customBasePrice !== undefined ? customBasePrice : localBaseOverride;
   const setEffCustomBase = onChangeCustomBasePrice || setLocalBaseOverride;
@@ -191,7 +205,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     [onNotify]
   );
 
-  // Reset selected event & user tab preference when target_date changes
+  // Reset selected event & user tab preference when target_date or timeframe changes
   useEffect(() => {
     if (!kalshi) return;
     setEdgeSide(kalshi.predicted_dir === 'DOWN' ? 'NO' : 'YES');
@@ -203,7 +217,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     setSniperCountOverride(null);
     setSniperPriceOverride(null);
     setSniperTpCentsOverride(null);
-  }, [kalshi?.target_date, kalshi?.predicted_dir]);
+  }, [kalshi?.target_date, kalshi?.predicted_dir, timeframe]);
 
   const manualFiltersKey = useMemo(
     () => (sourceMode === 'manual' ? JSON.stringify(manualFilters || []) : ''),
@@ -233,6 +247,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
       try {
         const res = await api.getKalshiMarkets({
           profile_id: profileId,
+          timeframe,
           target_date: kalshi.target_date,
           event_ticker: selectedEventTicker,
           scaling_mode: effScalingMode,
@@ -250,7 +265,8 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
             res.market_board_status === 'open_matched' ||
             res.market_board_status === 'open_selected' ||
             res.market_board_status === 'settled_matched' ||
-            res.market_board_status === 'settled_selected'
+            res.market_board_status === 'settled_selected' ||
+            res.market_board_status === 'horizon_mismatch_use_weekly'
           ) {
             setBoardTab('live_board');
           } else {
@@ -271,6 +287,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     [
       kalshi?.target_date,
       profileId,
+      timeframe,
       selectedEventTicker,
       effScalingMode,
       effCustomBase,
@@ -296,6 +313,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     expanded,
     kalshi?.target_date,
     profileId,
+    timeframe,
     selectedEventTicker,
     effScalingMode,
     effCustomBase,
@@ -320,22 +338,35 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     return Number.isFinite(n) && n > 0 ? n : null;
   }, [customStrikeInput]);
 
+  // When daily mode auto-anchors a stale sheet (2+ trading days behind) to live Kalshi implied spot,
+  // synchronize the empirical target cards & P0 source badge automatically (unless user manually overrode P0).
+  const effectiveKalshi = useMemo(() => {
+    if (
+      !effCustomBase &&
+      liveBoard?.updated_kalshi_targets &&
+      liveBoard.updated_kalshi_targets.target_date === kalshi?.target_date
+    ) {
+      return liveBoard.updated_kalshi_targets;
+    }
+    return kalshi;
+  }, [kalshi, effCustomBase, liveBoard?.updated_kalshi_targets]);
+
   const view = useMemo(
     () =>
-      recomputeKalshiEmpiricalView(kalshi, {
+      recomputeKalshiEmpiricalView(effectiveKalshi, {
         customBasePrice: effCustomBase,
         scalingMode: effScalingMode,
         strikeStep: effStrikeStep,
         customStrike: parsedCustomStrike,
       }),
-    [kalshi, effCustomBase, effScalingMode, effStrikeStep, parsedCustomStrike]
+    [effectiveKalshi, effCustomBase, effScalingMode, effStrikeStep, parsedCustomStrike]
   );
 
   useEffect(() => {
     if (view) {
       setP0Draft(String(view.base_price));
     }
-  }, [view?.base_price, kalshi?.target_date]);
+  }, [view?.base_price, kalshi?.target_date, timeframe]);
 
   // Filter live Kalshi strikes to focused liquid/near-target band unless "show all" is toggled
   const visibleLiveMarkets = useMemo(() => {
@@ -1412,7 +1443,9 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                   >
                     <Radio className="h-3.5 w-3.5" />
                     <span>
-                      تابلوی زنده کالشی ({dailySeriesLabel} روزانه ۱۷:۰۰ | {weeklySeriesLabel} هفتگی)
+                      {isWeekly
+                        ? `تابلوی زنده هفتگی کالشی (${weeklySeriesLabel} تسویه جمعه ۱۷:۰۰)`
+                        : `تابلوی زنده کالشی (${dailySeriesLabel} روزانه ۱۷:۰۰ | ${weeklySeriesLabel} هفتگی)`}
                     </span>
                     {liveBoard?.markets && liveBoard.markets.length > 0 && (
                       <span className="rounded bg-amber-400/20 text-amber-300 px-1.5 py-0.2 font-mono text-[10px] ltr-num">
@@ -1442,26 +1475,41 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                 {/* Quick 1-Click Open Kalshi Event Switcher Pills */}
                 {liveBoard?.open_events && liveBoard.open_events.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span className="text-slate-500 font-bold">رویدادهای باز امروز کالشی:</span>
+                    <span className="text-slate-500 font-bold">
+                      {isWeekly ? 'رویدادهای باز هفتگی کالشی:' : 'رویدادهای باز امروز کالشی:'}
+                    </span>
                     {liveBoard.open_events.map((ev) => {
                       const isCurrent =
                         liveBoard.active_event?.event_ticker === ev.event_ticker;
+                      const needsWeekly = Boolean(ev.requires_weekly_mode && !isWeekly);
                       return (
                         <button
                           key={ev.event_ticker}
                           type="button"
                           data-testid={`kalshi-open-event-btn-${ev.event_ticker}`}
                           onClick={() => {
+                            if (needsWeekly && onSwitchTimeframe) {
+                              onSwitchTimeframe('weekly', ev.settlement_date || undefined);
+                              return;
+                            }
                             setSelectedEventTicker(ev.event_ticker);
                             setUserPickedTab(true);
                             setBoardTab('live_board');
                           }}
+                          title={
+                            needsWeekly
+                              ? 'قرارداد چندروزه هفتگی — کلیک برای سوییچ مستقیم به حالت هفتگی WEEKLY'
+                              : undefined
+                          }
                           className={`px-2.5 py-1 rounded-lg border font-mono text-[11px] font-extrabold inline-flex items-center gap-1 transition ${
                             isCurrent
                               ? 'bg-emerald-600 text-white border-emerald-700 shadow-2xs'
+                              : needsWeekly
+                              ? 'bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border-indigo-300'
                               : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border-emerald-300'
                           }`}
                         >
+                          {needsWeekly && <span className="font-sans text-[10px]">📆 WEEKLY:</span>}
                           <span className="ltr-num">{ev.event_ticker}</span>
                           {ev.settlement_date && (
                             <span className="text-[10px] opacity-85 ltr-num">
@@ -1477,7 +1525,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                         onClick={() => setSelectedEventTicker(null)}
                         className="px-2 py-1 rounded border border-slate-300 bg-white text-[10px] font-bold text-slate-600 hover:bg-slate-50"
                       >
-                        تطبیق خودکار روز هدف
+                        تطبیق خودکار هدف
                       </button>
                     )}
                   </div>
@@ -1487,11 +1535,14 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
               {/* TAB 1: LIVE KALSHI MARKET BOARD + BARBELL 70/30 EXECUTION CARD */}
               {boardTab === 'live_board' && (
                 <div data-testid="kalshi-live-board-view" className="space-y-3">
-                  {/* Event Status Banner */}
+                  {/* Event Status / Horizon Protection Banner */}
                   {liveBoard?.market_board_message && (
                     <div
-                      className={`rounded-xl border px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
-                        liveBoard.active_event?.is_open
+                      data-testid="kalshi-board-status-banner"
+                      className={`rounded-xl border px-3 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                        liveBoard.market_board_status === 'horizon_mismatch_use_weekly'
+                          ? 'bg-indigo-50/95 border-indigo-300 text-indigo-950'
+                          : liveBoard.active_event?.is_open
                           ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
                           : 'bg-amber-50/80 border-amber-200 text-amber-950'
                       }`}
@@ -1512,16 +1563,41 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                       </div>
 
                       {!liveBoard.active_event?.is_open && (
-                        <div className="flex items-center gap-1.5">
-                          {liveBoard.open_events?.[0] && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {(liveBoard.market_board_status === 'horizon_mismatch_use_weekly' ||
+                            liveBoard.suggest_switch_timeframe === 'weekly') &&
+                            onSwitchTimeframe && (
+                              <button
+                                type="button"
+                                data-testid="kalshi-switch-to-weekly-btn"
+                                onClick={() =>
+                                  onSwitchTimeframe(
+                                    'weekly',
+                                    liveBoard.blocked_weekly_event?.settlement_date || undefined
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-[11px] shadow-xs"
+                              >
+                                📆 سوییچ فوری به حالت هفتگی (WEEKLY · {weeklySeriesLabel})
+                              </button>
+                            )}
+                          {liveBoard.open_events?.find((e) => !e.requires_weekly_mode) && (
                             <button
                               type="button"
-                              onClick={() =>
-                                setSelectedEventTicker(liveBoard.open_events[0].event_ticker)
-                              }
+                              onClick={() => {
+                                const compat = liveBoard.open_events.find(
+                                  (e) => !e.requires_weekly_mode
+                                );
+                                if (compat) setSelectedEventTicker(compat.event_ticker);
+                              }}
                               className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]"
                             >
-                              سوییچ به تابلوی باز امروز ({liveBoard.open_events[0].event_ticker})
+                              سوییچ به تابلوی باز سازگار (
+                              {
+                                liveBoard.open_events.find((e) => !e.requires_weekly_mode)
+                                  ?.event_ticker
+                              }
+                              )
                             </button>
                           )}
                           <button

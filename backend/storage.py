@@ -182,21 +182,55 @@ class StorageManager:
     def ensure_initialized(self) -> None:
         self.datasets_dir.mkdir(parents=True, exist_ok=True)
 
-        # Seed or schema-upgrade gold.parquet from seeds/gold.parquet on persistent volume
+        # Seed or schema-upgrade gold.parquet (and any custom profile Parquet) with raw-sum WEEKLY columns
         gold_parquet = self.parquet_path("gold")
         seed_parquet = SEEDS_DIR / "gold.parquet"
+        required_pq_cols = {"n05", "n15", "n28", "is_weekly", "week_start_date", "week_end_date", "trading_days_count"}
+
+        last_gold_source = "seed_parquet"
+        if self.profiles_file.exists():
+            try:
+                with open(self.profiles_file, "r", encoding="utf-8") as pf:
+                    p_state = json.load(pf)
+                for p_item in p_state.get("profiles") or []:
+                    if p_item.get("id") == "gold":
+                        last_gold_source = str(p_item.get("last_sync_source") or "seed_parquet")
+                        break
+            except Exception:
+                last_gold_source = "seed_parquet"
+
         if seed_parquet.exists():
-            needs_seed_copy = not gold_parquet.exists()
-            if not needs_seed_copy:
+            if not gold_parquet.exists():
+                shutil.copy2(seed_parquet, gold_parquet)
+            else:
                 try:
                     import pyarrow.parquet as pq
                     existing_cols = set(pq.read_schema(gold_parquet).names)
-                    if "n15" not in existing_cols or "n05" not in existing_cols:
-                        needs_seed_copy = True
+                    missing_cols = required_pq_cols - existing_cols
                 except Exception:
-                    needs_seed_copy = True
-            if needs_seed_copy:
-                shutil.copy2(seed_parquet, gold_parquet)
+                    missing_cols = required_pq_cols
+                if missing_cols:
+                    if last_gold_source == "seed_parquet":
+                        shutil.copy2(seed_parquet, gold_parquet)
+                    else:
+                        try:
+                            from .weekly_aggregator import upgrade_parquet_weekly_in_place
+                            upgrade_parquet_weekly_in_place(gold_parquet, source_label=last_gold_source)
+                        except Exception:
+                            shutil.copy2(seed_parquet, gold_parquet)
+
+        # Auto-upgrade any other custom profile Parquet files in datasets_dir missing WEEKLY columns
+        for pq_file in self.datasets_dir.glob("*.parquet"):
+            if pq_file.name == "gold.parquet":
+                continue
+            try:
+                import pyarrow.parquet as pq
+                cols_set = set(pq.read_schema(pq_file).names)
+                if required_pq_cols - cols_set:
+                    from .weekly_aggregator import upgrade_parquet_weekly_in_place
+                    upgrade_parquet_weekly_in_place(pq_file, source_label="weekly_upgrade")
+            except Exception:
+                continue
 
         # Seed profiles.json
         if not self.profiles_file.exists():
@@ -216,32 +250,75 @@ class StorageManager:
             else:
                 self._write_json_atomic(self.formulas_file, DEFAULT_SAVED_FORMULAS)
 
-        # Seed or auto-upgrade priority_chains.json (preserving any user custom-* chains across deploys!)
-        from .smart_narrowing import DEFAULT_PRIORITY_CHAINS, PRIORITY_CHAINS_SCHEMA_VERSION
+        # Seed or auto-upgrade priority_chains.json (preserving 100% of daily & user custom-* chains!)
+        import copy
+        from .smart_narrowing import (
+            DEFAULT_PRIORITY_CHAINS,
+            DEFAULT_WEEKLY_PRIORITY_CHAINS,
+            PRIORITY_CHAINS_SCHEMA_VERSION,
+        )
+
         if not self.chains_file.exists():
             self._write_json_atomic(
                 self.chains_file,
                 {
                     "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
                     "active_chain_id": DEFAULT_PRIORITY_CHAINS[0]["id"],
-                    "chains": DEFAULT_PRIORITY_CHAINS,
+                    "active_weekly_chain_id": DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"],
+                    "chains": copy.deepcopy(DEFAULT_PRIORITY_CHAINS) + copy.deepcopy(DEFAULT_WEEKLY_PRIORITY_CHAINS),
                 },
             )
         else:
             try:
                 with open(self.chains_file, "r", encoding="utf-8") as f:
                     c_state = json.load(f)
-                if int(c_state.get("schema_version", 1)) < PRIORITY_CHAINS_SCHEMA_VERSION:
-                    custom_chains = [
-                        c for c in (c_state.get("chains") or [])
-                        if str(c.get("id", "")).startswith("custom-")
-                    ]
-                    merged = list(DEFAULT_PRIORITY_CHAINS) + custom_chains
+                cur_ver = int(c_state.get("schema_version", 1))
+                raw_chains = c_state.get("chains") or []
+                has_weekly = any(str(c.get("timeframe") or "").lower() == "weekly" for c in raw_chains)
+                if cur_ver < PRIORITY_CHAINS_SCHEMA_VERSION or not has_weekly:
+                    existing_daily: List[Dict[str, Any]] = []
+                    existing_weekly: List[Dict[str, Any]] = []
+                    seen_ids: set[str] = set()
+                    for c in raw_chains:
+                        c_copy = copy.deepcopy(c)
+                        cid = str(c_copy.get("id") or "")
+                        if not cid or cid in seen_ids:
+                            continue
+                        seen_ids.add(cid)
+                        tf = str(c_copy.get("timeframe") or "daily").strip().lower()
+                        c_copy["timeframe"] = "weekly" if tf == "weekly" else "daily"
+                        if c_copy["timeframe"] == "weekly":
+                            existing_weekly.append(c_copy)
+                        else:
+                            existing_daily.append(c_copy)
+
+                    if not existing_daily:
+                        existing_daily = copy.deepcopy(DEFAULT_PRIORITY_CHAINS)
+                    else:
+                        # Ensure default daily chains exist if upgrading from v1
+                        if cur_ver < 2:
+                            custom_daily = [c for c in existing_daily if str(c.get("id", "")).startswith("custom-")]
+                            existing_daily = copy.deepcopy(DEFAULT_PRIORITY_CHAINS) + custom_daily
+
+                    for def_w in DEFAULT_WEEKLY_PRIORITY_CHAINS:
+                        if def_w["id"] not in seen_ids:
+                            existing_weekly.append(copy.deepcopy(def_w))
+                            seen_ids.add(def_w["id"])
+
+                    merged = existing_daily + existing_weekly
+                    prev_daily_active = str(c_state.get("active_chain_id") or "")
+                    if not any(c["id"] == prev_daily_active and c.get("timeframe") == "daily" for c in merged):
+                        prev_daily_active = existing_daily[0]["id"]
+                    prev_weekly_active = str(c_state.get("active_weekly_chain_id") or "")
+                    if not any(c["id"] == prev_weekly_active and c.get("timeframe") == "weekly" for c in merged):
+                        prev_weekly_active = existing_weekly[0]["id"]
+
                     self._write_json_atomic(
                         self.chains_file,
                         {
                             "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
-                            "active_chain_id": DEFAULT_PRIORITY_CHAINS[0]["id"],
+                            "active_chain_id": prev_daily_active,
+                            "active_weekly_chain_id": prev_weekly_active,
                             "chains": merged,
                         },
                     )
@@ -251,7 +328,8 @@ class StorageManager:
                     {
                         "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
                         "active_chain_id": DEFAULT_PRIORITY_CHAINS[0]["id"],
-                        "chains": DEFAULT_PRIORITY_CHAINS,
+                        "active_weekly_chain_id": DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"],
+                        "chains": copy.deepcopy(DEFAULT_PRIORITY_CHAINS) + copy.deepcopy(DEFAULT_WEEKLY_PRIORITY_CHAINS),
                     },
                 )
 
@@ -470,22 +548,47 @@ class StorageManager:
         import copy
         return self.save_formulas(copy.deepcopy(DEFAULT_SAVED_FORMULAS))
 
-    # ---- Smart Priority Chains ----
-    def load_chains_state(self) -> Dict[str, Any]:
+    # ---- Smart Priority Chains (Isolated by timeframe: 'daily' | 'weekly') ----
+    def load_chains_state(self, timeframe: str = "daily") -> Dict[str, Any]:
+        import copy
         self.ensure_initialized()
-        from .smart_narrowing import DEFAULT_PRIORITY_CHAINS
+        from .smart_narrowing import DEFAULT_PRIORITY_CHAINS, DEFAULT_WEEKLY_PRIORITY_CHAINS
+
+        tf = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
         with open(self.chains_file, "r", encoding="utf-8") as f:
             state = json.load(f)
-        chains = state.get("chains") or DEFAULT_PRIORITY_CHAINS
-        for ch in chains:
+
+        raw_all: List[Dict[str, Any]] = state.get("chains") or (
+            copy.deepcopy(DEFAULT_PRIORITY_CHAINS) + copy.deepcopy(DEFAULT_WEEKLY_PRIORITY_CHAINS)
+        )
+        all_chains: List[Dict[str, Any]] = []
+        for ch in raw_all:
             if "order_mode" not in ch:
                 ch["order_mode"] = "priority"
-        active_id = state.get("active_chain_id") or chains[0]["id"]
-        active_chain = next((c for c in chains if c["id"] == active_id), chains[0])
+            ch_tf = str(ch.get("timeframe") or "daily").strip().lower()
+            ch["timeframe"] = "weekly" if ch_tf == "weekly" else "daily"
+            all_chains.append(ch)
+
+        daily_chains = [c for c in all_chains if c["timeframe"] == "daily"] or copy.deepcopy(DEFAULT_PRIORITY_CHAINS)
+        weekly_chains = [c for c in all_chains if c["timeframe"] == "weekly"] or copy.deepcopy(DEFAULT_WEEKLY_PRIORITY_CHAINS)
+
+        daily_active_id = str(state.get("active_chain_id") or daily_chains[0]["id"])
+        daily_active = next((c for c in daily_chains if c["id"] == daily_active_id), daily_chains[0])
+
+        weekly_active_id = str(state.get("active_weekly_chain_id") or weekly_chains[0]["id"])
+        weekly_active = next((c for c in weekly_chains if c["id"] == weekly_active_id), weekly_chains[0])
+
+        tf_chains = weekly_chains if tf == "weekly" else daily_chains
+        tf_active = weekly_active if tf == "weekly" else daily_active
+
         return {
-            "active_chain_id": active_chain["id"],
-            "active_chain": active_chain,
-            "chains": chains,
+            "timeframe": tf,
+            "active_chain_id": tf_active["id"],
+            "active_daily_chain_id": daily_active["id"],
+            "active_weekly_chain_id": weekly_active["id"],
+            "active_chain": tf_active,
+            "chains": tf_chains,
+            "all_chains": all_chains,
         }
 
     def save_chain_or_activate(
@@ -499,56 +602,96 @@ class StorageManager:
         steps: Optional[List[Dict[str, Any]]] = None,
         reset_defaults: bool = False,
         delete_chain_id: Optional[str] = None,
+        timeframe: str = "daily",
     ) -> Dict[str, Any]:
         import copy
-        from .smart_narrowing import DEFAULT_PRIORITY_CHAINS, PRIORITY_CHAINS_SCHEMA_VERSION
+        from .smart_narrowing import (
+            DEFAULT_PRIORITY_CHAINS,
+            DEFAULT_WEEKLY_PRIORITY_CHAINS,
+            PRIORITY_CHAINS_SCHEMA_VERSION,
+        )
+
+        tf = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
+        full_state = self.load_chains_state(timeframe=tf)
+        all_chains: List[Dict[str, Any]] = list(full_state["all_chains"])
+        daily_active_id = full_state["active_daily_chain_id"]
+        weekly_active_id = full_state["active_weekly_chain_id"]
 
         if reset_defaults:
-            fresh = copy.deepcopy(DEFAULT_PRIORITY_CHAINS)
+            other_tf_chains = [c for c in all_chains if c.get("timeframe") != tf]
+            if tf == "weekly":
+                fresh_w = copy.deepcopy(DEFAULT_WEEKLY_PRIORITY_CHAINS)
+                merged = other_tf_chains + fresh_w
+                weekly_active_id = fresh_w[0]["id"]
+            else:
+                fresh_d = copy.deepcopy(DEFAULT_PRIORITY_CHAINS)
+                merged = fresh_d + other_tf_chains
+                daily_active_id = fresh_d[0]["id"]
             self._write_json_atomic(
                 self.chains_file,
                 {
                     "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
-                    "active_chain_id": fresh[0]["id"],
-                    "chains": fresh,
+                    "active_chain_id": daily_active_id,
+                    "active_weekly_chain_id": weekly_active_id,
+                    "chains": merged,
                 },
             )
-            return self.load_chains_state()
-
-        state = self.load_chains_state()
-        chains: List[Dict[str, Any]] = state["chains"]
+            return self.load_chains_state(timeframe=tf)
 
         if delete_chain_id:
-            if len(chains) > 1:
-                chains = [c for c in chains if c["id"] != delete_chain_id]
-            next_active = state["active_chain_id"]
-            if not any(c["id"] == next_active for c in chains):
-                next_active = chains[0]["id"]
+            target_del = next((c for c in all_chains if c["id"] == delete_chain_id), None)
+            del_tf = str(target_del.get("timeframe") if target_del else tf).lower()
+            same_tf_cnt = sum(1 for c in all_chains if c.get("timeframe") == del_tf)
+            if same_tf_cnt > 1:
+                all_chains = [c for c in all_chains if c["id"] != delete_chain_id]
+            rem_daily = [c for c in all_chains if c.get("timeframe") == "daily"]
+            rem_weekly = [c for c in all_chains if c.get("timeframe") == "weekly"]
+            if not any(c["id"] == daily_active_id for c in rem_daily) and rem_daily:
+                daily_active_id = rem_daily[0]["id"]
+            if not any(c["id"] == weekly_active_id for c in rem_weekly) and rem_weekly:
+                weekly_active_id = rem_weekly[0]["id"]
             self._write_json_atomic(
                 self.chains_file,
                 {
                     "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
-                    "active_chain_id": next_active,
-                    "chains": chains,
+                    "active_chain_id": daily_active_id,
+                    "active_weekly_chain_id": weekly_active_id,
+                    "chains": all_chains,
                 },
             )
-            return self.load_chains_state()
+            return self.load_chains_state(timeframe=tf)
 
-        if chain_id and steps is None and name is None and min_samples is None and order_mode is None and max_cap is None:
-            if any(c["id"] == chain_id for c in chains):
+        if (
+            chain_id
+            and steps is None
+            and name is None
+            and min_samples is None
+            and order_mode is None
+            and max_cap is None
+        ):
+            target_ch = next((c for c in all_chains if c["id"] == chain_id), None)
+            if target_ch is not None:
+                eff_tf = "weekly" if str(target_ch.get("timeframe") or tf).lower() == "weekly" else "daily"
+                if eff_tf == "weekly":
+                    weekly_active_id = chain_id
+                else:
+                    daily_active_id = chain_id
                 self._write_json_atomic(
                     self.chains_file,
                     {
                         "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
-                        "active_chain_id": chain_id,
-                        "chains": chains,
+                        "active_chain_id": daily_active_id,
+                        "active_weekly_chain_id": weekly_active_id,
+                        "chains": all_chains,
                     },
                 )
-                return self.load_chains_state()
+                return self.load_chains_state(timeframe=eff_tf)
 
-        cid = chain_id or f"custom-{uuid.uuid4().hex[:6]}"
-        existing = next((c for c in chains if c["id"] == cid), None)
+        prefix = "custom-w" if tf == "weekly" else "custom"
+        cid = chain_id or f"{prefix}-{uuid.uuid4().hex[:6]}"
+        existing = next((c for c in all_chains if c["id"] == cid), None)
         if existing:
+            existing["timeframe"] = tf
             if name is not None:
                 existing["name"] = name
             if method_badge is not None:
@@ -562,26 +705,36 @@ class StorageManager:
             if steps is not None:
                 existing["steps"] = steps
         else:
-            chains.insert(
+            default_name = "فرمول اولویت هفتگی سفارشی" if tf == "weekly" else "فرمول اولویت سفارشی"
+            default_badge = "CUSTOM-WEEKLY" if tf == "weekly" else "CUSTOM-PRIO"
+            all_chains.insert(
                 0,
                 {
                     "id": cid,
-                    "name": name or "فرمول اولویت سفارشی",
-                    "method_badge": method_badge or "CUSTOM-PRIO",
+                    "timeframe": tf,
+                    "name": name or default_name,
+                    "method_badge": method_badge or default_badge,
                     "order_mode": order_mode or "priority",
-                    "min_samples": int(min_samples or 5),
+                    "min_samples": int(min_samples or (4 if tf == "weekly" else 5)),
                     "max_cap": int(max_cap) if max_cap else None,
                     "steps": steps or [],
                 },
             )
 
+        if tf == "weekly":
+            weekly_active_id = cid
+        else:
+            daily_active_id = cid
+
         self._write_json_atomic(
             self.chains_file,
             {
                 "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
-                "active_chain_id": cid,
-                "chains": chains,
+                "active_chain_id": daily_active_id,
+                "active_weekly_chain_id": weekly_active_id,
+                "chains": all_chains,
             },
         )
-        return self.load_chains_state()
+        return self.load_chains_state(timeframe=tf)
+
 

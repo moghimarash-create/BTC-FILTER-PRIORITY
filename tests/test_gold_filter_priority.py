@@ -1249,5 +1249,421 @@ def test_kalshi_markets_board_twin_matching_and_safe_json(tmp_path: Path, monkey
         assert body["barbell_recommendation"]["safe_anchor"] is not None
 
 
+def test_weekly_raw_sum_94col_aggregation_and_partial_week_open_price(client: TestClient) -> None:
+    """Verify 790 raw-sum WEEKLY rows, integer count columns (no 5/4 holiday multipliers), and partial-week Open_Price."""
+    import datetime as dt
+    import duckdb
+    from backend.weekly_aggregator import enrich_rows_with_raw_sum_weekly
+
+    aud = client.get("/api/audit").json()["audit"]
+    assert aud["total_rows"] == 4704
+    assert aud["daily_rows"] == 3914
+    assert aud["settled_rows"] == 3862
+    assert aud["pending_rows"] == 52
+    assert aud["weekly_rows"] == 790
+    assert aud["weekly_settled_rows"] == 779
+    assert aud["weekly_pending_rows"] == 11
+    assert aud["weekly_up_rows"] + aud["weekly_down_rows"] == 779
+    assert aud["weekly_last_settled_date"] == "2026-12-11"
+    assert aud["weekly_first_pending_date"] == "2026-12-18"
+
+    seed_pq = str(PROJECT_ROOT / "seeds" / "gold.parquet").replace("'", "''")
+    con = duckdb.connect(":memory:")
+
+    # 1. Zero decimals in all integer *_Count columns across all 790 WEEKLY rows (strict raw sum, no 5/4 holiday scaling)
+    int_count_cols = ["s33", "s34", "s35", "s36", "s53", "s55", "s57", "s59", "s66", "s67", "s83"]
+    for sc in int_count_cols:
+        dec_cnt = con.execute(
+            f"SELECT COUNT(*) FROM read_parquet('{seed_pq}') WHERE is_weekly AND {sc} LIKE '%.%'"
+        ).fetchone()[0]
+        assert dec_cnt == 0, f"Weekly integer count column {sc} must contain zero decimal values"
+
+    # 2. Verify holiday 4D vs full 5D week tagging in Is_Same_Weekday (s23)
+    tag_counts = dict(
+        con.execute(
+            f"SELECT s23, COUNT(*) FROM read_parquet('{seed_pq}') WHERE is_weekly GROUP BY s23"
+        ).fetchall()
+    )
+    assert tag_counts.get("5D", 0) == 754
+    assert tag_counts.get("4D", 0) == 36
+    assert sum(tag_counts.values()) == 790
+
+    # 3. Verify settled Week 2026-12-11 (2026-12-07..2026-12-11): Monday Open -> Friday 17:00 Close & exact raw sums
+    wk_settled = con.execute(
+        f"""
+        SELECT week_start_date, week_end_date, trading_days_count,
+               s01, s15, s19, s23, s28, s44, s46, s48, s50, s89, s90, s91, s92, s93
+        FROM read_parquet('{seed_pq}')
+        WHERE is_weekly AND norm_date = '2026-12-11'
+        """
+    ).fetchone()
+    assert wk_settled is not None
+    assert wk_settled[0] == "2026-12-07"
+    assert wk_settled[1] == "2026-12-11"
+    assert wk_settled[2] == 5
+    assert wk_settled[3] == "WEEKLY"
+    assert len(wk_settled[5]) == 4  # 4-bit GEO-FIG preserved/derived
+    assert wk_settled[6] == "5D"
+    assert wk_settled[7] in ("0", "1", "2", "3", "4", "5")
+    # Verify BCD_Phase (s50) matches signs of raw-summed Channel B/C/D Scores (s44, s46, s48)
+    expected_bcd = "".join("+" if float(x) >= 0 else "-" for x in (wk_settled[8], wk_settled[9], wk_settled[10]))
+    assert wk_settled[11] == expected_bcd
+    assert float(wk_settled[12]) == pytest.approx(3783.3, abs=1e-3)
+    assert float(wk_settled[13]) == pytest.approx(3743.7, abs=1e-3)
+    assert float(wk_settled[14]) == pytest.approx(-39.6, abs=1e-3)
+    assert wk_settled[16] == "DOWN"
+
+    # 4. Critical Partial In-Progress Week 2026-12-18 (Mon..Wed settled, Thu..Fri PENDING):
+    # Must stay strictly PENDING while preserving Monday's Open_Price (3743.7) as Week_Open_Price!
+    wk_partial = con.execute(
+        f"""
+        SELECT week_start_date, week_end_date, trading_days_count, s89, s90, s93, actual_dir_norm, n89
+        FROM read_parquet('{seed_pq}')
+        WHERE is_weekly AND norm_date = '2026-12-18'
+        """
+    ).fetchone()
+    assert wk_partial is not None
+    assert wk_partial[0] == "2026-12-14"
+    assert wk_partial[1] == "2026-12-18"
+    assert wk_partial[2] == 5
+    assert float(wk_partial[3]) == pytest.approx(3743.7, abs=1e-3)
+    assert wk_partial[4] == "PENDING"
+    assert wk_partial[5] == "PENDING"
+    assert wk_partial[6] == "PENDING"
+    assert float(wk_partial[7]) == pytest.approx(3743.7, abs=1e-3)
+
+    # 5. Verify trailing missing PENDING WEEKLY synthesis when a DAILY+WEEKLY sheet lacks a trailing WEEKLY row
+    def _mk_day(day_name: str, iso_d: str, open_p: str, close_p: str, chg: str, ret: str, adir: str) -> list[str]:
+        r = ["0"] * 94
+        r[0] = day_name
+        r[1] = iso_d
+        r[4], r[5], r[6], r[7] = "2 FIRE", "1 AIR", "1 WATER", "0 EARTH"
+        r[9], r[10], r[11], r[12] = "2 FIRE", "1 AIR", "1 WATER", "0 EARTH"
+        r[14], r[15], r[16], r[17] = "3 FIRE", "2 AIR", "1 WATER", "0 EARTH"
+        r[18] = "1010"
+        r[20] = iso_d
+        r[21] = day_name
+        r[27] = "SAME_POLE"
+        r[88], r[89], r[90], r[91], r[92] = open_p, close_p, chg, ret, adir
+        return r
+
+    wk1_days = [
+        _mk_day("MONDAY", "2026-12-07", "3700", "3710", "10", "0.2703", "UP"),
+        _mk_day("FRIDAY", "2026-12-11", "3710", "3730", "20", "0.5391", "UP"),
+    ]
+    wk1_weekly = [""] * 94
+    wk1_weekly[0] = "WEEKLY"
+    wk1_weekly[14] = "99 FIRE"  # Group 1 populated cell must be preserved verbatim!
+    wk2_pending_days = [
+        _mk_day("MONDAY", "2026-12-14", "3730", "3740", "10", "0.2681", "UP"),
+        _mk_day("FRIDAY", "2026-12-18", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING"),
+    ]
+    enriched_rows, enriched_meta = enrich_rows_with_raw_sum_weekly(wk1_days + [wk1_weekly] + wk2_pending_days)
+    weekly_emitted = [(r, m) for r, m in zip(enriched_rows, enriched_meta) if m["is_weekly"]]
+    assert len(weekly_emitted) == 2
+    assert weekly_emitted[0][0][14] == "99 FIRE"  # Rule A verbatim preservation
+    assert weekly_emitted[0][1]["actual_dir_norm"] == "UP"
+    assert weekly_emitted[1][1]["norm_date"] == "2026-12-18"
+    assert weekly_emitted[1][1]["actual_dir_norm"] == "PENDING"
+    assert weekly_emitted[1][0][88] == "3730"  # Synthesized trailing PENDING week preserves Monday Open!
+    assert dt.date.fromisoformat(weekly_emitted[1][1]["week_end_date"]) == dt.date(2026, 12, 18)
+
+
+def test_weekly_walk_forward_no_leakage_and_zero_dropped_weeks(client: TestClient) -> None:
+    """Verify strict Week_End_Date < Target Walk-Forward, Zero Dropped Weeks, and 5D/4D AutoFilter in weekly mode."""
+    # 1. Auto-narrowing on current partial PENDING week 2026-12-18
+    auto_pending = client.post(
+        "/api/auto/run",
+        json={"timeframe": "weekly", "target_date": "2026-12-18", "include_today": False},
+    )
+    assert auto_pending.status_code == 200
+    assert b"NaN" not in auto_pending.content and b"Infinity" not in auto_pending.content
+    ap = auto_pending.json()
+    assert ap["timeframe"] == "weekly"
+    assert ap["target_date"] == "2026-12-18"
+    assert ap["predicted_dir"] in ("UP", "DOWN")
+    assert ap["outcome"] == "PENDING"
+    kt = ap["kalshi_targets"]
+    assert kt["base_price_source"] == "week_open"
+    assert kt["base_price"] == pytest.approx(3743.7, abs=1e-2)
+    assert kt["max_twin_date"] < "2026-12-18"
+    for r in ap["final_rows"]:
+        assert r["date"] < "2026-12-18"
+        assert r["day"] == "WEEKLY"
+
+    # 2. Auto-narrowing on historical week 2020-06-12: zero future leakage
+    auto_hist = client.post(
+        "/api/auto/run",
+        json={"timeframe": "weekly", "target_date": "2020-06-12", "include_today": False},
+    ).json()
+    assert auto_hist["kalshi_targets"]["max_twin_date"] < "2020-06-12"
+    for r in auto_hist["final_rows"]:
+        assert r["date"] < "2020-06-12"
+
+    # 3. Weekly Schedule evaluation over 1y (~52 settled weeks) + 11 PENDING weeks: 100% coverage, 0 dropped weeks
+    sched_res = client.post(
+        "/api/weekly/schedule",
+        json={"timeframe": "weekly", "window": "1y", "include_pending_52": True},
+    )
+    assert sched_res.status_code == 200
+    assert b"NaN" not in sched_res.content
+    sched = sched_res.json()
+    assert sched["timeframe"] == "weekly"
+    assert sched["coverage_pct"] == 100.0
+    assert sched["dropped_days"] == 0
+    assert sched["summary"]["settled_days"] >= 50
+    assert sched["summary"]["pending_days"] == 11
+    assert sched["summary"]["pending_up"] + sched["summary"]["pending_down"] == 11
+
+    # 4. Manual weekly query filtering specifically 4-day holiday weeks ('4D')
+    man_4d = client.post(
+        "/api/manual/query",
+        json={
+            "timeframe": "weekly",
+            "target_date": "2026-12-18",
+            "day_filter": "4D",
+            "include_today": False,
+            "filters": [],
+        },
+    ).json()
+    assert man_4d["ok"] is True
+    assert man_4d["stats"]["total_rows"] == 36
+    for r in man_4d["rows"]:
+        assert r["days_badge"] == "4D"
+        assert r["date"] < "2026-12-18"
+
+
+def test_daily_vs_weekly_priority_chains_isolation_and_weekly_optimizer(client: TestClient) -> None:
+    """Verify daily and weekly priority chains do not overwrite each other and Tab 4 optimizer works in weekly mode."""
+    daily_before = client.get("/api/priority-chains", params={"timeframe": "daily"}).json()
+    weekly_before = client.get("/api/priority-chains", params={"timeframe": "weekly"}).json()
+
+    assert daily_before["active_chain_id"] == "gold-weekly-90plus"
+    assert weekly_before["active_chain_id"] == "gold-weekly-raw-default"
+    assert all(c.get("timeframe", "daily") == "daily" for c in daily_before["chains"])
+    assert all(c.get("timeframe") == "weekly" for c in weekly_before["chains"])
+    # Default weekly chains must not rely on constant DAY='WEEKLY'
+    for wc in weekly_before["chains"]:
+        assert all(st["col_key"] != "DAY" for st in wc["steps"])
+
+    # Save & activate a custom weekly chain and confirm daily active chain remains untouched
+    saved_w = client.post(
+        "/api/priority-chains",
+        json={
+            "timeframe": "weekly",
+            "name": "تست فرمول هفتگی اختصاصی",
+            "method_badge": "W-TEST",
+            "min_samples": 4,
+            "steps": [
+                {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0, "enabled": True},
+                {"col_key": "Dom_Elem_1", "mode": "exact", "tolerance": 0, "enabled": True},
+            ],
+        },
+    ).json()
+    assert saved_w["ok"] is True
+    assert saved_w["active_chain_id"].startswith("custom-w-")
+
+    daily_after = client.get("/api/priority-chains", params={"timeframe": "daily"}).json()
+    assert daily_after["active_chain_id"] == "gold-weekly-90plus"
+
+    # Run Tab 4 Priority Optimizer in weekly mode
+    opt_res = client.post(
+        "/api/optimizer/optimize",
+        json={
+            "timeframe": "weekly",
+            "min_samples": 4,
+            "max_steps": 4,
+            "require_day_first": True,  # Even if true is sent, weekly mode must ignore constant DAY
+            "target_window": "3m_6m",
+        },
+    )
+    assert opt_res.status_code == 200
+    assert b"NaN" not in opt_res.content
+    opt = opt_res.json()
+    assert opt["timeframe"] == "weekly"
+    assert len(opt["chains"]) >= 3
+    outcome_keys = {c.name for c in COLUMNS_94 if c.is_outcome}
+    for cand in opt["chains"]:
+        assert cand["coverage_pct"] == 100.0
+        for st in cand["steps"]:
+            assert st["col_key"] not in ("DAY", "Weekday")
+            assert st["col_key"] not in outcome_keys
+
+
+def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Verify both Kalshi fixes:
+      1. Daily mode blocks multi-day KXGOLDW mid-week (`horizon_mismatch_use_weekly`), allows KXGOLDW only in final 24h Friday window,
+         and auto-anchors stale-sheet daily P0 (2+ trading days stale) to live `implied_spot_price`.
+      2. Weekly mode connects directly to KXGOLDW and anchors current in-progress week P0 to `Week_Open_Price` (3743.7), never mid-week spot.
+    """
+    import datetime as dt
+    from backend.kalshi_client import KalshiTradingManager
+
+    gate_fn = KalshiTradingManager.is_weekly_contract_allowed_in_daily_mode
+
+    # Unit check on horizon gate helper
+    # Mid-week Wednesday 15:00 UTC (>28h before Friday 2026-12-18 17:00 EST / 22:00 UTC) -> BLOCKED in daily mode
+    wed_utc = dt.datetime(2026, 12, 16, 15, 0, tzinfo=dt.timezone.utc)
+    assert gate_fn("2026-12-18", "2026-12-18", now_utc=wed_utc)[0] is False
+    assert gate_fn("2026-12-16", "2026-12-18", now_utc=wed_utc)[0] is False
+
+    # Friday 05:00 UTC (17h <= 28h before Friday 2026-12-18 22:00 UTC) -> ALLOWED for Friday 2026-12-18, BLOCKED for next week 2026-12-25 or Thu 2026-12-17
+    fri_utc = dt.datetime(2026, 12, 18, 5, 0, tzinfo=dt.timezone.utc)
+    assert gate_fn("2026-12-18", "2026-12-18", now_utc=fri_utc)[0] is True
+    assert gate_fn("2026-12-17", "2026-12-18", now_utc=fri_utc)[0] is False
+    assert gate_fn("2026-12-25", "2026-12-25", now_utc=fri_utc)[0] is False
+
+    app = create_app(data_dir=tmp_path / "kalshi_dual_tf")
+    km = app.state.kalshi_manager
+
+    weekly_mkts = [
+        {
+            "ticker": "KXGOLDW-26DEC1817-T4499.99",
+            "event_ticker": "KXGOLDW-26DEC1817",
+            "status": "open",
+            "strike_type": "greater",
+            "floor_strike": 4499.99,
+            "close_time": "2026-12-18T22:00:00Z",
+            "yes_bid_dollars": "0.4200",
+            "yes_ask_dollars": "0.4600",
+            "no_bid_dollars": "0.5400",
+            "no_ask_dollars": "0.5800",
+            "volume_fp": "410.00",
+            "title": "Gold above 4499.99 on Dec 18 at 5pm EST?",
+        },
+        {
+            "ticker": "KXGOLDW-26DEC1817-T4474.99",
+            "event_ticker": "KXGOLDW-26DEC1817",
+            "status": "open",
+            "strike_type": "greater",
+            "floor_strike": 4474.99,
+            "close_time": "2026-12-18T22:00:00Z",
+            "yes_bid_dollars": "0.5200",
+            "yes_ask_dollars": "0.5600",
+            "no_bid_dollars": "0.4400",
+            "no_ask_dollars": "0.4800",
+            "volume_fp": "520.00",
+            "title": "Gold above 4474.99 on Dec 18 at 5pm EST?",
+        },
+        {
+            "ticker": "KXGOLDW-26DEC1817-T3724.99",
+            "event_ticker": "KXGOLDW-26DEC1817",
+            "status": "open",
+            "strike_type": "greater",
+            "floor_strike": 3724.99,
+            "close_time": "2026-12-18T22:00:00Z",
+            "yes_bid_dollars": "0.9400",
+            "yes_ask_dollars": "0.9600",
+            "no_bid_dollars": "0.0400",
+            "no_ask_dollars": "0.0600",
+            "volume_fp": "200.00",
+            "title": "Gold above 3724.99 on Dec 18 at 5pm EST?",
+        },
+    ]
+
+    def _mock_public_get(cache_key: str, endpoint_path: str, params=None, force_refresh: bool = False):
+        if endpoint_path == "/markets":
+            st = (params or {}).get("series_ticker")
+            if st == "KXGOLDW":
+                return {"markets": weekly_mkts}
+            return {"markets": []}
+        if endpoint_path == "/events":
+            st = (params or {}).get("series_ticker")
+            if st == "KXGOLDW":
+                return {
+                    "events": [
+                        {
+                            "event_ticker": "KXGOLDW-26DEC1817",
+                            "series_ticker": "KXGOLDW",
+                            "title": "Gold weekly price on Dec 18, 2026 at 5pm EST?",
+                            "strike_date": "2026-12-18T22:00:00Z",
+                        }
+                    ]
+                }
+            return {"events": []}
+        if endpoint_path == "/events/KXGOLDW-26DEC1817":
+            return {
+                "event": {
+                    "event_ticker": "KXGOLDW-26DEC1817",
+                    "series_ticker": "KXGOLDW",
+                    "title": "Gold weekly price on Dec 18, 2026 at 5pm EST?",
+                    "strike_date": "2026-12-18T22:00:00Z",
+                },
+                "markets": weekly_mkts,
+            }
+        return {}
+
+    monkeypatch.setattr(km, "_cached_public_get", _mock_public_get)
+
+    with TestClient(app) as c:
+        # Case A: Mid-week DAILY mode explicitly selecting multi-day KXGOLDW-26DEC1817 on Thursday target 2026-12-17 -> MUST BLOCK!
+        res_block = c.get(
+            "/api/kalshi/markets",
+            params={
+                "timeframe": "daily",
+                "target_date": "2026-12-17",
+                "event_ticker": "KXGOLDW-26DEC1817",
+                "force_refresh": True,
+            },
+        )
+        assert res_block.status_code == 200
+        assert b"NaN" not in res_block.content
+        b_block = res_block.json()
+        assert b_block["market_board_status"] == "horizon_mismatch_use_weekly"
+        assert b_block["suggest_switch_timeframe"] == "weekly"
+        assert b_block["markets"] == []
+
+        # Case B: WEEKLY mode on current in-progress week 2026-12-18 -> connects directly to KXGOLDW AND keeps Week_Open_Price (3743.7)!
+        res_weekly = c.get(
+            "/api/kalshi/markets",
+            params={
+                "timeframe": "weekly",
+                "target_date": "2026-12-18",
+                "force_refresh": True,
+            },
+        )
+        assert res_weekly.status_code == 200
+        assert b"NaN" not in res_weekly.content
+        b_weekly = res_weekly.json()
+        assert b_weekly["timeframe"] == "weekly"
+        assert b_weekly["market_board_status"] == "open_matched"
+        assert b_weekly["active_event"]["event_ticker"] == "KXGOLDW-26DEC1817"
+        assert b_weekly["reanchored_to_implied_spot"] is False
+        assert b_weekly["base_price_source"] == "week_open"
+        assert b_weekly["base_price"] == pytest.approx(3743.7, abs=1e-2)
+        assert len(b_weekly["markets"]) == 3
+
+        # Case C: Final-24h Friday DAILY mode on 2026-12-18 (where sheet's last settled daily row is 2026-12-16, 2 trading days stale!)
+        # Must allow KXGOLDW-26DEC1817 in final-24h window AND auto-anchor stale P0 to live implied_spot_price (~4479.0)!
+        orig_gate = KalshiTradingManager.is_weekly_contract_allowed_in_daily_mode
+        monkeypatch.setattr(
+            KalshiTradingManager,
+            "is_weekly_contract_allowed_in_daily_mode",
+            staticmethod(lambda td, esd, now_utc=None: orig_gate(td, esd, now_utc=fri_utc)),
+        )
+        res_fri_daily = c.get(
+            "/api/kalshi/markets",
+            params={
+                "timeframe": "daily",
+                "target_date": "2026-12-18",
+                "force_refresh": True,
+            },
+        )
+        assert res_fri_daily.status_code == 200
+        assert b"NaN" not in res_fri_daily.content
+        b_fri = res_fri_daily.json()
+        assert b_fri["market_board_status"] == "open_matched"
+        assert b_fri["active_event"]["event_ticker"] == "KXGOLDW-26DEC1817"
+        assert b_fri["reanchored_to_implied_spot"] is True
+        assert b_fri["base_price_source"] == "kalshi_implied_spot"
+        assert b_fri["base_price"] == pytest.approx(b_fri["implied_spot_price"], abs=1e-2)
+        assert b_fri["base_price"] > 4400.0
+        assert b_fri["updated_kalshi_targets"] is not None
+        assert b_fri["updated_kalshi_targets"]["base_price_source"] == "kalshi_implied_spot"
+
+
 
 

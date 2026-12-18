@@ -102,7 +102,7 @@ _RAW_SPECS = [
     (25, "Hour17_Ruler", "Hour17_Ruler", "حاکم ساعت ۱۷:۰۰ NY", 2, 2, "categorical", False, False, True, None),
     (26, "Ruler_Elem", "Ruler_Elem", "عنصر حاکم ساعت", 2, 2, "categorical", False, False, True, None),
     (27, "Ruler_Polarity", "Ruler_Polarity", "قطبیت حاکم", 2, 2, "categorical", False, False, True, None),
-    (28, "Ruler_Sync", "Ruler_Sync", "همگامی حاکم روز و ساعت", 2, 2, "categorical", False, False, True, None),
+    (28, "Ruler_Sync", "Ruler_Sync", "همگامی حاکم روز و ساعت", 2, 2, "categorical", True, False, True, None),
 
     # Group 3: AC..AQ (29..43)
     (29, "Fire_Score", "Fire_Score", "امتیاز آتش", 3, 3, "numeric", True, False, False, None),

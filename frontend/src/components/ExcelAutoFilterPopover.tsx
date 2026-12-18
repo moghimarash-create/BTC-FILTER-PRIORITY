@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Eraser, Filter, Lock, Search, Star, X } from 'lucide-react';
 import { api } from '../api';
-import { DropdownMeta, ManualFilterInput } from '../types';
+import { DropdownMeta, ManualFilterInput, TimeframeMode } from '../types';
 
 interface Props {
   isOpen: boolean;
   colKey: string | null;
   profileId: string;
+  timeframe?: TimeframeMode;
   targetDate: string;
   dayFilter: string;
   includeToday: boolean;
@@ -20,6 +21,7 @@ export const ExcelAutoFilterPopover: React.FC<Props> = ({
   isOpen,
   colKey,
   profileId,
+  timeframe = 'daily',
   targetDate,
   dayFilter,
   includeToday,
@@ -69,6 +71,7 @@ export const ExcelAutoFilterPopover: React.FC<Props> = ({
       try {
         const res = await api.getAutoFilterFacet({
           profile_id: profileId,
+          timeframe,
           col_key: colKey,
           target_date: targetDate,
           day_filter: dayFilter,
@@ -94,7 +97,18 @@ export const ExcelAutoFilterPopover: React.FC<Props> = ({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [isOpen, colKey, profileId, targetDate, dayFilter, includeToday, allFilters, searchText, initialFacet]);
+  }, [
+    isOpen,
+    colKey,
+    profileId,
+    timeframe,
+    targetDate,
+    dayFilter,
+    includeToday,
+    allFilters,
+    searchText,
+    initialFacet,
+  ]);
 
   const options = facet?.options || [];
 

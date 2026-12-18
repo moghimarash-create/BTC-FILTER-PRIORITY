@@ -16,6 +16,7 @@ import {
   ManualFilterInput,
   OptimizerResponse,
   PriorityChain,
+  TimeframeMode,
   WeeklyScheduleResponse,
 } from './types';
 
@@ -123,17 +124,19 @@ export const api = {
     });
   },
 
-  getPriorityChains(): Promise<{
+  getPriorityChains(timeframe: TimeframeMode = 'daily'): Promise<{
     ok: boolean;
+    timeframe?: TimeframeMode;
     core_3x3_columns: string[];
     active_chain_id: string;
     active_chain: PriorityChain;
     chains: PriorityChain[];
   }> {
-    return requestJson('/api/priority-chains');
+    return requestJson(`/api/priority-chains?timeframe=${encodeURIComponent(timeframe)}`);
   },
 
   savePriorityChain(payload: {
+    timeframe?: TimeframeMode;
     chain_id?: string;
     name?: string;
     method_badge?: string;
@@ -145,6 +148,7 @@ export const api = {
     delete_chain_id?: string;
   }): Promise<{
     ok: boolean;
+    timeframe?: TimeframeMode;
     active_chain_id: string;
     active_chain: PriorityChain;
     chains: PriorityChain[];
@@ -157,6 +161,7 @@ export const api = {
 
   getAutoFilterFacet(payload: {
     profile_id: string;
+    timeframe?: TimeframeMode;
     col_key: string;
     target_date?: string;
     day_filter: string;
@@ -171,6 +176,7 @@ export const api = {
 
   queryManualDay(payload: {
     profile_id: string;
+    timeframe?: TimeframeMode;
     target_date?: string;
     day_filter: string;
     include_today: boolean;
@@ -191,6 +197,7 @@ export const api = {
 
   runAutoNarrowing(payload: {
     profile_id: string;
+    timeframe?: TimeframeMode;
     target_date?: string;
     include_today: boolean;
     min_samples?: number;
@@ -209,6 +216,7 @@ export const api = {
 
   getWeeklySchedule(payload: {
     profile_id: string;
+    timeframe?: TimeframeMode;
     window: string;
     min_samples?: number;
     max_cap?: number | null;
@@ -225,6 +233,7 @@ export const api = {
 
   runPriorityOptimizer(payload: {
     profile_id: string;
+    timeframe?: TimeframeMode;
     min_samples: number;
     max_steps: number;
     require_day_first: boolean;
@@ -236,6 +245,7 @@ export const api = {
 
   async downloadXlsx(payload: {
     profile_id: string;
+    timeframe?: TimeframeMode;
     filters: ManualFilterInput[];
     target_date?: string;
     walk_forward: boolean;
@@ -256,7 +266,8 @@ export const api = {
     const a = document.createElement('a');
     a.href = url;
     const tStr = (payload.target_date || 'export').replace(/-/g, '');
-    a.download = `GOLD_FILTER_PRIORITY_${payload.profile_id.toUpperCase()}_${tStr}.xlsx`;
+    const tfTag = payload.timeframe === 'weekly' ? 'WEEKLY_' : '';
+    a.download = `GOLD_FILTER_PRIORITY_${tfTag}${payload.profile_id.toUpperCase()}_${tStr}.xlsx`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -300,6 +311,7 @@ export const api = {
 
   getKalshiMarkets(payload: {
     profile_id?: string;
+    timeframe?: TimeframeMode;
     target_date?: string;
     event_ticker?: string | null;
     scaling_mode?: KalshiScalingMode;

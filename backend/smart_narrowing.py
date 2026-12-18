@@ -34,6 +34,8 @@ from .schema import BY_INDEX, COLUMNS_94, CORE_3X3_COLUMNS, KEY_GRID_COLUMNS, Co
 # Predictive column indices eligible for Walk-Forward Priority Optimization
 # Strictly excludes raw dates, row IDs, blank separators (D, I, N), and Group 7 outcome/settlement columns (88..94)
 NON_PREDICTIVE_INDICES = {2, 3, 4, 9, 14, 20, 21, 23} | set(range(88, 95))
+# In WEEKLY mode, DAY (1) and Weekday (22) are constant 'WEEKLY', whereas Is_Same_Weekday (23) holds '5D'/'4D' trading days
+NON_PREDICTIVE_INDICES_WEEKLY = {1, 2, 3, 4, 9, 14, 20, 21, 22} | set(range(88, 95))
 
 PERSIAN_WEEKDAY_LABELS: Dict[str, str] = {
     "MONDAY": "دوشنبه (Mon)",
@@ -41,14 +43,22 @@ PERSIAN_WEEKDAY_LABELS: Dict[str, str] = {
     "WEDNESDAY": "چهارشنبه (Wed)",
     "THURSDAY": "پنجشنبه (Thu)",
     "FRIDAY": "جمعه (Fri)",
+    "WEEKLY": "هفتگی (Weekly)",
 }
 
-PRIORITY_CHAINS_SCHEMA_VERSION = 2
+PERSIAN_WEEKLY_DAYS_LABELS: Dict[str, str] = {
+    "5D": "هفته کامل ۵ روزه (5D)",
+    "4D": "هفته تعطیل ۴ روزه (4D)",
+    "3D": "هفته ۳ روزه (3D)",
+}
 
-# Verified Walk-Forward (`Date < Target`) Priority Formulas on GOLD_TAB3_MERGED_2012_2027 (100% Day Coverage)
+PRIORITY_CHAINS_SCHEMA_VERSION = 3
+
+# Verified Walk-Forward (`Date < Target`) Daily Priority Formulas on GOLD_TAB3_MERGED_2012_2027 (100% Day Coverage)
 DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
         "id": "gold-weekly-90plus",
+        "timeframe": "daily",
         "name": "فرمول اولویت ۱ · طلایی هفتگی (DAY ← Dom_Elem_2 ← Fast5_Net ← Channel_B ← PRIM-3 ← Retro ← Air)",
         "method_badge": "GOLD-WEEKLY-90+",
         "order_mode": "priority",
@@ -66,6 +76,7 @@ DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     },
     {
         "id": "gold-day-harmony-weekly",
+        "timeframe": "daily",
         "name": "فرمول اولویت ۲ · روز و هارمونی زوایا (DAY ← Dom_Elem_2 ← Fire_Count ← Harmony ← Friend_W ← PRIM-3)",
         "method_badge": "DAY-HARMONY",
         "order_mode": "priority",
@@ -83,6 +94,7 @@ DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     },
     {
         "id": "gold-smart-optimal",
+        "timeframe": "daily",
         "name": "فرمول اولویت ۳ · چندلایه بدون قفل روز (Dom_Elem_2 ← ELE-P-2 ← Spread_C_B ← Channel_B ← Opposite)",
         "method_badge": "SMART-MULTI",
         "order_mode": "priority",
@@ -100,6 +112,7 @@ DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     },
     {
         "id": "gold-largest-freq-step",
+        "timeframe": "daily",
         "name": "فرمول اولویت ۴ · گام‌به‌گام بیشترین تکرار همزادها (DAY ← PRIM/FINAL/ELE-P/GEO پنجره ۵ تا ۸)",
         "method_badge": "AUTO-STEP-5-8",
         "order_mode": "largest_freq",
@@ -124,6 +137,7 @@ DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     },
     {
         "id": "gold-day-bcd-astro",
+        "timeframe": "daily",
         "name": "فرمول اولویت ۵ · فاز BCD و قدرت نجومی (DAY ← BCD_Phase ← Polarity_Lock ← Spread ← Astro_Power)",
         "method_badge": "BCD-ASTRO",
         "order_mode": "priority",
@@ -140,6 +154,72 @@ DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     },
 ]
 
+# Verified Leak-Free Walk-Forward (`Week_End_Date < Target`) Weekly Priority Formulas on 790 Raw-Sum WEEKLY Rows (Zero DAY step)
+DEFAULT_WEEKLY_PRIORITY_CHAINS: List[Dict[str, Any]] = [
+    {
+        "id": "gold-weekly-raw-default",
+        "timeframe": "weekly",
+        "name": "فرمول هفتگی ۱ · پیش‌فرض جمع خام (Channel_D ← Fast5_Net ← ELE-P-3 ← Fast_Outer_Sync ← Opposite_W ← Fire_Cnt)",
+        "method_badge": "GOLD-WEEKLY-RAW-DEFAULT",
+        "order_mode": "priority",
+        "min_samples": 4,
+        "max_cap": None,
+        "steps": [
+            {"col_key": "Channel_D_Score", "mode": "range", "tolerance": 14.625, "enabled": True},
+            {"col_key": "Fast5_Net", "mode": "range", "tolerance": 18.984, "enabled": True},
+            {"col_key": "ELE-P-3", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "Fast_Outer_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Opposite_Weight", "mode": "range", "tolerance": 11.55, "enabled": True},
+            {"col_key": "Fire_Count", "mode": "range", "tolerance": 6.7, "enabled": True},
+        ],
+    },
+    {
+        "id": "gold-weekly-bcd-raw",
+        "timeframe": "weekly",
+        "name": "فرمول هفتگی ۲ · فاز BCD و هم‌فازی حاکم (BCD_Phase ← PRIM-1 ← Ruler_Sync ← Water_Cnt ← Same_Pct ← Fire_Cnt)",
+        "method_badge": "WEEKLY-BCD-RAW",
+        "order_mode": "priority",
+        "min_samples": 5,
+        "max_cap": None,
+        "steps": [
+            {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-PRIM-1", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "Ruler_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Water_Count", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "Same_Pct", "mode": "range", "tolerance": 5.3916, "enabled": True},
+            {"col_key": "Fire_Count", "mode": "range", "tolerance": 4.02, "enabled": True},
+        ],
+    },
+    {
+        "id": "gold-weekly-largest-freq",
+        "timeframe": "weekly",
+        "name": "فرمول هفتگی ۳ · گام‌به‌گام بیشترین تکرار همزادهای هفتگی (GEO/BCD/Dom_Elem/PRIM پنجره ۵ تا ۸)",
+        "method_badge": "WEEKLY-STEP-5-8",
+        "order_mode": "largest_freq",
+        "min_samples": 5,
+        "max_cap": 8,
+        "steps": [
+            {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Dom_Elem_1", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Dom_Elem_2", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-PRIM-1", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "ELE-PRIM-2", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "ELE-PRIM-3", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "ELE-PRIM-4", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "ELE-FINAL-1", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "ELE-FINAL-2", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "ELE-FINAL-3", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "ELE-FINAL-4", "mode": "range", "tolerance": 1.0, "enabled": True},
+        ],
+    },
+]
+
+
+def _clean_timeframe(timeframe: Optional[str]) -> str:
+    return "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
+
 
 def _iso_week_monday(iso_date: str) -> Tuple[str, str]:
     """Return (monday_iso, friday_iso) of the trading week containing iso_date."""
@@ -150,9 +230,10 @@ def _iso_week_monday(iso_date: str) -> Tuple[str, str]:
 
 
 class _IndexedDataset:
-    """Fast in-memory representation of a 94-column daily dataset for bitmask & DuckDB narrowing."""
+    """Fast in-memory representation of a 94-column DAILY (3,914) or WEEKLY (790) slice for bitmask narrowing."""
 
-    def __init__(self, parquet_path: Path) -> None:
+    def __init__(self, parquet_path: Path, timeframe: str = "daily") -> None:
+        self.timeframe = _clean_timeframe(timeframe)
         str_cols = ", ".join(c.str_col for c in COLUMNS_94)
         num_specs = [c for c in COLUMNS_94 if c.has_numeric]
         num_cols = ", ".join(c.num_col for c in num_specs)
@@ -160,11 +241,28 @@ class _IndexedDataset:
 
         local_conn = duckdb.connect(database=":memory:")
         try:
+            pq_cols = {
+                r[0]
+                for r in local_conn.execute(
+                    f"DESCRIBE SELECT * FROM read_parquet('{escaped_pq}')"
+                ).fetchall()
+            }
+            has_week_meta = {"is_weekly", "week_start_date", "week_end_date", "trading_days_count"}.issubset(pq_cols)
+            meta_expr = (
+                "week_start_date, week_end_date, trading_days_count"
+                if has_week_meta
+                else "'' AS week_start_date, '' AS week_end_date, 1 AS trading_days_count"
+            )
+            if self.timeframe == "weekly":
+                where_slice = "is_weekly AND norm_date <> ''" if "is_weekly" in pq_cols else "s01 = 'WEEKLY' AND norm_date <> ''"
+            else:
+                where_slice = "is_daily AND norm_date <> ''"
+
             rows = local_conn.execute(
                 f"""
-                SELECT row_order, norm_date, actual_dir_norm, {str_cols}, {num_cols}
+                SELECT row_order, norm_date, actual_dir_norm, {meta_expr}, {str_cols}, {num_cols}
                 FROM read_parquet('{escaped_pq}')
-                WHERE is_daily AND norm_date <> ''
+                WHERE {where_slice}
                 ORDER BY norm_date ASC, row_order ASC
                 """
             ).fetchall()
@@ -175,16 +273,24 @@ class _IndexedDataset:
         self.row_orders: List[int] = []
         self.dates: List[str] = []
         self.actual_dirs: List[str] = []
+        self.week_start_dates: List[str] = []
+        self.week_end_dates: List[str] = []
+        self.trading_days_counts: List[int] = []
         self.str_by_col: Dict[int, List[str]] = {c.index: [] for c in COLUMNS_94}
         self.num_by_col: Dict[int, List[Optional[float]]] = {c.index: [] for c in num_specs}
 
-        num_offset = 3 + 94
+        str_offset = 6
+        num_offset = 6 + 94
         for r in rows:
             self.row_orders.append(int(r[0]))
-            self.dates.append(r[1] or "")
+            nd = r[1] or ""
+            self.dates.append(nd)
             self.actual_dirs.append(r[2] or "")
+            self.week_start_dates.append(r[3] or nd)
+            self.week_end_dates.append(r[4] or nd)
+            self.trading_days_counts.append(int(r[5] or (5 if self.timeframe == "weekly" else 1)))
             for idx_0, c in enumerate(COLUMNS_94):
-                self.str_by_col[c.index].append(r[3 + idx_0] or "")
+                self.str_by_col[c.index].append(r[str_offset + idx_0] or "")
             for n_i, c in enumerate(num_specs):
                 val = r[num_offset + n_i]
                 self.num_by_col[c.index].append(float(val) if val is not None else None)
@@ -242,11 +348,12 @@ class _IndexedDataset:
         self.col_bounds: Dict[int, Tuple[float, float]] = {}
         self.sorted_num_index: Dict[int, Tuple[List[float], List[int]]] = {}
 
+        non_pred = NON_PREDICTIVE_INDICES_WEEKLY if self.timeframe == "weekly" else NON_PREDICTIVE_INDICES
         # Similarity columns used only for deterministic tie-breaking inside a tied Excel subset
         self.tie_feature_cols: List[int] = [
             c.index
             for c in COLUMNS_94
-            if c.index not in NON_PREDICTIVE_INDICES and c.kind in ("categorical", "discrete_numeric")
+            if c.index not in non_pred and c.kind in ("categorical", "discrete_numeric")
         ]
 
         for c in COLUMNS_94:
@@ -299,13 +406,39 @@ class _IndexedDataset:
             return 0
         return (1 << cutoff) - 1
 
+    def resolve_nearest_date(self, requested_date: Optional[str]) -> str:
+        """
+        Resolve `requested_date` to an exact date in `self.dates` (for WEEKLY mode, maps any intra-week date
+        like '2026-12-16' to its enclosing week's `week_end_date` '2026-12-18', or falls back to last settled date).
+        """
+        t_date = (requested_date or "").strip()
+        if t_date in self.date_to_pos:
+            return t_date
+        if t_date and self.timeframe == "weekly" and self.dates:
+            idx = bisect.bisect_left(self.dates, t_date)
+            if idx < len(self.dates):
+                # Check if t_date falls within [week_start_date, week_end_date] of idx
+                ws = self.week_start_dates[idx]
+                we = self.week_end_dates[idx]
+                if ws <= t_date <= we:
+                    return self.dates[idx]
+                # Or closest weekly end date >= t_date if within 6 days
+                try:
+                    d_req = datetime.date.fromisoformat(t_date)
+                    d_we = datetime.date.fromisoformat(self.dates[idx])
+                    if abs((d_we - d_req).days) <= 6:
+                        return self.dates[idx]
+                except ValueError:
+                    pass
+        return self.settled_dates[-1] if self.settled_dates else self.dates[-1]
+
     def format_row_summary(
         self,
         daily_pos: int,
         compact: bool = True,
         extra_keys: Sequence[str] = (),
     ) -> Dict[str, Any]:
-        """Format a single daily row into UI-friendly dictionary."""
+        """Format a single daily or weekly row into UI-friendly dictionary."""
         close_p = self.num_by_col[90][daily_pos]
         open_p = self.num_by_col[89][daily_pos]
         chg_p = self.num_by_col[91][daily_pos]
@@ -313,7 +446,7 @@ class _IndexedDataset:
         price_val = close_p if close_p is not None else open_p
 
         if compact:
-            wanted = set(KEY_GRID_COLUMNS) | set(CORE_3X3_COLUMNS) | set(extra_keys)
+            wanted = set(KEY_GRID_COLUMNS) | set(CORE_3X3_COLUMNS) | set(extra_keys) | {"Is_Same_Weekday", "Ruler_Sync"}
             cells = {
                 c.col_key: self.str_by_col[c.index][daily_pos]
                 for c in COLUMNS_94
@@ -324,8 +457,13 @@ class _IndexedDataset:
 
         return {
             "row_order": self.row_orders[daily_pos],
+            "timeframe": self.timeframe,
             "date": self.dates[daily_pos],
             "date_raw": self.str_by_col[2][daily_pos] or self.dates[daily_pos],
+            "week_start_date": self.week_start_dates[daily_pos],
+            "week_end_date": self.week_end_dates[daily_pos],
+            "trading_days_count": self.trading_days_counts[daily_pos],
+            "days_badge": self.str_by_col[23][daily_pos] if self.timeframe == "weekly" else "",
             "day": self.str_by_col[1][daily_pos],
             "weekday": self.str_by_col[22][daily_pos],
             "price": price_val,
@@ -362,7 +500,7 @@ class SmartNarrowingEngine:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._cache: Dict[str, Tuple[int, _IndexedDataset]] = {}
+        self._cache: Dict[Tuple[str, str], Tuple[int, _IndexedDataset]] = {}
 
     def _get_indexed(
         self,
@@ -370,27 +508,33 @@ class SmartNarrowingEngine:
         parquet_path: Path,
         conn: Optional[duckdb.DuckDBPyConnection] = None,
         tbl: str = "",
+        timeframe: str = "daily",
     ) -> _IndexedDataset:
+        tf = _clean_timeframe(timeframe)
         mtime = parquet_path.stat().st_mtime_ns
+        cache_key = (profile_id, tf)
         with self._lock:
-            cached = self._cache.get(profile_id)
+            cached = self._cache.get(cache_key)
             if cached and cached[0] == mtime:
                 return cached[1]
-            indexed = _IndexedDataset(parquet_path)
-            self._cache[profile_id] = (mtime, indexed)
+            indexed = _IndexedDataset(parquet_path, timeframe=tf)
+            self._cache[cache_key] = (mtime, indexed)
             return indexed
 
     def invalidate(self, profile_id: str) -> None:
         with self._lock:
-            self._cache.pop(profile_id, None)
+            for k in list(self._cache.keys()):
+                if k[0] == profile_id:
+                    self._cache.pop(k, None)
 
     def get_settled_closes_map(self, profile_id: str, parquet_path: Path) -> Dict[str, float]:
-        """Return `{date_str: close_price}` for all valid settled rows in O(N) memory scan."""
-        idx_ds = self._get_indexed(profile_id, parquet_path)
+        """Return `{date_str: close_price}` for all valid settled daily & weekly rows in O(N) memory scan."""
         out: Dict[str, float] = {}
-        for d_str, cl in zip(idx_ds.settled_dates, idx_ds.settled_closes):
-            if cl is not None and not math.isnan(cl) and not math.isinf(cl) and cl > 0:
-                out[d_str] = round(float(cl), 2)
+        for tf in ("daily", "weekly"):
+            idx_ds = self._get_indexed(profile_id, parquet_path, timeframe=tf)
+            for d_str, cl in zip(idx_ds.settled_dates, idx_ds.settled_closes):
+                if cl is not None and not math.isnan(cl) and not math.isinf(cl) and cl > 0:
+                    out[d_str] = round(float(cl), 2)
         return out
 
     @staticmethod
@@ -777,6 +921,27 @@ class SmartNarrowingEngine:
         return resolved
 
     # ---- Kalshi 17:00 ET Empirical Barbell Target & Strike Fair-Value Engine ----
+    @staticmethod
+    def _count_weekdays_between(earlier_iso: Optional[str], later_iso: Optional[str]) -> int:
+        """Count Mon..Fri business weekdays strictly in `(earlier_iso, later_iso]`."""
+        if not earlier_iso or not later_iso or later_iso <= earlier_iso:
+            return 0
+        try:
+            d0 = datetime.date.fromisoformat(earlier_iso)
+            d1 = datetime.date.fromisoformat(later_iso)
+        except ValueError:
+            return 0
+        total_days = (d1 - d0).days
+        if total_days <= 0:
+            return 0
+        if total_days > 30:
+            return total_days * 5 // 7
+        cnt = 0
+        for step_d in range(1, total_days + 1):
+            if (d0 + datetime.timedelta(days=step_d)).weekday() < 5:
+                cnt += 1
+        return cnt
+
     def _compute_kalshi_empirical_targets(
         self,
         idx_ds: _IndexedDataset,
@@ -789,6 +954,7 @@ class SmartNarrowingEngine:
         custom_strike: Optional[float] = None,
         include_ladder: bool = True,
         include_twins: bool = True,
+        live_implied_spot: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Pure 100% empirical database target & Kalshi 17:00 ET strike fair-value engine.
@@ -813,20 +979,64 @@ class SmartNarrowingEngine:
                 latest_settled_date = idx_ds.settled_dates[sb_chk]
                 break
 
-        if (
+        row_gap = (
+            max(0, target_pos - idx_ds.date_to_pos[latest_settled_date])
+            if (latest_settled_date and latest_settled_date in idx_ds.date_to_pos)
+            else 0
+        )
+        weekday_gap = self._count_weekdays_between(latest_settled_date, t_date) if idx_ds.timeframe == "daily" else row_gap
+        stale_trading_days_gap = max(row_gap, weekday_gap)
+
+        valid_live_spot: Optional[float] = None
+        if live_implied_spot is not None:
+            try:
+                lsp = float(live_implied_spot)
+                if not math.isnan(lsp) and not math.isinf(lsp) and lsp > 0:
+                    valid_live_spot = round(lsp, 2)
+            except (TypeError, ValueError):
+                valid_live_spot = None
+
+        has_actual_open = (
             actual_open is not None
             and not math.isnan(actual_open)
             and not math.isinf(actual_open)
             and actual_open > 0
-        ):
-            default_base_price = round(float(actual_open), 2)
-            default_base_source = "actual_open"
-        elif latest_settled_close is not None and latest_settled_close > 0:
-            default_base_price = round(float(latest_settled_close), 2)
-            default_base_source = "latest_settled_close"
+        )
+
+        if idx_ds.timeframe == "weekly":
+            # Weekly P0 Rule:
+            # Weekly Return_Pct measures Monday Week_Open_Price -> Friday 17:00 ET Close.
+            # For settled weeks AND in-progress PENDING weeks (e.g. 2026-12-18 with Mon Open = 3743.7),
+            # P0 MUST default to Week_Open_Price (NEVER mid-week spot!).
+            # Only unstarted future PENDING weeks without Week_Open_Price fall back to live spot / latest settled close.
+            if has_actual_open:
+                default_base_price = round(float(actual_open), 2)
+                default_base_source = "week_open"
+            elif valid_live_spot is not None:
+                default_base_price = valid_live_spot
+                default_base_source = "kalshi_implied_spot"
+            elif latest_settled_close is not None and latest_settled_close > 0:
+                default_base_price = round(float(latest_settled_close), 2)
+                default_base_source = "latest_settled_close"
+            else:
+                default_base_price = 0.0
+                default_base_source = "latest_settled_close"
         else:
-            default_base_price = 0.0
-            default_base_source = "latest_settled_close"
+            # Daily P0 Rule:
+            # If on an active PENDING daily target and the Excel sheet is 2+ trading days stale,
+            # auto-anchor P0 to live Kalshi implied spot so 1-day Return_Pct isn't applied to a 2-day-old close.
+            if has_actual_open:
+                default_base_price = round(float(actual_open), 2)
+                default_base_source = "actual_open"
+            elif actual_dir == "PENDING" and stale_trading_days_gap >= 2 and valid_live_spot is not None:
+                default_base_price = valid_live_spot
+                default_base_source = "kalshi_implied_spot"
+            elif latest_settled_close is not None and latest_settled_close > 0:
+                default_base_price = round(float(latest_settled_close), 2)
+                default_base_source = "latest_settled_close"
+            else:
+                default_base_price = 0.0
+                default_base_source = "latest_settled_close"
 
         use_override = False
         if custom_base_price is not None:
@@ -847,11 +1057,11 @@ class SmartNarrowingEngine:
         price_dec = 2 if base_price >= 50.0 else 4
         clean_mode = "dollar" if str(scaling_mode).strip().lower() == "dollar" else "pct"
         try:
-            clean_step = float(strike_step) if strike_step is not None else 10.0
+            clean_step = float(strike_step) if strike_step is not None else (25.0 if idx_ds.timeframe == "weekly" else 10.0)
             if math.isnan(clean_step) or math.isinf(clean_step) or clean_step <= 0:
-                clean_step = 10.0
+                clean_step = 25.0 if idx_ds.timeframe == "weekly" else 10.0
         except (TypeError, ValueError):
-            clean_step = 10.0
+            clean_step = 25.0 if idx_ds.timeframe == "weekly" else 10.0
         clean_step = max(0.01, round(clean_step, 4))
 
         # Strictly enforce Walk-Forward Date < Target & valid settled price/return mask
@@ -1145,7 +1355,12 @@ class SmartNarrowingEngine:
                 )
 
         return {
+            "timeframe": idx_ds.timeframe,
             "target_date": t_date,
+            "week_start_date": idx_ds.week_start_dates[target_pos],
+            "week_end_date": idx_ds.week_end_dates[target_pos],
+            "trading_days_count": idx_ds.trading_days_counts[target_pos],
+            "stale_trading_days_gap": stale_trading_days_gap,
             "strict_walk_forward": True,
             "max_twin_date": max_twin_date,
             "predicted_dir": eff_dir,
@@ -1178,7 +1393,7 @@ class SmartNarrowingEngine:
             "twins": twins_list,
         }
 
-    # ---- 1. Single-Day Auto Narrowing (Powers Tab 2 & Sticky Live Target Badge) ----
+    # ---- 1. Single-Day / Single-Week Auto Narrowing (Powers Tab 2 & Sticky Live Target Badge) ----
     def run_auto_for_target(
         self,
         profile_id: str,
@@ -1196,15 +1411,16 @@ class SmartNarrowingEngine:
         scaling_mode: str = "pct",
         strike_step: float = 10.0,
         custom_strike: Optional[float] = None,
+        timeframe: str = "daily",
+        live_implied_spot: Optional[float] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
-        idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl)
+        tf = _clean_timeframe(timeframe)
+        idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl, timeframe=tf)
         if idx_ds.total_daily == 0:
             raise ValueError("دیتابیس خالی است.")
 
-        t_date = (target_date or "").strip()
-        if t_date not in idx_ds.date_to_pos:
-            t_date = idx_ds.settled_dates[-1] if idx_ds.settled_dates else idx_ds.dates[-1]
+        t_date = idx_ds.resolve_nearest_date(target_date)
         t_pos = idx_ds.date_to_pos[t_date]
 
         init_pool = idx_ds.walk_forward_pool_mask(t_date, include_today=include_today)
@@ -1247,6 +1463,7 @@ class SmartNarrowingEngine:
             custom_strike=custom_strike,
             include_ladder=True,
             include_twins=True,
+            live_implied_spot=live_implied_spot,
         )
         p0_val = kalshi_targets["base_price"]
         p_dec = 2 if p0_val >= 50.0 else 4
@@ -1267,6 +1484,7 @@ class SmartNarrowingEngine:
 
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "timeframe": tf,
             "target_date": t_date,
             "include_today": include_today,
             "min_samples": safe_min,
@@ -1441,25 +1659,33 @@ class SmartNarrowingEngine:
         filters: Sequence[Dict[str, Any]] = (),
         search: str = "",
         limit: int = 250,
+        timeframe: str = "daily",
     ) -> Dict[str, Any]:
         """Return full Excel AutoFilter options (with per-value UP & DOWN counts) for ANY of the 94 columns."""
         t0 = time.perf_counter()
-        idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl)
+        tf = _clean_timeframe(timeframe)
+        idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl, timeframe=tf)
         if idx_ds.total_daily == 0:
             raise ValueError("دیتابیس خالی است.")
 
         sp_target = resolve_column(col_key)
-        t_date = (target_date or "").strip()
-        if t_date not in idx_ds.date_to_pos:
-            t_date = idx_ds.settled_dates[-1] if idx_ds.settled_dates else idx_ds.dates[-1]
+        t_date = idx_ds.resolve_nearest_date(target_date)
         t_pos = idx_ds.date_to_pos[t_date]
         target_day_name = idx_ds.str_by_col[1][t_pos]
 
         base_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=include_today)
-        if day_filter == "TARGET_DAY" and target_day_name in PERSIAN_WEEKDAY_LABELS:
-            base_mask &= idx_ds.cat_masks.get(1, {}).get(target_day_name, 0)
-        elif day_filter in PERSIAN_WEEKDAY_LABELS:
-            base_mask &= idx_ds.cat_masks.get(1, {}).get(day_filter, 0)
+        if tf == "weekly":
+            if day_filter in ("5D", "4D", "3D"):
+                base_mask &= idx_ds.cat_masks.get(23, {}).get(day_filter, 0)
+            elif day_filter == "TARGET_DAYS_COUNT":
+                t_badge = idx_ds.str_by_col[23][t_pos]
+                if t_badge:
+                    base_mask &= idx_ds.cat_masks.get(23, {}).get(t_badge, 0)
+        else:
+            if day_filter == "TARGET_DAY" and target_day_name in PERSIAN_WEEKDAY_LABELS and target_day_name != "WEEKLY":
+                base_mask &= idx_ds.cat_masks.get(1, {}).get(target_day_name, 0)
+            elif day_filter in PERSIAN_WEEKDAY_LABELS and day_filter != "WEEKLY":
+                base_mask &= idx_ds.cat_masks.get(1, {}).get(day_filter, 0)
 
         # Intersect all OTHER active filters (excluding sp_target itself, just like Excel AutoFilter!)
         context_mask = base_mask
@@ -1486,12 +1712,13 @@ class SmartNarrowingEngine:
         )
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "timeframe": tf,
             "target_date": t_date,
             "context_pool_rows": context_mask.bit_count(),
             "facet": facet,
         }
 
-    # ---- 2b. Manual Day Tab Query (Powers Tab 1: فیلتر دستی + 94-Column Excel AutoFilter) ----
+    # ---- 2b. Manual Day / Week Tab Query (Powers Tab 1: فیلتر دستی + 94-Column Excel AutoFilter) ----
     def query_manual_day(
         self,
         profile_id: str,
@@ -1499,7 +1726,7 @@ class SmartNarrowingEngine:
         conn: duckdb.DuckDBPyConnection,
         tbl: str,
         target_date: Optional[str] = None,
-        day_filter: str = "TARGET_DAY",  # 'TARGET_DAY' | 'ALL' | 'MONDAY'..'FRIDAY'
+        day_filter: str = "TARGET_DAY",  # daily: 'TARGET_DAY'|'ALL'|'MONDAY'..'FRIDAY'; weekly: 'ALL'|'5D'|'4D'|'TARGET_DAYS_COUNT'
         include_today: bool = True,
         filters: Sequence[Dict[str, Any]] = (),
         date_search: str = "",
@@ -1511,15 +1738,16 @@ class SmartNarrowingEngine:
         scaling_mode: str = "pct",
         strike_step: float = 10.0,
         custom_strike: Optional[float] = None,
+        timeframe: str = "daily",
+        live_implied_spot: Optional[float] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
-        idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl)
+        tf = _clean_timeframe(timeframe)
+        idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl, timeframe=tf)
         if idx_ds.total_daily == 0:
             raise ValueError("دیتابیس خالی است.")
 
-        t_date = (target_date or "").strip()
-        if t_date not in idx_ds.date_to_pos:
-            t_date = idx_ds.settled_dates[-1] if idx_ds.settled_dates else idx_ds.dates[-1]
+        t_date = idx_ds.resolve_nearest_date(target_date)
         t_pos = idx_ds.date_to_pos[t_date]
         target_row = idx_ds.format_row_summary(t_pos, compact=False)
         target_day_name = target_row["day"]
@@ -1528,18 +1756,31 @@ class SmartNarrowingEngine:
         wf_strict_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=False)
 
         resolved_day_name = ""
-        if day_filter == "TARGET_DAY" and target_day_name in PERSIAN_WEEKDAY_LABELS:
-            resolved_day_name = target_day_name
-        elif day_filter in PERSIAN_WEEKDAY_LABELS:
-            resolved_day_name = day_filter
-
-        if resolved_day_name:
-            day_mask = idx_ds.cat_masks.get(1, {}).get(resolved_day_name, 0)
-            day_pool_mask = base_mask & day_mask
-            kalshi_pool_mask = wf_strict_mask & day_mask
+        if tf == "weekly":
+            if day_filter in ("5D", "4D", "3D"):
+                resolved_day_name = day_filter
+            elif day_filter == "TARGET_DAYS_COUNT":
+                resolved_day_name = idx_ds.str_by_col[23][t_pos]
+            if resolved_day_name:
+                day_mask = idx_ds.cat_masks.get(23, {}).get(resolved_day_name, 0)
+                day_pool_mask = base_mask & day_mask
+                kalshi_pool_mask = wf_strict_mask & day_mask
+            else:
+                day_pool_mask = base_mask
+                kalshi_pool_mask = wf_strict_mask
         else:
-            day_pool_mask = base_mask
-            kalshi_pool_mask = wf_strict_mask
+            if day_filter == "TARGET_DAY" and target_day_name in PERSIAN_WEEKDAY_LABELS and target_day_name != "WEEKLY":
+                resolved_day_name = target_day_name
+            elif day_filter in PERSIAN_WEEKDAY_LABELS and day_filter != "WEEKLY":
+                resolved_day_name = day_filter
+
+            if resolved_day_name:
+                day_mask = idx_ds.cat_masks.get(1, {}).get(resolved_day_name, 0)
+                day_pool_mask = base_mask & day_mask
+                kalshi_pool_mask = wf_strict_mask & day_mask
+            else:
+                day_pool_mask = base_mask
+                kalshi_pool_mask = wf_strict_mask
 
         # Pre-compile each active filter mask so we can compute true Excel contextual facets (excluding self column)
         compiled_filters: List[Tuple[ColumnSpec, int, Dict[str, Any]]] = []
@@ -1585,6 +1826,10 @@ class SmartNarrowingEngine:
 
         # Build contextual dropdown metadata (with UP/DOWN per option!) for CORE_3X3_COLUMNS + extra_dropdown_cols + active filters
         dropdown_keys: List[str] = list(CORE_3X3_COLUMNS)
+        if tf == "weekly":
+            for wk_col in ("Is_Same_Weekday", "Ruler_Sync"):
+                if wk_col not in dropdown_keys:
+                    dropdown_keys.append(wk_col)
         for ek in extra_dropdown_cols:
             try:
                 sp = resolve_column(ek)
@@ -1632,14 +1877,18 @@ class SmartNarrowingEngine:
 
         # Recommend Next Largest-Count Target Filter (matching GOLD-FORMULA-PRIORITY `انتخاب بعدی ★ بیشترین تکرار`)
         active_col_indices = {sp.index for sp, _, _ in compiled_filters}
-        if resolved_day_name:
+        if tf == "weekly":
+            active_col_indices.add(1)
+            if resolved_day_name:
+                active_col_indices.add(23)
+        elif resolved_day_name:
             active_col_indices.add(1)
         cur_pool_cnt = filtered_mask.bit_count()
         next_recommendation: Optional[Dict[str, Any]] = None
         if cur_pool_cnt > 5:
             best_rec_cnt = -1
             # Check Group 1 elemental + GEO columns first, then all categorical/discrete predictive columns
-            priority_rec_cols = [19, 15, 16, 17, 18, 10, 11, 12, 13, 5, 6, 7, 8, 37, 38, 43, 50, 52, 65, 69, 73, 87]
+            priority_rec_cols = [19, 15, 16, 17, 18, 10, 11, 12, 13, 5, 6, 7, 8, 37, 38, 43, 50, 52, 65, 69, 73, 87, 23, 28]
             for c_idx in priority_rec_cols:
                 if c_idx in active_col_indices:
                     continue
@@ -1686,6 +1935,7 @@ class SmartNarrowingEngine:
             custom_strike=custom_strike,
             include_ladder=True,
             include_twins=True,
+            live_implied_spot=live_implied_spot,
         )
 
         safe_page = max(1, int(page))
@@ -1700,11 +1950,17 @@ class SmartNarrowingEngine:
             row_dict["display_rank"] = start_i + rank_offset + 1
             rows_out.append(row_dict)
 
+        if tf == "weekly":
+            t_day_persian = f"هفتگی · {target_row.get('days_badge') or '5D'} ({target_row['week_start_date']} تا {target_row['week_end_date']})"
+        else:
+            t_day_persian = PERSIAN_WEEKDAY_LABELS.get(target_day_name, target_day_name)
+
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "timeframe": tf,
             "target_date": t_date,
             "target_day": target_day_name,
-            "target_day_persian": PERSIAN_WEEKDAY_LABELS.get(target_day_name, target_day_name),
+            "target_day_persian": t_day_persian,
             "day_filter": day_filter,
             "resolved_day_name": resolved_day_name,
             "include_today": include_today,
@@ -1736,7 +1992,7 @@ class SmartNarrowingEngine:
             "kalshi_targets": kalshi_targets,
         }
 
-    # ---- 3. Week-by-Week, Monthly Rollup & 52-Day Forward Schedule (100% Day Coverage) ----
+    # ---- 3. Week-by-Week, Monthly Rollup & Forward Schedule (100% Day / Week Coverage) ----
     def run_weekly_schedule(
         self,
         profile_id: str,
@@ -1744,7 +2000,7 @@ class SmartNarrowingEngine:
         conn: duckdb.DuckDBPyConnection,
         tbl: str,
         chain_steps: Sequence[Dict[str, Any]],
-        window: str = "1m",  # '1m' | '3m' | '6m' | '1y' | 'all'
+        window: str = "1m",  # '1m' | '3m' | '6m' | '1y' | '2y' | 'all'
         min_samples: int = 5,
         max_cap: Optional[int] = None,
         order_mode: str = "priority",
@@ -1752,11 +2008,13 @@ class SmartNarrowingEngine:
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         scaling_mode: str = "pct",
+        timeframe: str = "daily",
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
-        idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl)
+        tf = _clean_timeframe(timeframe)
+        idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl, timeframe=tf)
         if not idx_ds.settled_dates:
-            return {"weeks": [], "monthly_breakdown": [], "summary": {}, "query_ms": 0.0}
+            return {"timeframe": tf, "weeks": [], "monthly_breakdown": [], "summary": {}, "query_ms": 0.0}
 
         last_settled_date = idx_ds.settled_dates[-1]
         last_dt = datetime.date.fromisoformat(last_settled_date)
@@ -1766,9 +2024,17 @@ class SmartNarrowingEngine:
         elif window == "all":
             # Skip first 30 rows so Walk-Forward pool (< Target) has >= 30 historical rows
             first_eval_idx = min(30, len(idx_ds.settled_dates) - 1)
-            start_monday, _ = _iso_week_monday(idx_ds.settled_dates[first_eval_idx])
+            if tf == "weekly":
+                start_monday = idx_ds.settled_dates[first_eval_idx]
+            else:
+                start_monday, _ = _iso_week_monday(idx_ds.settled_dates[first_eval_idx])
+        elif tf == "weekly":
+            weeks_back_map = {"1m": 5, "3m": 13, "6m": 26, "1y": 52, "2y": 104}
+            w_cnt = weeks_back_map.get(window, 13)
+            start_idx = max(0, len(idx_ds.settled_dates) - w_cnt)
+            start_monday = idx_ds.settled_dates[start_idx]
         else:
-            days_back_map = {"1m": 31, "3m": 92, "6m": 183, "1y": 365}
+            days_back_map = {"1m": 31, "3m": 92, "6m": 183, "1y": 365, "2y": 730}
             days_back = days_back_map.get(window, 31)
             raw_start = (last_dt - datetime.timedelta(days=days_back)).isoformat()
             start_monday, _ = _iso_week_monday(raw_start)
@@ -1906,7 +2172,16 @@ class SmartNarrowingEngine:
                 else:
                     pending_dn += 1
 
-            mon_iso, fri_iso = _iso_week_monday(d_iso)
+            if tf == "weekly":
+                mon_iso = idx_ds.week_start_dates[pos] or _iso_week_monday(d_iso)[0]
+                fri_iso = idx_ds.week_end_dates[pos] or d_iso
+                days_badge = idx_ds.str_by_col[23][pos] or f"{idx_ds.trading_days_counts[pos]}D"
+                day_persian_lbl = f"هفته {days_badge} ({mon_iso} تا {fri_iso})"
+            else:
+                mon_iso, fri_iso = _iso_week_monday(d_iso)
+                days_badge = ""
+                day_persian_lbl = PERSIAN_WEEKDAY_LABELS.get(idx_ds.str_by_col[1][pos], idx_ds.str_by_col[1][pos])
+
             if mon_iso not in weeks_dict:
                 weeks_dict[mon_iso] = {
                     "week_monday": mon_iso,
@@ -1941,10 +2216,15 @@ class SmartNarrowingEngine:
 
             wk["days"].append(
                 {
+                    "timeframe": tf,
                     "date": d_iso,
                     "date_raw": idx_ds.str_by_col[2][pos] or d_iso,
+                    "week_start_date": mon_iso,
+                    "week_end_date": fri_iso,
+                    "trading_days_count": idx_ds.trading_days_counts[pos],
+                    "days_badge": days_badge,
                     "day": idx_ds.str_by_col[1][pos],
-                    "day_persian": PERSIAN_WEEKDAY_LABELS.get(idx_ds.str_by_col[1][pos], idx_ds.str_by_col[1][pos]),
+                    "day_persian": day_persian_lbl,
                     "weekday": idx_ds.str_by_col[22][pos],
                     "price": idx_ds.num_by_col[90][pos] or idx_ds.num_by_col[89][pos],
                     "open_price": kt["actual_open_price"],
@@ -2017,6 +2297,7 @@ class SmartNarrowingEngine:
 
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "timeframe": tf,
             "window": window,
             "order_mode": order_mode,
             "scaling_mode": "dollar" if str(scaling_mode).strip().lower() == "dollar" else "pct",
@@ -2026,6 +2307,7 @@ class SmartNarrowingEngine:
             "start_date": start_monday,
             "last_settled_date": last_settled_date,
             "summary": {
+                "timeframe": tf,
                 "settled_days": settled_total,
                 "settled_wins": settled_wins,
                 "settled_losses": settled_losses,
@@ -2095,36 +2377,67 @@ class SmartNarrowingEngine:
         min_samples: int = 5,
         max_steps: int = 6,
         require_day_first: bool = False,
-        target_window: str = "1m_3m",  # '1m' | '1m_3m' | '3m'
+        target_window: str = "1m_3m",  # daily: '1m'|'1m_3m'|'3m'; weekly: '3m_6m'|'6m_1y'|'1y'
+        timeframe: str = "daily",
     ) -> Dict[str, Any]:
         """
         Beam-search Walk-Forward (`Date < Target`) across all predictive columns of the 94-col dataset
-        using O(log N) prefix-XOR range bitmasks + weekly 80%–90%+ consistency scoring.
+        using O(log N) prefix-XOR range bitmasks + weekly/monthly consistency scoring.
         """
         t0 = time.perf_counter()
-        idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl)
+        tf = _clean_timeframe(timeframe)
+        idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl, timeframe=tf)
         if idx_ds.num_settled < 50:
             raise ValueError("تعداد ردیف‌های تسویه‌شده برای بهینه‌سازی Walk-Forward کافی نیست.")
 
-        last_dt = datetime.date.fromisoformat(idx_ds.settled_dates[-1])
-        d_1m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=31)).isoformat())
-        d_3m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=92)).isoformat())
+        non_pred_set = NON_PREDICTIVE_INDICES_WEEKLY if tf == "weekly" else NON_PREDICTIVE_INDICES
 
-        start_s_3m = bisect.bisect_left(idx_ds.settled_dates, d_3m)
-        start_s_1m = bisect.bisect_left(idx_ds.settled_dates, d_1m)
-        eval_s_bits = list(range(start_s_3m, idx_ds.num_settled))
+        if tf == "weekly":
+            if target_window == "6m_1y":
+                short_win_key, long_win_key = "6m", "1y"
+                short_label, long_label = "۶ ماه اخیر (۲۶ هفته)", "۱ سال اخیر (۵۲ هفته)"
+                short_n, long_n = 26, 52
+            elif target_window == "1y":
+                short_win_key, long_win_key = "3m", "1y"
+                short_label, long_label = "۳ ماه اخیر (۱۳ هفته)", "۱ سال اخیر (۵۲ هفته)"
+                short_n, long_n = 13, 52
+            else:
+                short_win_key, long_win_key = "3m", "6m"
+                short_label, long_label = "۳ ماه اخیر (۱۳ هفته)", "۶ ماه اخیر (۲۶ هفته)"
+                short_n, long_n = 13, 26
 
-        # Map 1m settled bits into ISO weeks for weekly >=80% / >=90% consistency scoring
-        week_groups_1m: Dict[str, List[int]] = {}
-        for sb in range(start_s_1m, idx_ds.num_settled):
-            mon, _ = _iso_week_monday(idx_ds.settled_dates[sb])
-            week_groups_1m.setdefault(mon, []).append(sb)
-        total_weeks_1m = len(week_groups_1m)
+            start_s_long = max(1, idx_ds.num_settled - long_n)
+            start_s_short = max(1, idx_ds.num_settled - short_n)
+            eval_s_bits = list(range(start_s_long, idx_ds.num_settled))
+
+            # Group short-window settled weeks by calendar month for consistency scoring
+            week_groups_short: Dict[str, List[int]] = {}
+            for sb in range(start_s_short, idx_ds.num_settled):
+                ym = idx_ds.settled_dates[sb][:7]
+                week_groups_short.setdefault(ym, []).append(sb)
+        else:
+            short_win_key, long_win_key = "1m", "3m"
+            short_label, long_label = "۱ ماه اخیر", "۳ ماه اخیر"
+            last_dt = datetime.date.fromisoformat(idx_ds.settled_dates[-1])
+            d_1m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=31)).isoformat())
+            d_3m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=92)).isoformat())
+
+            start_s_long = bisect.bisect_left(idx_ds.settled_dates, d_3m)
+            start_s_short = bisect.bisect_left(idx_ds.settled_dates, d_1m)
+            eval_s_bits = list(range(start_s_long, idx_ds.num_settled))
+
+            week_groups_short = {}
+            for sb in range(start_s_short, idx_ds.num_settled):
+                mon, _ = _iso_week_monday(idx_ds.settled_dates[sb])
+                week_groups_short.setdefault(mon, []).append(sb)
+
+        total_groups_short = len(week_groups_short)
+        discrete_span_cap = 45 if tf == "weekly" else 30
 
         # Precompute candidate (col_key, mode, tol, label, {s_bit: match_mask}) with exact 4-decimal rounding
         candidates: List[Tuple[str, str, float, str, Dict[int, int]]] = []
         for c in COLUMNS_94:
-            if c.index in NON_PREDICTIVE_INDICES or c.kind == "blank":
+            if c.index in non_pred_set or c.kind == "blank":
                 continue
             if not c.has_numeric:
                 by_v = idx_ds.cat_masks.get(c.index, {})
@@ -2141,8 +2454,7 @@ class SmartNarrowingEngine:
                 mn, mx = bounds
                 span = mx - mn if mx > mn else 1.0
                 c_nums = idx_ds.num_by_col[c.index]
-                if c.kind == "discrete_numeric" and span <= 30:
-                    # Include exact string match first (important for ELE-PRIM/FINAL/P!), then ±1, ±2
+                if c.kind == "discrete_numeric" and span <= discrete_span_cap:
                     by_v = idx_ds.cat_masks.get(c.index, {})
                     c_strs = idx_ds.str_by_col[c.index]
                     t_masks_exact = {
@@ -2193,7 +2505,6 @@ class SmartNarrowingEngine:
                 elif dn_c > up_c:
                     pred = 0
                 else:
-                    # Match _break_tie_in_excel_subset Level 1 then Level 2
                     pred = -1
                     for sm in skipped_ms:
                         sub_m = pool & sm
@@ -2211,35 +2522,35 @@ class SmartNarrowingEngine:
                 ok = 1 if pred == actual_is_up[sb] else 0
                 w3 += ok
                 n3 += 1
-                if sb >= start_s_1m:
+                if sb >= start_s_short:
                     w1 += ok
                     n1 += 1
                     hit_by_sb[sb] = ok
 
             w80 = 0
             w90 = 0
-            for wk_sbs in week_groups_1m.values():
-                if not wk_sbs:
+            for grp_sbs in week_groups_short.values():
+                if not grp_sbs:
                     continue
-                wk_wr = sum(hit_by_sb.get(s, 0) for s in wk_sbs) / len(wk_sbs) * 100.0
-                if wk_wr >= 80.0:
+                grp_wr = sum(hit_by_sb.get(s, 0) for s in grp_sbs) / len(grp_sbs) * 100.0
+                if grp_wr >= 80.0:
                     w80 += 1
-                if wk_wr >= 90.0:
+                if grp_wr >= 90.0:
                     w90 += 1
 
             a1 = (w1 / n1 * 100.0) if n1 > 0 else 0.0
             a3 = (w3 / n3 * 100.0) if n3 > 0 else 0.0
-            wk_bonus = (w80 / max(1, total_weeks_1m)) * 8.0 + (w90 / max(1, total_weeks_1m)) * 6.0
+            wk_bonus = (w80 / max(1, total_groups_short)) * 8.0 + (w90 / max(1, total_groups_short)) * 6.0
             if target_window == "1m":
                 blend = a1 * 0.82 + a3 * 0.18 + wk_bonus
-            elif target_window == "3m":
+            elif target_window in ("3m", "1y"):
                 blend = a1 * 0.30 + a3 * 0.70 + wk_bonus * 0.5
             else:
                 blend = a1 * 0.62 + a3 * 0.38 + wk_bonus
             return blend, a1, a3, w1, n1, w3, n3, w80, w90
 
         initial_chain: List[int] = []
-        if require_day_first:
+        if require_day_first and tf == "daily":
             day_ci = next((i for i, c in enumerate(candidates) if c[0] == "DAY"), None)
             if day_ci is not None:
                 initial_chain = [day_ci]
@@ -2252,7 +2563,7 @@ class SmartNarrowingEngine:
             nxt_beam: List[Tuple[float, float, float, int, int, int, int, int, int, List[int]]] = []
             for ch, _ in beam:
                 used_cols = {candidates[ci][0] for ci in ch}
-                if "DAY" in used_cols or "Weekday" in used_cols or "Day_Ruler" in used_cols:
+                if tf == "daily" and ("DAY" in used_cols or "Weekday" in used_cols or "Day_Ruler" in used_cols):
                     used_cols |= {"DAY", "Weekday", "Day_Ruler"}
                 for ci in range(len(candidates)):
                     if candidates[ci][0] in used_cols:
@@ -2286,28 +2597,49 @@ class SmartNarrowingEngine:
                 for ci in ch
             ]
             # Verify exact metrics through run_weekly_schedule so displayed numbers match 100.00%
-            ver_1m = self.run_weekly_schedule(
-                profile_id, parquet_path, conn, tbl, steps_out, window="1m", min_samples=safe_min, include_pending_52=False
+            ver_short = self.run_weekly_schedule(
+                profile_id,
+                parquet_path,
+                conn,
+                tbl,
+                steps_out,
+                window=short_win_key,
+                min_samples=safe_min,
+                include_pending_52=False,
+                timeframe=tf,
             )["summary"]
-            ver_3m = self.run_weekly_schedule(
-                profile_id, parquet_path, conn, tbl, steps_out, window="3m", min_samples=safe_min, include_pending_52=False
+            ver_long = self.run_weekly_schedule(
+                profile_id,
+                parquet_path,
+                conn,
+                tbl,
+                steps_out,
+                window=long_win_key,
+                min_samples=safe_min,
+                include_pending_52=False,
+                timeframe=tf,
             )["summary"]
 
             top_chains_out.append(
                 {
                     "rank": len(top_chains_out) + 1,
+                    "timeframe": tf,
                     "steps_count": len(steps_out),
-                    "win_rate_1m": ver_1m["overall_win_rate_pct"],
-                    "wins_1m": ver_1m["settled_wins"],
-                    "days_1m": ver_1m["settled_days"],
-                    "weeks_80_plus_1m": ver_1m["weeks_80_plus"],
-                    "weeks_90_plus_1m": ver_1m["weeks_90_plus"],
-                    "total_weeks_1m": ver_1m["settled_weeks_count"],
-                    "pnl_1m_usd": ver_1m["total_pnl_usd"],
-                    "win_rate_3m": ver_3m["overall_win_rate_pct"],
-                    "wins_3m": ver_3m["settled_wins"],
-                    "days_3m": ver_3m["settled_days"],
-                    "pnl_3m_usd": ver_3m["total_pnl_usd"],
+                    "short_window_key": short_win_key,
+                    "long_window_key": long_win_key,
+                    "short_window_label": short_label,
+                    "long_window_label": long_label,
+                    "win_rate_1m": ver_short["overall_win_rate_pct"],
+                    "wins_1m": ver_short["settled_wins"],
+                    "days_1m": ver_short["settled_days"],
+                    "weeks_80_plus_1m": ver_short["weeks_80_plus"],
+                    "weeks_90_plus_1m": ver_short["weeks_90_plus"],
+                    "total_weeks_1m": ver_short["settled_weeks_count"],
+                    "pnl_1m_usd": ver_short["total_pnl_usd"],
+                    "win_rate_3m": ver_long["overall_win_rate_pct"],
+                    "wins_3m": ver_long["settled_wins"],
+                    "days_3m": ver_long["settled_days"],
+                    "pnl_3m_usd": ver_long["total_pnl_usd"],
                     "coverage_pct": 100.0,
                     "chain_title": " ← ".join(s["label"] for s in steps_out),
                     "steps": steps_out,
@@ -2318,9 +2650,15 @@ class SmartNarrowingEngine:
 
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "timeframe": tf,
+            "short_window_key": short_win_key,
+            "long_window_key": long_win_key,
+            "short_window_label": short_label,
+            "long_window_label": long_label,
             "evaluated_candidates": len(candidates),
             "min_samples": safe_min,
             "max_steps": safe_depth,
-            "require_day_first": require_day_first,
+            "require_day_first": bool(require_day_first and tf == "daily"),
             "chains": top_chains_out,
         }
+

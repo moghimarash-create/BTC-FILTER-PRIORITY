@@ -1,10 +1,12 @@
 import React, { useMemo } from 'react';
 import { CopyCheck, Scale, ShieldCheck, Zap } from 'lucide-react';
-import { AutoRunResponse, KalshiScalingMode } from '../types';
+import { AutoRunResponse, KalshiScalingMode, TimeframeMode } from '../types';
 import { KalshiTargetLadderPanel } from './KalshiTargetLadderPanel';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 
 interface Props {
+  timeframe?: TimeframeMode;
+  onSwitchTimeframe?: (next: TimeframeMode, targetDate?: string) => void;
   targetDate: string;
   onChangeTargetDate: (d: string) => void;
   data: AutoRunResponse | null;
@@ -18,6 +20,8 @@ interface Props {
 }
 
 export const AutoRunTab: React.FC<Props> = ({
+  timeframe = 'daily',
+  onSwitchTimeframe,
   onChangeTargetDate,
   data,
   onCopyToManualFilters,
@@ -28,6 +32,7 @@ export const AutoRunTab: React.FC<Props> = ({
   strikeStep = 10,
   onChangeStrikeStep,
 }) => {
+  const isWeekly = timeframe === 'weekly';
   const effectiveP0 = useMemo(() => {
     if (customBasePrice !== null && customBasePrice !== undefined && customBasePrice > 0) {
       return customBasePrice;
@@ -43,12 +48,14 @@ export const AutoRunTab: React.FC<Props> = ({
           <Zap className="h-4 w-4 text-sky-700 shrink-0" />
           <span className="text-slate-500 font-medium">فرمول اولویت:</span>
           <span className="font-mono font-extrabold px-2 py-0.5 rounded text-[11px] bg-amber-100 text-amber-900 border border-amber-300">
-            {data?.method_badge || 'GOLD-WEEKLY-90+'}
+            {data?.method_badge || (isWeekly ? 'GOLD-WEEKLY-RAW-DEFAULT' : 'GOLD-WEEKLY-90+')}
           </span>
 
           <span className="inline-flex items-center gap-1 rounded bg-sky-50 border border-sky-200 px-2 py-0.5 text-[11px] font-bold text-sky-800">
             <ShieldCheck className="h-3 w-3 text-sky-600" />
-            <span>Date &lt; {data?.target_date}</span>
+            <span>
+              {isWeekly ? 'Week_End' : 'Date'} &lt; {data?.target_date}
+            </span>
           </span>
 
           <span className="text-slate-300">|</span>
@@ -61,13 +68,16 @@ export const AutoRunTab: React.FC<Props> = ({
           </span>
           <span className="text-slate-300">|</span>
           <span className="text-slate-800 font-bold">
-            <b className="font-mono">{data?.final_count ?? 0}</b> ردیف نهایی اکسل
+            <b className="font-mono">{data?.final_count ?? 0}</b>{' '}
+            {isWeekly ? 'هفته نهایی اکسل' : 'ردیف نهایی اکسل'}
           </span>
 
           {data && (
             <>
               <span className="text-slate-300">|</span>
-              <span className="text-slate-500">سیگنال قطعی روز:</span>
+              <span className="text-slate-500">
+                {isWeekly ? 'سیگنال قطعی هفته:' : 'سیگنال قطعی روز:'}
+              </span>
               <ResultBadge dir={data.predicted_dir} />
               <span dir="ltr" className="font-mono font-bold text-slate-700">
                 ({data.win_rate_pct}%)
@@ -107,7 +117,8 @@ export const AutoRunTab: React.FC<Props> = ({
         <div className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs text-amber-950 flex items-center gap-2">
           <Scale className="h-4 w-4 text-amber-700 shrink-0" />
           <span>
-            <b>گره‌گشایی قطعی در زیرمجموعه اکسل (بدون حذف روز):</b> {data.tie_broken_by} ➔ سیگنال نهایی:{' '}
+            <b>گره‌گشایی قطعی در زیرمجموعه اکسل (بدون حذف {isWeekly ? 'هفته' : 'روز'}):</b>{' '}
+            {data.tie_broken_by} ➔ سیگنال نهایی:{' '}
             <b className="font-mono">{data.predicted_dir}</b>
           </span>
         </div>
@@ -117,7 +128,8 @@ export const AutoRunTab: React.FC<Props> = ({
       <section className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-xs">
         <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
           <h3 className="font-extrabold text-slate-800">
-            ۱. مراحل باریک‌سازی پله‌به‌پله در محدوده دیتای اکسل (حداقل نمونه مجاز: {data?.min_samples ?? 5} ردیف)
+            ۱. مراحل باریک‌سازی پله‌به‌پله در محدوده دیتای اکسل (حداقل نمونه مجاز:{' '}
+            {data?.min_samples ?? 5} {isWeekly ? 'هفته' : 'ردیف'})
           </h3>
           <span className="font-mono text-[11px] text-slate-400">{data?.query_ms ?? 0} ms</span>
         </div>
@@ -128,7 +140,9 @@ export const AutoRunTab: React.FC<Props> = ({
               <tr>
                 <th className="px-3 py-2 text-right w-16">مرحله</th>
                 <th className="px-3 py-2 text-right">ستون اولویت</th>
-                <th className="px-3 py-2 text-right">مقدار روز هدف / بازه مقید به اکسل</th>
+                <th className="px-3 py-2 text-right">
+                  {isWeekly ? 'مقدار هفته هدف / بازه مقید به اکسل' : 'مقدار روز هدف / بازه مقید به اکسل'}
+                </th>
                 <th className="px-3 py-2 text-center w-24">ردیف قبل</th>
                 <th className="px-3 py-2 text-center w-28">ردیف بعد</th>
                 <th className="px-3 py-2 text-center w-40">وضعیت اعمال</th>
@@ -188,6 +202,8 @@ export const AutoRunTab: React.FC<Props> = ({
       <KalshiTargetLadderPanel
         kalshi={data?.kalshi_targets}
         profileId={data?.profile_id}
+        timeframe={timeframe}
+        onSwitchTimeframe={onSwitchTimeframe}
         sourceMode="auto"
         customBasePrice={customBasePrice}
         onChangeCustomBasePrice={onChangeCustomBasePrice}
@@ -202,9 +218,13 @@ export const AutoRunTab: React.FC<Props> = ({
       <section className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-xs">
         <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
           <h3 className="font-extrabold text-slate-800">
-            ۲. ردیف‌های نهایی فیلترشده از دیتابیس اکسل (<span className="font-mono">{data?.final_count ?? 0}</span> ردیف مشابه واقعی)
+            ۲. {isWeekly ? 'هفته‌های نهایی فیلترشده' : 'ردیف‌های نهایی فیلترشده'} از دیتابیس اکسل (
+            <span className="font-mono">{data?.final_count ?? 0}</span>{' '}
+            {isWeekly ? 'هفته همزاد جمع خام' : 'ردیف مشابه واقعی'})
           </h3>
-          <span className="text-[11px] text-slate-500">کلیک روی تاریخ هر ردیف = انتخاب به عنوان روز هدف ★</span>
+          <span className="text-[11px] text-slate-500">
+            کلیک روی تاریخ هر ردیف = انتخاب به عنوان {isWeekly ? 'هفته هدف ★' : 'روز هدف ★'}
+          </span>
         </div>
 
         <div className="overflow-x-auto">
@@ -212,8 +232,8 @@ export const AutoRunTab: React.FC<Props> = ({
             <thead className="bg-slate-100 border-b border-slate-200 text-slate-600 font-mono text-[10px] font-bold uppercase">
               <tr>
                 <th className="px-2.5 py-2 text-center w-12">#</th>
-                <th className="px-2.5 py-2 text-right">DATE</th>
-                <th className="px-2.5 py-2 text-right">DAY</th>
+                <th className="px-2.5 py-2 text-right">{isWeekly ? 'WEEK END' : 'DATE'}</th>
+                <th className="px-2.5 py-2 text-right">{isWeekly ? 'TYPE' : 'DAY'}</th>
                 <th className="px-2.5 py-2 text-right">PRICE</th>
                 <th className="px-2.5 py-2 text-right">Δ USD</th>
                 <th className="px-2.5 py-2 text-right">RET %</th>
@@ -255,11 +275,16 @@ export const AutoRunTab: React.FC<Props> = ({
                         onClick={() => onChangeTargetDate(row.date)}
                         className="hover:text-sky-700 hover:underline"
                       >
-                        {row.date_raw || row.date}
+                        {row.date}
                       </button>
                     </td>
                     <td className="px-2.5 py-2 font-mono text-[11px] text-slate-500 whitespace-nowrap">
                       {row.day}
+                      {isWeekly && (row.days_badge || row.cells?.Is_Same_Weekday) ? (
+                        <span className="ml-1 px-1 py-0.2 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-extrabold">
+                          {row.days_badge || row.cells?.Is_Same_Weekday}
+                        </span>
+                      ) : null}
                     </td>
                     <td className="px-2.5 py-2 font-mono text-slate-700 whitespace-nowrap">
                       {formatPrice(row.price)}

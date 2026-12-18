@@ -15,6 +15,7 @@ import {
   AutoRunResponse,
   KalshiScalingMode,
   PriorityChain,
+  TimeframeMode,
   WeeklyScheduleResponse,
 } from '../types';
 import { KalshiTargetLadderPanel } from './KalshiTargetLadderPanel';
@@ -22,6 +23,8 @@ import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 
 interface Props {
   profileId: string;
+  timeframe?: TimeframeMode;
+  onSwitchTimeframe?: (next: TimeframeMode, targetDate?: string) => void;
   windowRange: string;
   onChangeWindowRange: (w: string) => void;
   includePending52: boolean;
@@ -38,6 +41,8 @@ interface Props {
 
 export const WeeklyScheduleTab: React.FC<Props> = ({
   profileId,
+  timeframe = 'daily',
+  onSwitchTimeframe,
   windowRange,
   onChangeWindowRange,
   includePending52,
@@ -51,6 +56,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
   strikeStep = 10,
   onChangeStrikeStep,
 }) => {
+  const isWeekly = timeframe === 'weekly';
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
   const [drillCache, setDrillCache] = useState<Record<string, AutoRunResponse>>({});
   const [loadingDay, setLoadingDay] = useState<string | null>(null);
@@ -68,6 +74,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
     try {
       const res = await api.runAutoNarrowing({
         profile_id: profileId,
+        timeframe,
         target_date: dateStr,
         include_today: false,
         min_samples: minSamples,
@@ -84,13 +91,31 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
     }
   };
 
-  // Clear cached drilldown when chain or minSamples changes
+  // Clear cached drilldown when chain, minSamples, or timeframe changes
   React.useEffect(() => {
     setDrillCache({});
-  }, [activeChain, minSamples]);
+    setExpandedDate(null);
+  }, [activeChain, minSamples, timeframe]);
 
   const summary = data?.summary;
   const monthly = data?.monthly_breakdown || [];
+  const pendingCount = summary?.pending_days ?? (isWeekly ? 11 : 52);
+
+  const windowPills = isWeekly
+    ? [
+        { id: '3m', label: '۳ ماه (~۱۳ هفته)' },
+        { id: '6m', label: '۶ ماه (~۲۶ هفته)' },
+        { id: '1y', label: '۱ سال (~۵۲ هفته)' },
+        { id: '2y', label: '۲ سال (~۱۰۴ هفته)' },
+        { id: 'all', label: 'کل ۷۹۰ هفته' },
+      ]
+    : [
+        { id: '1m', label: '۱ ماه اخیر' },
+        { id: '3m', label: '۳ ماه اخیر' },
+        { id: '6m', label: '۶ ماه اخیر' },
+        { id: '1y', label: '۱ سال اخیر' },
+        { id: 'all', label: 'کل تاریخچه' },
+      ];
 
   return (
     <div className="flex flex-col gap-3">
@@ -99,12 +124,20 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <div className="flex items-center gap-1.5 font-extrabold text-slate-900">
             <CalendarDays className="h-4 w-4 text-sky-700" />
-            <span>کارنامه هفته‌به‌هفته و روزبه‌روز (Walk-Forward Date &lt; Target)</span>
+            <span>
+              {isWeekly
+                ? 'کارنامه هفته‌های جمع خام و ۱۱ هفته آینده (Walk-Forward Week_End < Target ↔ KXGOLDW)'
+                : 'کارنامه هفته‌به‌هفته و روزبه‌روز (Walk-Forward Date < Target)'}
+            </span>
           </div>
 
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-300 font-extrabold text-[11px]">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-            <span>پوشش ۱۰۰٪ روزهای هفته (۰ روز حذف‌شده)</span>
+            <span>
+              {isWeekly
+                ? 'پوشش ۱۰۰٪ هفته‌ها (۰ هفته حذف‌شده)'
+                : 'پوشش ۱۰۰٪ روزهای هفته (۰ روز حذف‌شده)'}
+            </span>
           </span>
 
           {summary && (
@@ -117,7 +150,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                 <span
                   data-testid="weekly-tp-hit-summary"
                   className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-teal-50 text-teal-950 border border-teal-300 font-bold"
-                  title="نرخ اصابت تارگت‌های ۱۷:۰۰ در کل روزهای تسویه‌شده بازه (بدون نشت داده)"
+                  title="نرخ اصابت تارگت‌های ۱۷:۰۰ در کل تسویه‌شده‌های بازه (بدون نشت داده)"
                 >
                   <Target className="h-3.5 w-3.5 text-teal-700" />
                   <span>
@@ -127,22 +160,24 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                 </span>
               )}
 
-              <span className="px-2.5 py-0.5 rounded bg-amber-50 text-amber-950 border border-amber-300 font-bold">
-                هفته‌های ≥۸۰٪:{' '}
-                <b className="font-mono text-emerald-700">
-                  {summary.weeks_80_plus}/{summary.settled_weeks_count}
-                </b>
-                {summary.weeks_90_plus !== undefined && (
-                  <span>
-                    {' '}
-                    · هفته‌های ≥۹۰٪: <b className="font-mono text-emerald-800">{summary.weeks_90_plus}</b>
-                  </span>
-                )}
-              </span>
+              {!isWeekly && (
+                <span className="px-2.5 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-300 font-bold">
+                  هفته‌های ≥۸۰٪:{' '}
+                  <b className="font-mono text-emerald-700">
+                    {summary.weeks_80_plus}/{summary.settled_weeks_count}
+                  </b>
+                  {summary.weeks_90_plus !== undefined && (
+                    <span>
+                      {' '}
+                      · هفته‌های ≥۹۰٪: <b className="font-mono text-emerald-800">{summary.weeks_90_plus}</b>
+                    </span>
+                  )}
+                </span>
+              )}
 
               {includePending52 && (
                 <span className="px-2.5 py-0.5 rounded bg-sky-50 text-sky-900 border border-sky-200 font-bold">
-                  ۵۲ روز پیش‌رو:{' '}
+                  {isWeekly ? `${pendingCount} هفته پیش‌رو:` : '۵۲ روز پیش‌رو:'}{' '}
                   <b className="font-mono">
                     {summary.pending_up} UP / {summary.pending_down} DOWN
                   </b>
@@ -154,13 +189,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex rounded-md border border-slate-300 overflow-hidden text-xs">
-            {[
-              { id: '1m', label: '۱ ماه اخیر' },
-              { id: '3m', label: '۳ ماه اخیر' },
-              { id: '6m', label: '۶ ماه اخیر' },
-              { id: '1y', label: '۱ سال اخیر' },
-              { id: 'all', label: 'کل تاریخچه' },
-            ].map((w) => (
+            {windowPills.map((w) => (
               <button
                 key={w.id}
                 id={`weekly-window-${w.id}`}
@@ -168,7 +197,9 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                 onClick={() => onChangeWindowRange(w.id)}
                 className={`px-2.5 py-1 font-bold transition ${
                   windowRange === w.id
-                    ? 'bg-sky-700 text-white'
+                    ? isWeekly
+                      ? 'bg-indigo-700 text-white'
+                      : 'bg-sky-700 text-white'
                     : 'bg-white text-slate-600 hover:bg-slate-50'
                 }`}
               >
@@ -194,7 +225,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
               onChange={onTogglePending52}
               className="accent-sky-700"
             />
-            <span>۵۲ روز PENDING آینده</span>
+            <span>{isWeekly ? `${pendingCount} هفته PENDING آینده` : '۵۲ روز PENDING آینده'}</span>
           </label>
         </div>
       </section>
@@ -206,7 +237,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
             <thead className="bg-slate-100 border-b border-slate-200 text-slate-600 text-[10px] font-bold">
               <tr>
                 <th className="px-3 py-2 text-left">MONTH</th>
-                <th className="px-3 py-2 text-center">TRADING DAYS</th>
+                <th className="px-3 py-2 text-center">{isWeekly ? 'WEEKS' : 'TRADING DAYS'}</th>
                 <th className="px-3 py-2 text-center text-emerald-700">WIN</th>
                 <th className="px-3 py-2 text-center text-rose-600">LOSS</th>
                 <th className="px-3 py-2 text-center">WIN RATE %</th>
@@ -265,14 +296,18 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                     {wk.week_monday} → {wk.week_friday}
                   </span>
                   <span className="text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2 py-0.2 text-[10px] font-bold">
-                    {wk.total_days} از {wk.total_days} روز پوشش داده شده (بدون حذف)
+                    {isWeekly
+                      ? 'هفته جمع خام کامل پوشش داده شده (بدون حذف)'
+                      : `${wk.total_days} از ${wk.total_days} روز پوشش داده شده (بدون حذف)`}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-2">
                   {isPurePending ? (
                     <span className="px-2.5 py-0.5 rounded bg-sky-100 text-sky-900 border border-sky-300 font-bold text-[11px]">
-                      هفته پیش‌رو ({wk.pending_days} روز PENDING)
+                      {isWeekly
+                        ? 'هفته PENDING تسویه جمعه ۱۷:۰۰'
+                        : `هفته پیش‌رو (${wk.pending_days} روز PENDING)`}
                     </span>
                   ) : (
                     <>
@@ -312,13 +347,13 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* Daily Rows inside Week (Click any row to expand Kalshi Strike Ladder + exact Excel rows inline!) */}
+              {/* Daily / Weekly Rows inside Week (Click any row to expand Kalshi Strike Ladder + exact Excel rows inline!) */}
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-right" dir="rtl">
                   <thead className="bg-slate-50/70 border-b border-slate-100 text-slate-500 text-[10px] font-bold">
                     <tr>
                       <th className="px-3 py-2">تاریخ (کلیک = استرایک کالشی و همزادها)</th>
-                      <th className="px-2.5 py-2">روز هفته</th>
+                      <th className="px-2.5 py-2">{isWeekly ? 'نوع هفته' : 'روز هفته'}</th>
                       <th className="px-2.5 py-2">قیمت و تغییر</th>
                       <th className="px-2.5 py-2 text-center">سیگنال اکسل</th>
                       <th className="px-2.5 py-2">تارگت ۱۷:۰۰ (TP1 / TP2)</th>
@@ -370,8 +405,16 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                                   )}
                                 </>
                               ) : d.base_price ? (
-                                <span className="text-[11px] text-sky-800 font-semibold" title="قیمت پایه آخرین تسویه اکسل">
-                                  P₀: ${formatPrice(d.base_price)}
+                                <span
+                                  className="text-[11px] text-sky-800 font-semibold"
+                                  title={
+                                    d.base_price_source === 'week_open'
+                                      ? 'Open ابتدای هفته (تسویه جمعه ۱۷:۰۰ هفته قبل)'
+                                      : 'قیمت پایه آخرین تسویه اکسل'
+                                  }
+                                >
+                                  {d.base_price_source === 'week_open' ? 'Open هفته:' : 'P₀:'} $
+                                  {formatPrice(d.base_price)}
                                 </span>
                               ) : (
                                 '—'
@@ -483,13 +526,14 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                             </td>
                           </tr>
 
-                          {/* Inline Expanded Kalshi Strike Fair-Value Panel + Narrowing Steps & Exact Excel Rows for Day T */}
+                          {/* Inline Expanded Kalshi Strike Fair-Value Panel + Narrowing Steps & Exact Excel Rows for Day/Week T */}
                           {isExpanded && (
                             <tr className="bg-slate-50/95">
                               <td colSpan={10} className="p-3 border-b-2 border-amber-300 space-y-3">
                                 {loadingDay === d.date && !detail ? (
                                   <div className="py-4 text-center text-xs text-slate-500">
-                                    در حال استخراج تارگت‌های ۱۷:۰۰ کالشی، مسیر باریک‌سازی و ردیف‌های اکسل روز {d.date}...
+                                    در حال استخراج تارگت‌های ۱۷:۰۰ کالشی، مسیر باریک‌سازی و همزادهای اکسل{' '}
+                                    {isWeekly ? `هفته ${d.date}` : `روز ${d.date}`}...
                                   </div>
                                 ) : detail ? (
                                   <div className="space-y-3">
@@ -497,12 +541,14 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                                     <KalshiTargetLadderPanel
                                       kalshi={detail.kalshi_targets}
                                       profileId={data?.profile_id}
+                                      timeframe={timeframe}
+                                      onSwitchTimeframe={onSwitchTimeframe}
                                       sourceMode="auto"
                                       scalingMode={scalingMode}
                                       onChangeScalingMode={onChangeScalingMode}
                                       strikeStep={strikeStep}
                                       onChangeStrikeStep={onChangeStrikeStep}
-                                      titlePrefix={`روز ${d.date}`}
+                                      titlePrefix={isWeekly ? `هفته ${d.date}` : `روز ${d.date}`}
                                     />
 
                                     {/* Step pills summary */}

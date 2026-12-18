@@ -1,4 +1,5 @@
 export type ActiveTab = 'manual' | 'auto' | 'weekly' | 'optimizer';
+export type TimeframeMode = 'daily' | 'weekly';
 
 export interface ColumnSchemaItem {
   index: number;
@@ -36,6 +37,15 @@ export interface DateEntry {
   weekday: string;
 }
 
+export interface WeeklyDateEntry {
+  date: string;
+  week_start_date: string;
+  week_end_date: string;
+  trading_days_count: number;
+  actual_dir: string;
+  weekday: string;
+}
+
 export interface DatasetAudit {
   profile_id: string;
   columns_count: number;
@@ -51,6 +61,16 @@ export interface DatasetAudit {
   last_settled_date: string;
   first_pending_date: string;
   dates: DateEntry[];
+  weekly_rows?: number;
+  weekly_settled_rows?: number;
+  weekly_up_rows?: number;
+  weekly_down_rows?: number;
+  weekly_pending_rows?: number;
+  weekly_min_date?: string;
+  weekly_max_date?: string;
+  weekly_last_settled_date?: string;
+  weekly_first_pending_date?: string;
+  weekly_dates?: WeeklyDateEntry[];
   parquet_size_kb: number;
   query_ms: number;
 }
@@ -141,7 +161,12 @@ export interface AppliedManualFilter {
 }
 
 export type KalshiScalingMode = 'pct' | 'dollar';
-export type KalshiBasePriceSource = 'actual_open' | 'latest_settled_close' | 'user_override';
+export type KalshiBasePriceSource =
+  | 'actual_open'
+  | 'week_open'
+  | 'latest_settled_close'
+  | 'kalshi_implied_spot'
+  | 'user_override';
 export type KalshiEdgeSide = 'YES' | 'NO';
 
 export interface KalshiTargetLevel {
@@ -208,6 +233,7 @@ export interface KalshiTwinPoint {
 }
 
 export interface KalshiTargetsPayload {
+  timeframe?: TimeframeMode;
   target_date: string;
   strict_walk_forward: boolean;
   max_twin_date: string | null;
@@ -217,8 +243,9 @@ export interface KalshiTargetsPayload {
   actual_close_price: number | null;
   latest_settled_date: string | null;
   latest_settled_close: number | null;
+  stale_trading_days?: number;
   default_base_price: number;
-  default_base_price_source: 'actual_open' | 'latest_settled_close';
+  default_base_price_source: KalshiBasePriceSource;
   base_price: number;
   base_price_source: KalshiBasePriceSource;
   scaling_mode: KalshiScalingMode;
@@ -266,6 +293,10 @@ export interface RowSummary {
   display_rank?: number;
   date: string;
   date_raw: string;
+  week_start_date?: string;
+  week_end_date?: string;
+  trading_days_count?: number;
+  days_badge?: string;
   day: string;
   weekday: string;
   price: number | null;
@@ -287,6 +318,7 @@ export interface RowSummary {
 export interface ManualDayResponse {
   ok: boolean;
   profile_id: string;
+  timeframe?: TimeframeMode;
   query_ms: number;
   target_date: string;
   target_day: string;
@@ -332,6 +364,7 @@ export interface ChainStep {
 
 export interface PriorityChain {
   id: string;
+  timeframe?: TimeframeMode;
   name: string;
   method_badge: string;
   order_mode?: 'priority' | 'largest_freq';
@@ -360,6 +393,7 @@ export interface AutoStepTrace {
 export interface AutoRunResponse {
   ok: boolean;
   profile_id: string;
+  timeframe?: TimeframeMode;
   query_ms: number;
   target_date: string;
   include_today: boolean;
@@ -387,6 +421,10 @@ export interface AutoRunResponse {
 export interface WeeklyDayItem {
   date: string;
   date_raw: string;
+  week_start_date?: string;
+  week_end_date?: string;
+  trading_days_count?: number;
+  days_badge?: string;
   day: string;
   day_persian?: string;
   weekday: string;
@@ -460,6 +498,7 @@ export interface MonthlyBreakdownItem {
 export interface WeeklyScheduleResponse {
   ok: boolean;
   profile_id: string;
+  timeframe?: TimeframeMode;
   chain_name: string;
   query_ms: number;
   window: string;
@@ -518,6 +557,8 @@ export interface WeeklyScheduleResponse {
 export interface OptimizedChainCandidate {
   rank: number;
   steps_count: number;
+  short_window_label?: string;
+  long_window_label?: string;
   win_rate_1m: number;
   wins_1m: number;
   days_1m: number;
@@ -537,11 +578,14 @@ export interface OptimizedChainCandidate {
 export interface OptimizerResponse {
   ok: boolean;
   profile_id: string;
+  timeframe?: TimeframeMode;
   query_ms: number;
   evaluated_candidates: number;
   min_samples: number;
   max_steps: number;
   require_day_first: boolean;
+  short_window_label?: string;
+  long_window_label?: string;
   chains: OptimizedChainCandidate[];
 }
 
@@ -744,6 +788,8 @@ export interface KalshiEventSummary {
   matched_target_date?: boolean;
   markets_count?: number;
   kalshi_url?: string;
+  requires_weekly_mode?: boolean;
+  hours_to_settlement?: number | null;
 }
 
 export interface KalshiBarbellLeg {
@@ -786,6 +832,7 @@ export interface KalshiBarbellRecommendation {
 export interface KalshiLiveMarketsResponse {
   ok: boolean;
   profile_id: string;
+  timeframe?: TimeframeMode;
   target_date: string;
   daily_series: string;
   weekly_series: string;
@@ -795,18 +842,24 @@ export interface KalshiLiveMarketsResponse {
     | 'settled_matched'
     | 'settled_selected'
     | 'unlisted_pending'
+    | 'horizon_mismatch_use_weekly'
     | 'offline'
     | string;
   market_board_message: string;
+  suggest_switch_timeframe?: TimeframeMode | null;
+  blocked_weekly_event?: KalshiEventSummary | null;
   board_error: string | null;
   active_event: KalshiEventSummary | null;
   open_events: KalshiEventSummary[];
   implied_spot_price: number | null;
   implied_spot_event: string | null;
+  reanchored_to_implied_spot?: boolean;
   predicted_dir: 'UP' | 'DOWN';
   recommended_side: 'YES' | 'NO';
   scaling_mode: KalshiScalingMode;
   base_price: number;
+  base_price_source?: KalshiBasePriceSource;
+  updated_kalshi_targets?: KalshiTargetsPayload | null;
   total_twins: number;
   up_twins: number;
   down_twins: number;

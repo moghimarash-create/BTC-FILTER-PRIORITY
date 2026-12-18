@@ -64,6 +64,7 @@ class ChainSaveRequest(BaseModel):
     steps: Optional[List[ChainStepModel]] = None
     reset_defaults: bool = False
     delete_chain_id: Optional[str] = None
+    timeframe: str = "daily"
 
 
 class AutoFilterFacetRequest(BaseModel):
@@ -75,6 +76,7 @@ class AutoFilterFacetRequest(BaseModel):
     filters: List[FilterStepModel] = Field(default_factory=list)
     search: str = ""
     limit: int = 250
+    timeframe: str = "daily"
 
 
 class ManualDayQueryRequest(BaseModel):
@@ -92,6 +94,7 @@ class ManualDayQueryRequest(BaseModel):
     scaling_mode: str = "pct"
     strike_step: float = 10.0
     custom_strike: Optional[float] = None
+    timeframe: str = "daily"
 
 
 class AutoRunRequest(BaseModel):
@@ -107,6 +110,7 @@ class AutoRunRequest(BaseModel):
     scaling_mode: str = "pct"
     strike_step: float = 10.0
     custom_strike: Optional[float] = None
+    timeframe: str = "daily"
 
 
 class WeeklyScheduleRequest(BaseModel):
@@ -120,6 +124,7 @@ class WeeklyScheduleRequest(BaseModel):
     end_date: Optional[str] = None
     steps: Optional[List[ChainStepModel]] = None
     scaling_mode: str = "pct"
+    timeframe: str = "daily"
 
 
 class OptimizerRequest(BaseModel):
@@ -128,6 +133,7 @@ class OptimizerRequest(BaseModel):
     max_steps: int = 6
     require_day_first: bool = False
     target_window: str = "1m_3m"
+    timeframe: str = "daily"
 
 
 class WorkbenchQueryRequest(BaseModel):
@@ -148,6 +154,7 @@ class WorkbenchQueryRequest(BaseModel):
     scaling_mode: str = "pct"
     strike_step: float = 10.0
     custom_strike: Optional[float] = None
+    timeframe: str = "daily"
 
 
 class ScannerRequest(BaseModel):
@@ -310,7 +317,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         audit: Optional[Dict[str, Any]] = None
         if pq_path.exists():
             full_audit = engine.get_dataset_audit(active_id, pq_path)
-            audit = {k: v for k, v in full_audit.items() if k != "dates"}
+            audit = {k: v for k, v in full_audit.items() if k not in ("dates", "weekly_dates")}
         return {
             "ok": True,
             "service": "GOLD-FILTER-PRIORITY",
@@ -632,6 +639,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
         formulas = storage.load_formulas()
         dumped_filters = [f.model_dump() for f in payload.filters]
+        is_weekly = str(payload.timeframe or "daily").strip().lower() == "weekly"
+        eff_tf = "weekly" if is_weekly else "daily"
         manual_kalshi = smart_engine.query_manual_day(
             profile_id=prof["id"],
             parquet_path=pq_path,
@@ -645,6 +654,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             scaling_mode=payload.scaling_mode,
             strike_step=payload.strike_step,
             custom_strike=payload.custom_strike,
+            timeframe=eff_tf,
         ).get("kalshi_targets")
 
         xlsx_bytes = engine.export_filtered_xlsx(
@@ -654,11 +664,13 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             formulas=formulas,
             target_date=payload.target_date,
             walk_forward=payload.walk_forward,
-            daily_only=payload.daily_only,
+            daily_only=payload.daily_only and not is_weekly,
+            weekly_only=is_weekly,
             kalshi_targets=manual_kalshi,
         )
         t_str = (payload.target_date or "latest").replace("-", "")
-        filename = f"GOLD_FILTER_PRIORITY_{prof['id'].upper()}_{t_str}.xlsx"
+        tf_tag = "_WEEKLY" if is_weekly else ""
+        filename = f"GOLD_FILTER_PRIORITY_{prof['id'].upper()}{tf_tag}_{t_str}.xlsx"
         return Response(
             content=xlsx_bytes,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -675,8 +687,12 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
 
     # ---- Smart Narrowing Priority Chains, 94-Col Excel AutoFilter, Manual Day Tab, Auto Run, Weekly Schedule & Optimizer ----
     @app.get("/api/priority-chains")
-    def api_get_priority_chains() -> Dict[str, Any]:
-        return {"ok": True, "core_3x3_columns": CORE_3X3_COLUMNS, **storage.load_chains_state()}
+    def api_get_priority_chains(timeframe: str = Query(default="daily")) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "core_3x3_columns": CORE_3X3_COLUMNS,
+            **storage.load_chains_state(timeframe=timeframe),
+        }
 
     @app.post("/api/priority-chains")
     def api_save_priority_chain(payload: ChainSaveRequest) -> Dict[str, Any]:
@@ -691,6 +707,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             steps=steps_dumped,
             reset_defaults=payload.reset_defaults,
             delete_chain_id=payload.delete_chain_id,
+            timeframe=payload.timeframe,
         )
         return {"ok": True, **state}
 
@@ -710,6 +727,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 filters=[f.model_dump() for f in payload.filters],
                 search=payload.search,
                 limit=payload.limit,
+                timeframe=payload.timeframe,
             )
         except KeyError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -744,6 +762,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             scaling_mode=payload.scaling_mode,
             strike_step=payload.strike_step,
             custom_strike=payload.custom_strike,
+            timeframe=payload.timeframe,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -758,7 +777,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/auto/run")
     def api_auto_run(payload: AutoRunRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
-        active_chain = storage.load_chains_state()["active_chain"]
+        active_chain = storage.load_chains_state(timeframe=payload.timeframe)["active_chain"]
         steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else active_chain["steps"]
         min_s = payload.min_samples if payload.min_samples is not None else active_chain.get("min_samples", 5)
         max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
@@ -781,6 +800,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             scaling_mode=payload.scaling_mode,
             strike_step=payload.strike_step,
             custom_strike=payload.custom_strike,
+            timeframe=payload.timeframe,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -795,7 +815,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/weekly/schedule")
     def api_weekly_schedule(payload: WeeklyScheduleRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
-        active_chain = storage.load_chains_state()["active_chain"]
+        active_chain = storage.load_chains_state(timeframe=payload.timeframe)["active_chain"]
         steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else active_chain["steps"]
         min_s = payload.min_samples if payload.min_samples is not None else active_chain.get("min_samples", 5)
         max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
@@ -815,6 +835,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             start_date=payload.start_date,
             end_date=payload.end_date,
             scaling_mode=payload.scaling_mode,
+            timeframe=payload.timeframe,
         )
         return {"ok": True, "profile_id": prof["id"], "chain_name": active_chain["name"], **res}
 
@@ -838,6 +859,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             max_steps=payload.max_steps,
             require_day_first=payload.require_day_first,
             target_window=payload.target_window,
+            timeframe=payload.timeframe,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -909,6 +931,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         custom_base_price: Optional[float] = Query(default=None),
         execution_mode: str = Query(default="dry_run"),
         source_mode: str = Query(default="auto"),
+        timeframe: str = Query(default="daily"),
         force_refresh: bool = Query(default=False),
         q: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
@@ -932,6 +955,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         )
         eff_exec_mode = str(extra.get("execution_mode") or execution_mode or "dry_run")
         eff_source = str(extra.get("source_mode") or source_mode or "auto").lower()
+        eff_timeframe = "weekly" if str(extra.get("timeframe") or timeframe or "daily").strip().lower() == "weekly" else "daily"
         eff_force = bool(extra.get("force_refresh", force_refresh))
 
         prof, pq_path = _resolve_active_parquet(eff_profile_id)
@@ -941,7 +965,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         # Resolve leak-free Excel twins (`Date < Target`, `N = N_UP + N_DOWN`) for either Manual AutoFilter or Auto Priority Chain
         if eff_source == "manual":
             raw_filters = extra.get("filters") or []
-            day_filter_val = str(extra.get("day_filter") or "TARGET_DAY")
+            day_filter_val = str(extra.get("day_filter") or ("ALL" if eff_timeframe == "weekly" else "TARGET_DAY"))
             man_res = smart_engine.query_manual_day(
                 profile_id=prof["id"],
                 parquet_path=pq_path,
@@ -955,16 +979,35 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 page_size=5,
                 custom_base_price=eff_base_price,
                 scaling_mode=eff_scaling,
+                timeframe=eff_timeframe,
             )
             kalshi_targets = man_res["kalshi_targets"]
             resolved_date = man_res["target_date"]
+
+            def _recompute_targets(live_spot: float) -> Dict[str, Any]:
+                return smart_engine.query_manual_day(
+                    profile_id=prof["id"],
+                    parquet_path=pq_path,
+                    conn=None,
+                    tbl="",
+                    target_date=resolved_date,
+                    day_filter=day_filter_val,
+                    include_today=False,
+                    filters=raw_filters,
+                    page=1,
+                    page_size=5,
+                    custom_base_price=eff_base_price,
+                    scaling_mode=eff_scaling,
+                    timeframe=eff_timeframe,
+                    live_implied_spot=live_spot,
+                )["kalshi_targets"]
         else:
-            active_chain = storage.load_chains_state()["active_chain"]
+            active_chain = storage.load_chains_state(timeframe=eff_timeframe)["active_chain"]
             steps = extra.get("steps") if extra.get("steps") is not None else active_chain["steps"]
             min_s = (
                 int(extra["min_samples"])
                 if extra.get("min_samples") is not None
-                else int(active_chain.get("min_samples", 5))
+                else int(active_chain.get("min_samples", 4 if eff_timeframe == "weekly" else 5))
             )
             max_c = (
                 extra.get("max_cap")
@@ -985,9 +1028,28 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 order_mode=ord_m,
                 custom_base_price=eff_base_price,
                 scaling_mode=eff_scaling,
+                timeframe=eff_timeframe,
             )
             kalshi_targets = auto_res["kalshi_targets"]
             resolved_date = auto_res["target_date"]
+
+            def _recompute_targets(live_spot: float) -> Dict[str, Any]:
+                return smart_engine.run_auto_for_target(
+                    profile_id=prof["id"],
+                    parquet_path=pq_path,
+                    conn=None,
+                    tbl="",
+                    target_date=resolved_date,
+                    chain_steps=steps,
+                    min_samples=min_s,
+                    max_cap=max_c,
+                    include_today=False,
+                    order_mode=ord_m,
+                    custom_base_price=eff_base_price,
+                    scaling_mode=eff_scaling,
+                    timeframe=eff_timeframe,
+                    live_implied_spot=live_spot,
+                )["kalshi_targets"]
 
         live_bal: Optional[float] = None
         if eff_exec_mode.lower() == "live" and kalshi_manager.get_public_status()["connected"]:
@@ -1005,6 +1067,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             execution_mode=eff_exec_mode,
             live_balance_usd=live_bal,
             force_refresh=eff_force,
+            timeframe=eff_timeframe,
+            recompute_targets_fn=_recompute_targets if eff_base_price is None else None,
         )
         return {"ok": True, "profile_id": prof["id"], **board}
 

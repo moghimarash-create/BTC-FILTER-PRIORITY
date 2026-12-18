@@ -161,7 +161,16 @@ class DuckDBEngine:
                     MIN(norm_date) FILTER (WHERE is_daily AND norm_date <> '') AS min_date,
                     MAX(norm_date) FILTER (WHERE is_daily AND norm_date <> '') AS max_date,
                     MAX(norm_date) FILTER (WHERE is_daily AND actual_dir_norm IN ('UP', 'DOWN') AND norm_date <> '') AS last_settled_date,
-                    MIN(norm_date) FILTER (WHERE is_daily AND actual_dir_norm = 'PENDING' AND norm_date <> '') AS first_pending_date
+                    MIN(norm_date) FILTER (WHERE is_daily AND actual_dir_norm = 'PENDING' AND norm_date <> '') AS first_pending_date,
+                    COUNT(*) FILTER (WHERE is_weekly) AS weekly_rows,
+                    COUNT(*) FILTER (WHERE is_weekly AND actual_dir_norm IN ('UP', 'DOWN')) AS weekly_settled_rows,
+                    COUNT(*) FILTER (WHERE is_weekly AND actual_dir_norm = 'UP') AS weekly_up_rows,
+                    COUNT(*) FILTER (WHERE is_weekly AND actual_dir_norm = 'DOWN') AS weekly_down_rows,
+                    COUNT(*) FILTER (WHERE is_weekly AND actual_dir_norm = 'PENDING') AS weekly_pending_rows,
+                    MIN(norm_date) FILTER (WHERE is_weekly AND norm_date <> '') AS weekly_min_date,
+                    MAX(norm_date) FILTER (WHERE is_weekly AND norm_date <> '') AS weekly_max_date,
+                    MAX(norm_date) FILTER (WHERE is_weekly AND actual_dir_norm IN ('UP', 'DOWN') AND norm_date <> '') AS weekly_last_settled_date,
+                    MIN(norm_date) FILTER (WHERE is_weekly AND actual_dir_norm = 'PENDING' AND norm_date <> '') AS weekly_first_pending_date
                 FROM {tbl}
                 """
             ).fetchone()
@@ -171,6 +180,15 @@ class DuckDBEngine:
                 SELECT norm_date, actual_dir_norm, s22
                 FROM {tbl}
                 WHERE is_daily AND norm_date <> ''
+                ORDER BY norm_date ASC
+                """
+            ).fetchall()
+
+            weekly_dates_rows = self._conn.execute(
+                f"""
+                SELECT norm_date, actual_dir_norm, week_start_date, week_end_date, trading_days_count, s23
+                FROM {tbl}
+                WHERE is_weekly AND norm_date <> ''
                 ORDER BY norm_date ASC
                 """
             ).fetchall()
@@ -189,9 +207,30 @@ class DuckDBEngine:
                 "max_date": row[8] or "",
                 "last_settled_date": row[9] or "",
                 "first_pending_date": row[10] or "",
+                "weekly_rows": int(row[11] or 0),
+                "weekly_settled_rows": int(row[12] or 0),
+                "weekly_up_rows": int(row[13] or 0),
+                "weekly_down_rows": int(row[14] or 0),
+                "weekly_pending_rows": int(row[15] or 0),
+                "weekly_min_date": row[16] or "",
+                "weekly_max_date": row[17] or "",
+                "weekly_last_settled_date": row[18] or "",
+                "weekly_first_pending_date": row[19] or "",
                 "dates": [
                     {"date": r[0], "actual_dir": r[1] or "", "weekday": r[2] or ""}
                     for r in dates_rows
+                ],
+                "weekly_dates": [
+                    {
+                        "date": r[0],
+                        "actual_dir": r[1] or "",
+                        "weekday": "WEEKLY",
+                        "week_start_date": r[2] or "",
+                        "week_end_date": r[3] or r[0],
+                        "trading_days_count": int(r[4] or 0),
+                        "days_badge": r[5] or "",
+                    }
+                    for r in weekly_dates_rows
                 ],
                 "parquet_size_kb": round(parquet_path.stat().st_size / 1024.0, 1),
                 "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -287,31 +326,46 @@ class DuckDBEngine:
         parquet_path: Path,
         target_date: Optional[str],
         daily_only: bool = True,
+        weekly_only: bool = False,
     ) -> Optional[Dict[str, Any]]:
         tbl = self.ensure_loaded(profile_id, parquet_path)
         audit = self.get_dataset_audit(profile_id, parquet_path)
-        t_date = (target_date or "").strip() or audit["last_settled_date"] or audit["max_date"]
+        default_dt = (
+            (audit.get("weekly_last_settled_date") or audit.get("weekly_max_date"))
+            if weekly_only
+            else (audit["last_settled_date"] or audit["max_date"])
+        )
+        t_date = (target_date or "").strip() or default_dt
         if not t_date:
             return None
 
-        cache_k = (profile_id, t_date, daily_only)
+        cache_k = (profile_id, t_date, bool(daily_only) and not weekly_only, bool(weekly_only))
         with self._lock:
             if cache_k in self._target_row_cache:
                 return self._target_row_cache[cache_k]
 
             str_select = ", ".join(c.str_col for c in COLUMNS_94)
-            daily_clause = "AND is_daily" if daily_only else ""
+            if weekly_only:
+                slice_clause = "AND is_weekly"
+                order_clause = "ORDER BY is_weekly DESC, row_order ASC"
+            elif daily_only:
+                slice_clause = "AND is_daily"
+                order_clause = "ORDER BY is_daily DESC, row_order ASC"
+            else:
+                slice_clause = ""
+                order_clause = "ORDER BY is_daily DESC, row_order ASC"
+
             row = self._conn.execute(
                 f"""
                 SELECT row_order, norm_date, is_daily, actual_dir_norm, n89, n90, n91, n92, {str_select}
                 FROM {tbl}
-                WHERE norm_date = ? {daily_clause}
-                ORDER BY is_daily DESC, row_order ASC
+                WHERE norm_date = ? {slice_clause}
+                {order_clause}
                 LIMIT 1
                 """,
                 [t_date],
             ).fetchone()
-            if row is None and daily_only:
+            if row is None and (daily_only or weekly_only):
                 row = self._conn.execute(
                     f"""
                     SELECT row_order, norm_date, is_daily, actual_dir_norm, n89, n90, n91, n92, {str_select}
@@ -448,17 +502,22 @@ class DuckDBEngine:
         sort_dir: str = "DESC",
         search_text: str = "",
         full_columns: bool = False,
+        weekly_only: bool = False,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         tbl = self.ensure_loaded(profile_id, parquet_path)
         audit = self.get_dataset_audit(profile_id, parquet_path)
 
-        t_date = (target_date or "").strip() or audit["last_settled_date"] or audit["max_date"]
-        max_settled = audit["last_settled_date"] or t_date
+        default_settled = audit.get("weekly_last_settled_date") if weekly_only else audit["last_settled_date"]
+        default_max = audit.get("weekly_max_date") if weekly_only else audit["max_date"]
+        t_date = (target_date or "").strip() or default_settled or default_max
+        max_settled = default_settled or t_date
 
         base_clauses: List[str] = ["1=1"]
         base_params: List[Any] = []
-        if daily_only:
+        if weekly_only:
+            base_clauses.append("is_weekly")
+        elif daily_only:
             base_clauses.append("is_daily")
 
         # Statistical evaluation pool respects walk_forward (< Target Date)
@@ -640,7 +699,9 @@ class DuckDBEngine:
         kpi_full["upcoming_pending_matches"] = len(pending_matched_rows)
 
         # 3. Target Date Audit & Real Outcome Status (WIN / LOSS / PENDING)
-        target_row = self.get_target_row_dict(profile_id, parquet_path, t_date, daily_only=daily_only)
+        target_row = self.get_target_row_dict(
+            profile_id, parquet_path, t_date, daily_only=daily_only, weekly_only=weekly_only
+        )
         target_matches_filter = False
         if target_row:
             if not active_predicates:
@@ -1300,6 +1361,7 @@ class DuckDBEngine:
         walk_forward: bool = False,
         daily_only: bool = True,
         kalshi_targets: Optional[Dict[str, Any]] = None,
+        weekly_only: bool = False,
     ) -> bytes:
         wb_res = self.query_workbench(
             profile_id=profile["id"],
@@ -1307,7 +1369,8 @@ class DuckDBEngine:
             filters=filters,
             target_date=target_date,
             walk_forward=walk_forward,
-            daily_only=daily_only,
+            daily_only=daily_only and not weekly_only,
+            weekly_only=weekly_only,
             include_pending_in_grid=True,
             page=1,
             page_size=500,
@@ -1318,14 +1381,16 @@ class DuckDBEngine:
             formulas=formulas,
             walk_forward=walk_forward,
             target_date=target_date,
-            daily_only=daily_only,
+            daily_only=daily_only and not weekly_only,
         )
 
         # Fetch ALL matching rows (not capped to 1 page) for Sheet 2
         tbl = self.ensure_loaded(profile["id"], parquet_path)
         clauses = ["1=1"]
         params: List[Any] = []
-        if daily_only:
+        if weekly_only:
+            clauses.append("is_weekly")
+        elif daily_only:
             clauses.append("is_daily")
         if walk_forward and wb_res["target_audit"]["target_date"]:
             td = wb_res["target_audit"]["target_date"]

@@ -23,7 +23,7 @@ export interface RecomputedKalshiView {
   base_price: number;
   base_price_source: KalshiBasePriceSource;
   default_base_price: number;
-  default_base_price_source: 'actual_open' | 'latest_settled_close';
+  default_base_price_source: KalshiBasePriceSource;
   scaling_mode: KalshiScalingMode;
   strike_step: number;
   k_center: number;

@@ -18,10 +18,12 @@ import {
   ChainStep,
   ColumnSchemaItem,
   PriorityChain,
+  TimeframeMode,
   WeeklyScheduleResponse,
 } from '../types';
 
 interface Props {
+  timeframe?: TimeframeMode;
   allColumns: ColumnSchemaItem[];
   chains: PriorityChain[];
   activeChain: PriorityChain | null;
@@ -47,6 +49,7 @@ interface Props {
 }
 
 export const PriorityFormulaPanel: React.FC<Props> = ({
+  timeframe = 'daily',
   allColumns,
   chains,
   activeChain,
@@ -66,6 +69,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   const [saveNewName, setSaveNewName] = useState<string>('');
   const [showSaveModal, setShowSaveModal] = useState<boolean>(false);
 
+  const isWeekly = timeframe === 'weekly';
   const steps = activeChain?.steps || [];
   const summary = scorecardData?.summary;
 
@@ -76,8 +80,14 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   }, [allColumns]);
 
   const predictiveCols = React.useMemo(
-    () => allColumns.filter((c) => c.kind !== 'blank' && !c.is_outcome),
-    [allColumns]
+    () =>
+      allColumns.filter(
+        (c) =>
+          c.kind !== 'blank' &&
+          !c.is_outcome &&
+          !(isWeekly && (c.col_key === 'DAY' || c.col_key === 'Weekday'))
+      ),
+    [allColumns, isWeekly]
   );
 
   const handleToggleStep = async (idx: number) => {
@@ -138,7 +148,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
     if (!activeChain || !saveNewName.trim()) return;
     await onSaveChain({
       name: saveNewName.trim(),
-      method_badge: 'USER-PRIO',
+      method_badge: isWeekly ? 'WEEKLY-USER' : 'USER-PRIO',
       order_mode: activeChain.order_mode || 'priority',
       min_samples: minSamples,
       max_cap: activeChain.max_cap ?? null,
@@ -146,8 +156,28 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
     });
     setSaveNewName('');
     setShowSaveModal(false);
-    onNotify('فرمول اولویت جدید در بانک فرمول‌ها ذخیره و فعال شد.');
+    onNotify(
+      isWeekly
+        ? 'فرمول اولویت هفتگی جدید ذخیره و فعال شد.'
+        : 'فرمول اولویت جدید در بانک فرمول‌ها ذخیره و فعال شد.'
+    );
   };
+
+  const windowOptions: ReadonlyArray<readonly [string, string]> = isWeekly
+    ? [
+        ['3m', '۳ ماه اخیر (~۱۳ هفته)'],
+        ['6m', '۶ ماه اخیر (~۲۶ هفته)'],
+        ['1y', '۱ سال اخیر (~۵۲ هفته)'],
+        ['2y', '۲ سال اخیر (~۱۰۴ هفته)'],
+      ]
+    : [
+        ['1m', '۱ ماه اخیر (هفتگی)'],
+        ['3m', '۳ ماه اخیر'],
+        ['6m', '۶ ماه اخیر'],
+        ['1y', '۱ سال اخیر'],
+      ];
+
+  const pendingCount = summary?.pending_days ?? (isWeekly ? 11 : 52);
 
   return (
     <section
@@ -161,20 +191,15 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
           <div className="flex items-center gap-1.5">
             <Sparkles className="h-4 w-4 text-amber-500" />
             <h2 className="text-xs sm:text-sm font-extrabold text-slate-900">
-              کارنامه برد و باخت بدون نشت داده و زنجیره اولویت ستون‌ها (100% Excel Bounds)
+              {isWeekly
+                ? 'کارنامه برد و باخت هفتگی (جمع خام ۷۹۰ هفته ↔ KXGOLDW) و زنجیره اولویت هفتگی'
+                : 'کارنامه برد و باخت بدون نشت داده و زنجیره اولویت ستون‌ها (100% Excel Bounds)'}
             </h2>
           </div>
 
           {/* Evaluation Window Switch */}
           <div className="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5 text-[11px]">
-            {(
-              [
-                ['1m', '۱ ماه اخیر (هفتگی)'],
-                ['3m', '۳ ماه اخیر'],
-                ['6m', '۶ ماه اخیر'],
-                ['1y', '۱ سال اخیر'],
-              ] as const
-            ).map(([wk, lbl]) => (
+            {windowOptions.map(([wk, lbl]) => (
               <button
                 key={wk}
                 id={`scorecard-window-${wk}`}
@@ -192,11 +217,23 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
           </div>
 
           <span
-            className="inline-flex items-center gap-1 rounded bg-sky-50 border border-sky-200 px-2 py-0.5 text-[11px] font-bold text-sky-800"
-            title="در ارزیابی هر روز هدف T، فقط ردیف‌های تسویه‌شده اکیداً قبل از همان روز (Date < T) در دیتابیس بررسی می‌شوند و هیچ روزی حذف نمی‌شود"
+            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-bold ${
+              isWeekly
+                ? 'bg-indigo-50 border-indigo-200 text-indigo-900'
+                : 'bg-sky-50 border-sky-200 text-sky-800'
+            }`}
+            title={
+              isWeekly
+                ? 'در ارزیابی هر هفته هدف T، فقط هفته‌های تسویه‌شده اکیداً قبل از همان هفته (Week_End_Date < T) بررسی می‌شوند و هیچ هفته‌ای حذف نمی‌شود'
+                : 'در ارزیابی هر روز هدف T، فقط ردیف‌های تسویه‌شده اکیداً قبل از همان روز (Date < T) در دیتابیس بررسی می‌شوند و هیچ روزی حذف نمی‌شود'
+            }
           >
             <ShieldCheck className="h-3.5 w-3.5 text-sky-600" />
-            <span>Walk-Forward (&lt; Target) · پوشش ۱۰۰٪ روزها</span>
+            <span>
+              {isWeekly
+                ? 'Walk-Forward (Week_End < Target) · پوشش ۱۰۰٪ هفته‌ها'
+                : 'Walk-Forward (< Target) · پوشش ۱۰۰٪ روزها'}
+            </span>
           </span>
         </div>
 
@@ -207,10 +244,12 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
             type="button"
             onClick={onCopyChainToManualFilters}
             className="h-7 px-2.5 rounded-md border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-[11px] font-bold flex items-center gap-1"
-            title="کپی مقادیر روز هدف در ستون‌های زنجیره اولویت فعال به پنل فیلتر دستی اکسل"
+            title="کپی مقادیر هدف در ستون‌های زنجیره اولویت فعال به پنل فیلتر دستی اکسل"
           >
             <CopyCheck className="h-3.5 w-3.5 text-sky-700" />
-            <span>کپی پله‌ها به فیلتر دستی روز هدف</span>
+            <span>
+              {isWeekly ? 'کپی پله‌ها به فیلتر دستی هفته هدف' : 'کپی پله‌ها به فیلتر دستی روز هدف'}
+            </span>
           </button>
 
           <button
@@ -233,14 +272,16 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
         <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-2 flex items-center justify-between">
           <div>
-            <div className="text-[11px] font-bold text-emerald-900">برد (WIN)</div>
+            <div className="text-[11px] font-bold text-emerald-900">
+              {isWeekly ? 'هفته‌های برد (WIN)' : 'برد (WIN)'}
+            </div>
             <div className="text-[10px] text-emerald-800/80 font-mono mt-0.5" dir="ltr">
               UP: {summary?.up_signals?.wins ?? 0}W · DN: {summary?.down_signals?.wins ?? 0}W
             </div>
             {summary?.win_day_tp1_hit_pct !== undefined && (
               <div
                 className="text-[10px] text-emerald-900 font-bold mt-0.5"
-                title="نرخ اصابت شرطی تارگت‌ها در روزهای برد (بدون نشت داده · Date < t)"
+                title="نرخ اصابت شرطی تارگت‌ها در بردها (بدون نشت داده)"
               >
                 در بردها — TP1: <span className="ltr-num">{summary.win_day_tp1_hit_pct.toFixed(1)}%</span> | TP2:{' '}
                 <span className="ltr-num">{(summary.win_day_tp2_hit_pct ?? 0).toFixed(1)}%</span>
@@ -257,7 +298,9 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
 
         <div className="rounded-lg border border-rose-200 bg-rose-50/70 px-3.5 py-2 flex items-center justify-between">
           <div>
-            <div className="text-[11px] font-bold text-rose-900">باخت (LOSS)</div>
+            <div className="text-[11px] font-bold text-rose-900">
+              {isWeekly ? 'هفته‌های باخت (LOSS)' : 'باخت (LOSS)'}
+            </div>
             <div className="text-[10px] text-rose-800/80 font-mono mt-0.5" dir="ltr">
               UP: {summary?.up_signals?.losses ?? 0}L · DN: {summary?.down_signals?.losses ?? 0}L
             </div>
@@ -273,27 +316,36 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
         <div
           onClick={onOpenWeeklyTab}
           className="rounded-lg border border-amber-200 bg-amber-50/70 hover:bg-amber-100/60 px-3.5 py-2 flex items-center justify-between cursor-pointer transition-colors"
-          title="کلیک برای مشاهده تفکیک کامل هفته‌به‌هفته، روزبه‌روز و اصابت تارگت‌های ۱۷:۰۰"
+          title="کلیک برای مشاهده تفکیک کامل هفته‌به‌هفته و اصابت تارگت‌های ۱۷:۰۰"
         >
           <div>
             <div className="text-[11px] font-bold text-amber-950">درصد برد (Win Rate %)</div>
             <div className="text-[10px] text-amber-900/90 mt-0.5 font-semibold">
-              هفته‌های ≥۸۰٪:{' '}
-              <b className="font-mono">
-                {summary?.weeks_80_plus ?? 0}/{summary?.settled_weeks_count ?? 0}
-              </b>
-              {summary?.weeks_90_plus !== undefined && (
-                <span>
-                  {' '}
-                  (≥۹۰٪: <b className="font-mono">{summary.weeks_90_plus}</b>)
-                </span>
+              {isWeekly ? (
+                <>
+                  هفته‌های تسویه‌شده بازه:{' '}
+                  <b className="font-mono">{summary?.settled_days ?? 0} هفته</b>
+                </>
+              ) : (
+                <>
+                  هفته‌های ≥۸۰٪:{' '}
+                  <b className="font-mono">
+                    {summary?.weeks_80_plus ?? 0}/{summary?.settled_weeks_count ?? 0}
+                  </b>
+                  {summary?.weeks_90_plus !== undefined && (
+                    <span>
+                      {' '}
+                      (≥۹۰٪: <b className="font-mono">{summary.weeks_90_plus}</b>)
+                    </span>
+                  )}
+                </>
               )}
             </div>
             {summary?.overall_tp1_hit_pct !== undefined && (
               <div
                 data-testid="scorecard-kpi-tp-hitrate"
                 className="text-[10px] text-amber-950 font-extrabold mt-0.5"
-                title="نرخ اصابت کل روزهای بازه (Walk-Forward Date < t بدون نشت داده)"
+                title="نرخ اصابت کل بازه (Walk-Forward بدون نشت داده)"
               >
                 اصابت TP1: <span className="ltr-num">{summary.overall_tp1_hit_pct.toFixed(1)}%</span> | اصابت TP2:{' '}
                 <span className="ltr-num">{(summary.overall_tp2_hit_pct ?? 0).toFixed(1)}%</span>
@@ -311,9 +363,13 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
 
         <div className="rounded-lg border border-teal-200 bg-teal-50/70 px-3.5 py-2 flex items-center justify-between">
           <div>
-            <div className="text-[11px] font-bold text-teal-950">برآیند دلاری و ۵۲ روز پیش‌رو</div>
+            <div className="text-[11px] font-bold text-teal-950">
+              {isWeekly
+                ? `برآیند دلاری و ${pendingCount} هفته پیش‌رو`
+                : 'برآیند دلاری و ۵۲ روز پیش‌رو'}
+            </div>
             <div className="text-[10px] text-teal-900/85 font-mono mt-0.5" dir="ltr">
-              52 PENDING: {summary?.pending_up ?? 0}U / {summary?.pending_down ?? 0}D · 0 Dropped
+              {pendingCount} PENDING: {summary?.pending_up ?? 0}U / {summary?.pending_down ?? 0}D · 0 Dropped
             </div>
             {summary?.overall_tp3_hit_pct !== undefined && (
               <div className="text-[10px] text-teal-900 font-bold mt-0.5">

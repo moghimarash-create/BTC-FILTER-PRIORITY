@@ -1,6 +1,7 @@
 import React, { useRef } from 'react';
 import {
   CalendarDays,
+  CalendarRange,
   ExternalLink,
   FileSpreadsheet,
   Filter,
@@ -10,9 +11,11 @@ import {
   Sparkles,
   Zap,
 } from 'lucide-react';
-import { ActiveTab, DatasetAudit, DatasetProfile, PriorityChain } from '../types';
+import { ActiveTab, DatasetAudit, DatasetProfile, PriorityChain, TimeframeMode } from '../types';
 
 interface Props {
+  timeframe: TimeframeMode;
+  onChangeTimeframe: (next: TimeframeMode) => void;
   activeTab: ActiveTab;
   onChangeTab: (tab: ActiveTab) => void;
   includeToday: boolean;
@@ -36,6 +39,8 @@ const PriorityFunnelLogo: React.FC = () => (
 );
 
 export const HeaderBar: React.FC<Props> = ({
+  timeframe,
+  onChangeTimeframe,
   activeTab,
   onChangeTab,
   includeToday,
@@ -50,18 +55,99 @@ export const HeaderBar: React.FC<Props> = ({
   activeChain,
 }) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const isWeekly = timeframe === 'weekly';
 
   const tabClass = (tab: ActiveTab) =>
     `h-8 px-3 rounded-md text-xs font-bold transition-colors border flex items-center gap-1.5 whitespace-nowrap ${
       activeTab === tab
-        ? 'bg-sky-700 text-white border-sky-700 shadow-2xs'
+        ? isWeekly
+          ? 'bg-indigo-700 text-white border-indigo-700 shadow-2xs'
+          : 'bg-sky-700 text-white border-sky-700 shadow-2xs'
         : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
     }`;
 
   const chainSteps = activeChain?.steps?.filter((s) => s.enabled) || [];
+  const dailySettled = audit?.settled_rows ?? 3862;
+  const dailyPending = audit?.pending_rows ?? 52;
+  const weeklyTotal = audit?.weekly_rows ?? 790;
+  const weeklyPending = audit?.weekly_pending_rows ?? 11;
+  const dailySeries = activeProfile?.kalshi_daily_series || 'KXGOLDD';
+  const weeklySeries = activeProfile?.kalshi_weekly_series || 'KXGOLDW';
 
   return (
     <header className="border-b border-slate-200 bg-white shadow-2xs">
+      {/* Top-Level Prominent Dual Timeframe Switcher Bar (DAILY 3,914 Rows <-> KXGOLDD | WEEKLY 790 Rows Raw-Sum <-> KXGOLDW) */}
+      <div className="bg-slate-900 text-slate-100 border-b border-slate-800">
+        <div className="max-w-[1640px] mx-auto px-4 py-1.5 flex flex-wrap items-center justify-between gap-2">
+          <div
+            data-testid="header-timeframe-toggle"
+            className="inline-flex flex-wrap items-center gap-1.5 rounded-xl bg-slate-950/90 border border-slate-700 p-1"
+          >
+            <button
+              id="btn-timeframe-daily"
+              data-testid="btn-timeframe-daily"
+              type="button"
+              onClick={() => onChangeTimeframe('daily')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition-all ${
+                !isWeekly
+                  ? 'bg-amber-400 text-slate-950 shadow-sm'
+                  : 'text-slate-300 hover:text-white hover:bg-slate-800'
+              }`}
+            >
+              <CalendarDays className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                📅 حالت روزانه · <span className="font-mono">DAILY</span> (
+                <span dir="ltr" className="font-mono ltr-num">
+                  {dailySettled.toLocaleString()} + {dailyPending}
+                </span>{' '}
+                روز ← <span className="font-mono">{dailySeries}</span>)
+              </span>
+            </button>
+
+            <button
+              id="btn-timeframe-weekly"
+              data-testid="btn-timeframe-weekly"
+              type="button"
+              onClick={() => onChangeTimeframe('weekly')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition-all ${
+                isWeekly
+                  ? 'bg-indigo-500 text-white shadow-sm ring-1 ring-amber-300/60'
+                  : 'text-slate-300 hover:text-white hover:bg-slate-800'
+              }`}
+            >
+              <CalendarRange className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                📆 حالت هفتگی · <span className="font-mono">WEEKLY</span> جمع خام (
+                <span dir="ltr" className="font-mono ltr-num">
+                  {weeklyTotal.toLocaleString()}
+                </span>{' '}
+                هفته ← <span className="font-mono">{weeklySeries}</span>)
+              </span>
+            </button>
+          </div>
+
+          <div className="hidden xl:flex items-center gap-2 text-[11px] text-slate-300">
+            {isWeekly ? (
+              <span className="inline-flex items-center gap-1.5 rounded-md bg-indigo-950/90 border border-indigo-500/50 px-2.5 py-0.5 text-indigo-200 font-bold">
+                <span>افق کامل هفته دوشنبه تا جمعه ۱۷:۰۰ نیویورک · جمع خام بدون ضریب تعطیلات</span>
+                <span className="text-indigo-400">|</span>
+                <span dir="ltr" className="font-mono text-amber-300">
+                  P₀ = Week_Open_Price
+                </span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 rounded-md bg-slate-800 border border-slate-700 px-2.5 py-0.5 text-slate-200 font-semibold">
+                <span>افق ۲۴ ساعته تسویه ۱۷:۰۰ نیویورک</span>
+                <span className="text-slate-500">|</span>
+                <span dir="ltr" className="font-mono text-amber-300">
+                  Date &lt; Target · 100% Day Coverage
+                </span>
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
       <div className="max-w-[1640px] mx-auto px-4 py-2 min-h-[56px] flex flex-wrap items-center justify-between gap-2.5">
         {/* Right / Primary Navigation & Actions (RTL) */}
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -72,7 +158,7 @@ export const HeaderBar: React.FC<Props> = ({
             className={tabClass('manual')}
           >
             <Filter className="h-3.5 w-3.5" />
-            <span>فیلتر دستی و AutoFilter (★)</span>
+            <span>{isWeekly ? 'فیلتر دستی هفتگی و AutoFilter (★)' : 'فیلتر دستی و AutoFilter (★)'}</span>
           </button>
 
           <button
@@ -82,7 +168,7 @@ export const HeaderBar: React.FC<Props> = ({
             className={tabClass('auto')}
           >
             <Zap className="h-3.5 w-3.5" />
-            <span>اجرای خودکار روز</span>
+            <span>{isWeekly ? 'اجرای خودکار هفته' : 'اجرای خودکار روز'}</span>
           </button>
 
           <button
@@ -92,7 +178,11 @@ export const HeaderBar: React.FC<Props> = ({
             className={tabClass('weekly')}
           >
             <CalendarDays className="h-3.5 w-3.5" />
-            <span>جدول هفته‌به‌هفته و ۵۲ روز</span>
+            <span>
+              {isWeekly
+                ? `جدول کارنامه هفته‌ها و ${weeklyPending} هفته آینده`
+                : 'جدول هفته‌به‌هفته و ۵۲ روز'}
+            </span>
           </button>
 
           <button
@@ -102,7 +192,9 @@ export const HeaderBar: React.FC<Props> = ({
             className={tabClass('optimizer')}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            <span>بهینه‌ساز اولویت ۹۴ ستون</span>
+            <span>
+              {isWeekly ? 'بهینه‌ساز ۹۴ ستون هفتگی' : 'بهینه‌ساز اولویت ۹۴ ستون'}
+            </span>
           </button>
 
           <div className="h-5 w-px bg-slate-200 mx-1 hidden md:block" />
@@ -111,7 +203,11 @@ export const HeaderBar: React.FC<Props> = ({
           <label
             htmlFor="include-today-switch"
             className="flex items-center gap-1.5 cursor-pointer select-none px-1"
-            title="وقتی خاموش باشد، در فیلتر دستی هم فقط ردیف‌های قبل از تاریخ هدف (Date < Target · Walk-Forward) بررسی می‌شوند"
+            title={
+              isWeekly
+                ? 'وقتی خاموش باشد، در فیلتر دستی فقط هفته‌های قبل از هفته هدف (Week_End_Date < Target) بررسی می‌شوند'
+                : 'وقتی خاموش باشد، در فیلتر دستی هم فقط ردیف‌های قبل از تاریخ هدف (Date < Target · Walk-Forward) بررسی می‌شوند'
+            }
           >
             <button
               id="include-today-switch"
@@ -130,7 +226,7 @@ export const HeaderBar: React.FC<Props> = ({
               />
             </button>
             <span className="text-[11px] text-slate-700 font-semibold whitespace-nowrap">
-              شمول تاریخ خودِ روز
+              {isWeekly ? 'شمول خودِ هفته' : 'شمول تاریخ خودِ روز'}
             </span>
           </label>
 
@@ -183,7 +279,11 @@ export const HeaderBar: React.FC<Props> = ({
             <Settings className="h-3.5 w-3.5 text-slate-600" />
             <span dir="ltr" className="font-mono text-[11px] font-bold">
               {activeProfile?.symbol || 'XAUUSD'} ·{' '}
-              {audit ? `${audit.settled_rows.toLocaleString()}+${audit.pending_rows}` : '3,862+52'}
+              {isWeekly
+                ? `${(audit?.weekly_settled_rows ?? 779).toLocaleString()}+${audit?.weekly_pending_rows ?? 11}W`
+                : audit
+                ? `${audit.settled_rows.toLocaleString()}+${audit.pending_rows}`
+                : '3,862+52'}
             </span>
           </button>
 
@@ -205,7 +305,7 @@ export const HeaderBar: React.FC<Props> = ({
           )}
         </div>
 
-        {/* Left Side Brand Logo & Live Priority Chain Trail (matching GOLD-FORMULA-PRIORITY) */}
+        {/* Left Side Brand Logo & Live Priority Chain Trail */}
         <div className="flex items-center gap-2.5 shrink-0 mr-auto sm:mr-0" dir="ltr">
           <PriorityFunnelLogo />
           <div className="flex flex-col items-start">
@@ -213,8 +313,12 @@ export const HeaderBar: React.FC<Props> = ({
               <h1 className="font-mono text-sm sm:text-base font-extrabold tracking-tight text-slate-900">
                 GOLD-FILTER-PRIORITY
               </h1>
-              <span className="rounded bg-sky-700 text-white px-1.5 py-0.5 text-[10px] font-sans font-bold">
-                94-COL EXCEL ENGINE
+              <span
+                className={`rounded text-white px-1.5 py-0.5 text-[10px] font-sans font-bold ${
+                  isWeekly ? 'bg-indigo-700' : 'bg-sky-700'
+                }`}
+              >
+                {isWeekly ? '94-COL WEEKLY RAW-SUM' : '94-COL EXCEL ENGINE'}
               </span>
             </div>
             <div className="text-[10px] font-mono text-slate-500 flex items-center gap-1 mt-0.2 flex-wrap">
@@ -234,7 +338,7 @@ export const HeaderBar: React.FC<Props> = ({
                 </>
               ) : (
                 <>
-                  <span className="font-bold text-slate-800">DAY</span>
+                  <span className="font-bold text-slate-800">{isWeekly ? 'BCD' : 'DAY'}</span>
                   <span>→</span>
                   <span>PRIM</span>
                   <span>→</span>
