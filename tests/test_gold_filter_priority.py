@@ -730,4 +730,524 @@ def test_weekly_schedule_walk_forward_target_hit_rates(client: TestClient) -> No
         assert pending_with_targets == 52
 
 
+# ==============================================================================
+# LEVEL 2 TESTS: Official Kalshi Trade API v2 Auth, Fee/Edge, Dry-Run & Live V2
+# ==============================================================================
+def _generate_test_ed25519_pem() -> tuple[Any, str]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    priv = ed25519.Ed25519PrivateKey.generate()
+    pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    return priv, pem
+
+
+def _generate_test_rsa_pem() -> tuple[Any, str]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    return priv, pem
+
+
+def test_kalshi_v2_signatures_ed25519_and_rsa_pss_and_query_stripping() -> None:
+    """
+    Verify Kalshi Trade API v2 digital signatures for BOTH Ed25519 and RSA-PSS keys,
+    escaped \\n PEM normalization, and strict stripping of ?query_string from signed path.
+    """
+    import base64
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from backend.kalshi_client import (
+        load_and_detect_private_key,
+        sign_kalshi_request,
+        strip_query_for_kalshi_signature,
+    )
+
+    # 1. Verify query-string stripping across full URLs and relative paths
+    assert (
+        strip_query_for_kalshi_signature(
+            "https://external-api.kalshi.com/trade-api/v2/portfolio/positions?limit=100&settlement_status=unsettled"
+        )
+        == "/trade-api/v2/portfolio/positions"
+    )
+    assert (
+        strip_query_for_kalshi_signature(
+            "/portfolio/events/orders/ord-999?market_ticker=KXGOLDD-26DEC1717-T3700"
+        )
+        == "/trade-api/v2/portfolio/events/orders/ord-999"
+    )
+
+    ts_ms = "1766000000123"
+    url_with_query = (
+        "https://external-api.kalshi.com/trade-api/v2/portfolio/events/orders/abc-123"
+        "?market_ticker=KXGOLDW-26DEC1817-T3674.99&foo=bar"
+    )
+    expected_prehash = f"{ts_ms}DELETE/trade-api/v2/portfolio/events/orders/abc-123".encode("utf-8")
+
+    # 2. Ed25519 key (including escaped \n single-line PEM normalization)
+    ed_priv, ed_pem = _generate_test_ed25519_pem()
+    escaped_ed_pem = ed_pem.strip().replace("\n", "\\n")
+    loaded_ed, ed_type = load_and_detect_private_key(escaped_ed_pem)
+    assert ed_type == "Ed25519"
+    ed_sig_b64, ed_signed_path = sign_kalshi_request(loaded_ed, ts_ms, "delete", url_with_query)
+    assert ed_signed_path == "/trade-api/v2/portfolio/events/orders/abc-123"
+    assert "?" not in ed_signed_path
+    ed_priv.public_key().verify(base64.b64decode(ed_sig_b64), expected_prehash)
+
+    # 3. RSA-PSS SHA-256 key
+    rsa_priv, rsa_pem = _generate_test_rsa_pem()
+    loaded_rsa, rsa_type = load_and_detect_private_key(rsa_pem)
+    assert rsa_type == "RSA-PSS"
+    rsa_sig_b64, rsa_signed_path = sign_kalshi_request(loaded_rsa, ts_ms, "DELETE", url_with_query)
+    assert rsa_signed_path == "/trade-api/v2/portfolio/events/orders/abc-123"
+    rsa_priv.public_key().verify(
+        base64.b64decode(rsa_sig_b64),
+        expected_prehash,
+        padding.PSS(
+            mgf=padding.MGF1(hashes.SHA256()),
+            salt_length=padding.PSS.DIGEST_LENGTH,
+        ),
+        hashes.SHA256(),
+    )
+
+
+def test_kalshi_v2_yes_no_order_schema_conversion() -> None:
+    """
+    Verify exact Kalshi V2 `/portfolio/events/orders` YES-basis conversion:
+      - Buy YES @ 42¢  -> side='bid', price='0.4200', count='12'
+      - Buy NO  @ 35¢  -> side='ask', price='0.6500', count='15'
+      - Sell YES @ 68¢ -> side='ask', price='0.6800', count='12'
+      - Sell NO  @ 60¢ -> side='bid', price='0.4000', count='15'
+    """
+    from backend.kalshi_client import build_v2_event_order_payload
+
+    buy_yes = build_v2_event_order_payload(
+        ticker="KXGOLDD-26DEC1717-T3700",
+        action="buy",
+        outcome="YES",
+        count=12,
+        price_cents=42,
+        time_in_force="good_till_canceled",
+    )
+    assert buy_yes["ticker"] == "KXGOLDD-26DEC1717-T3700"
+    assert buy_yes["side"] == "bid"
+    assert buy_yes["price"] == "0.4200"
+    assert buy_yes["count"] == "12"
+    assert buy_yes["time_in_force"] == "good_till_canceled"
+    assert buy_yes["self_trade_prevention_type"] == "taker_at_cross"
+    assert buy_yes["client_order_id"].startswith("gfp-")
+
+    buy_no = build_v2_event_order_payload(
+        ticker="KXGOLDW-26DEC1817-T3674.99",
+        action="buy",
+        outcome="NO",
+        count=15,
+        price_cents=35,
+        time_in_force="immediate_or_cancel",
+    )
+    assert buy_no["side"] == "ask"
+    assert buy_no["price"] == "0.6500"
+    assert buy_no["count"] == "15"
+    assert buy_no["time_in_force"] == "immediate_or_cancel"
+
+    sell_yes_tp = build_v2_event_order_payload(
+        ticker="KXGOLDD-26DEC1717-T3700",
+        action="sell",
+        outcome="YES",
+        count=12,
+        price_cents=68,
+    )
+    assert sell_yes_tp["side"] == "ask"
+    assert sell_yes_tp["price"] == "0.6800"
+    assert sell_yes_tp["time_in_force"] == "good_till_canceled"
+
+    sell_no_tp = build_v2_event_order_payload(
+        ticker="KXGOLDW-26DEC1817-T3674.99",
+        action="sell",
+        outcome="NO",
+        count=15,
+        price_cents=60,
+    )
+    assert sell_no_tp["side"] == "bid"
+    assert sell_no_tp["price"] == "0.4000"
+    assert sell_no_tp["time_in_force"] == "good_till_canceled"
+
+
+def test_kalshi_fee_net_edge_quarter_kelly_and_risk_cap() -> None:
+    """
+    Verify verbatim Kalshi Taker/Maker fee formulas, Net Edge after fee, Quarter-Kelly zeroing
+    when fee turns slight gross edge negative, and strict `max_order_usd` contract cap.
+    """
+    from backend.kalshi_client import (
+        compute_fee_adjusted_edge_and_kelly,
+        compute_kalshi_maker_fee_dollars,
+        compute_kalshi_taker_fee_dollars,
+        compute_recommended_contracts,
+    )
+
+    # 1. Exact fee check: C=10, P=0.50 -> 0.07 * 10 * 0.25 = 0.175 -> ceil(17.5)/100 = $0.18
+    assert compute_kalshi_taker_fee_dollars(10, 0.50) == 0.18
+    # Maker: 0.0175 * 10 * 0.25 = 0.04375 -> ceil(4.375)/100 = $0.05
+    assert compute_kalshi_maker_fee_dollars(10, 0.50) == 0.05
+
+    # 2. Slight gross edge (+1.0¢: fair=51¢, price=50¢) becomes negative Net Edge after Taker fee -> Kelly MUST be 0.0%
+    neg_after_fee = compute_fee_adjusted_edge_and_kelly(fair_prob=0.51, price_cents=50, contracts=10)
+    assert neg_after_fee["gross_edge_cents"] == 1.0
+    assert neg_after_fee["effective_cost"] == 0.518  # 0.50 + 0.18/10
+    assert neg_after_fee["net_edge_cents"] == -0.8
+    assert neg_after_fee["quarter_kelly"] == 0.0
+    assert neg_after_fee["quarter_kelly_pct"] == 0.0
+    assert neg_after_fee["is_positive_net_edge"] is False
+
+    # 3. Strong positive edge (fair=75¢, price=40¢) capped by max_order_usd=$25 on a $5,000 bankroll
+    rec = compute_recommended_contracts(
+        fair_prob=0.75,
+        price_cents=40,
+        bankroll_usd=5000.0,
+        max_order_usd=25.0,
+        remaining_daily_exposure_usd=200.0,
+    )
+    assert rec["is_positive_net_edge"] is True
+    assert rec["recommended_contracts"] > 0
+    assert rec["recommended_cost_usd"] <= 25.0
+
+
+def test_kalshi_dry_run_lifecycle_key_redaction_and_live_mock(tmp_path: Path, monkeypatch: Any) -> None:
+    """
+    Verify full Kalshi API lifecycle:
+      - Secure 0600 credential storage & 100% private-key redaction in `/api/kalshi/status` and `/api/kalshi/portfolio`
+      - Dry-Run order & Barbell execution send ZERO live order requests, persist to JSON, reconcile settlement PnL, and cancel cleanly
+      - `max_order_usd` cap & `confirm_live` safety lock enforcement
+      - Live V2 order + immediate Auto-TP GTC order + DELETE cancellation with query-string-stripped signature
+    """
+    import stat
+
+    app = create_app(data_dir=tmp_path / "kalshi_test_data")
+    km = app.state.kalshi_manager
+    _, ed_pem = _generate_test_ed25519_pem()
+
+    with TestClient(app) as c:
+        # 1. Save Ed25519 key & risk caps (test_connection=False so no external call needed)
+        cfg_res = c.post(
+            "/api/kalshi/config",
+            json={
+                "api_key_id": "a9521122-3344-5566-7788-9900aabb608c",
+                "private_key_pem": ed_pem,
+                "env": "demo",
+                "paper_bankroll_usd": 1200.0,
+                "max_order_usd": 40.0,
+                "max_daily_exposure_usd": 150.0,
+                "test_connection": False,
+            },
+        )
+        assert cfg_res.status_code == 200, cfg_res.text
+        auth_path = tmp_path / "kalshi_test_data" / "kalshi_auth.json"
+        assert auth_path.exists()
+        assert stat.S_IMODE(auth_path.stat().st_mode) == 0o600
+
+        # Verify zero private key leakage in status
+        st_raw = c.get("/api/kalshi/status")
+        assert st_raw.status_code == 200
+        assert "PRIVATE KEY" not in st_raw.text
+        assert ed_pem[:30] not in st_raw.text
+        st = st_raw.json()
+        assert st["connected"] is True
+        assert st["key_type"] == "Ed25519"
+        assert st["masked_key_id"] == "a952...b608c"
+        assert st["dry_run"] is True
+        assert st["max_order_usd"] == 40.0
+
+        # 2. Enforce max_order_usd cap ($40.0): 100 contracts @ 50¢ = $50 + fee > $40 -> 400 error
+        over_cap = c.post(
+            "/api/kalshi/order",
+            json={
+                "mode": "dry_run",
+                "ticker": "KXGOLDW-26DEC1817-T3674.99",
+                "side": "NO",
+                "count": 100,
+                "price_cents": 50,
+            },
+        )
+        assert over_cap.status_code == 400
+
+        # 3. Guard that Dry-Run NEVER sends any authenticated POST/DELETE order to Kalshi
+        live_calls: list[tuple[str, str, Any, Any]] = []
+        orig_req = km._request_kalshi
+
+        def _guarded_request(
+            method: str,
+            endpoint_path: str,
+            params: Any = None,
+            json_body: Any = None,
+            authenticated: bool = False,
+            env_override: Any = None,
+        ) -> dict[str, Any]:
+            if endpoint_path.startswith("/markets/") and endpoint_path.endswith("/orderbook"):
+                return {
+                    "orderbook_fp": {
+                        "yes_dollars": [["0.5400", "25.00"]],
+                        "no_dollars": [["0.4400", "30.00"]],
+                    }
+                }
+            if authenticated:
+                live_calls.append((method, endpoint_path, params, json_body))
+                if method == "POST" and endpoint_path == "/portfolio/events/orders":
+                    # Simulate immediate fill of 10 contracts on primary order, resting on Auto-TP
+                    is_tp = json_body.get("side") == "bid" and json_body.get("price") == "0.3500"
+                    return {
+                        "order_id": "live-tp-999" if is_tp else "live-ord-111",
+                        "client_order_id": json_body["client_order_id"],
+                        "fill_count": "0.00" if is_tp else "10.00",
+                        "remaining_count": "10.00" if is_tp else "0.00",
+                        "ts_ms": 1766000000999,
+                    }
+                if method == "DELETE" and endpoint_path.startswith("/portfolio/events/orders/"):
+                    return {"order_id": "live-ord-111", "reduced_by": "10.00", "ts_ms": 1766000001999}
+                if endpoint_path == "/portfolio/balance":
+                    return {"balance_dollars": "500.0000", "portfolio_value_dollars": "120.0000"}
+                if endpoint_path == "/portfolio/positions":
+                    return {"market_positions": [], "event_positions": []}
+                if endpoint_path == "/portfolio/orders":
+                    return {"orders": [], "cursor": ""}
+            return orig_req(method, endpoint_path, params, json_body, authenticated, env_override)
+
+        monkeypatch.setattr(km, "_request_kalshi", _guarded_request)
+
+        # Place Dry-Run single order & Barbell basket -> live_calls must stay empty!
+        dr_ord = c.post(
+            "/api/kalshi/order",
+            json={
+                "mode": "dry_run",
+                "ticker": "KXGOLDW-26DEC1817-T3674.99",
+                "side": "NO",
+                "count": 10,
+                "price_cents": 46,
+                "auto_tp_cents": 65,
+                "target_date": "2027-01-15",
+                "strike_type": "greater",
+                "floor_strike": 3674.99,
+                "fair_cents": 65.0,
+            },
+        )
+        assert dr_ord.status_code == 200, dr_ord.text
+        assert dr_ord.json()["live_sent"] is False
+        paper_oid = dr_ord.json()["order"]["order_id"]
+        assert paper_oid.startswith("paper-")
+        assert len(live_calls) == 0
+
+        # Cancel Dry-Run paper order
+        cancel_paper = c.delete(f"/api/kalshi/order/{paper_oid}")
+        assert cancel_paper.status_code == 200
+        assert cancel_paper.json()["status"] == "canceled"
+        assert len(live_calls) == 0
+
+        # Place Dry-Run order on a settled Excel date (2026-12-16, Close_Price = 3676.50 > 3650.00) and verify auto-settlement PnL
+        dr_settled = c.post(
+            "/api/kalshi/order",
+            json={
+                "mode": "dry_run",
+                "ticker": "KXGOLDD-26DEC1617-T3650",
+                "side": "YES",
+                "count": 10,
+                "price_cents": 50,
+                "target_date": "2026-12-16",
+                "strike_type": "greater",
+                "floor_strike": 3650.0,
+            },
+        )
+        assert dr_settled.status_code == 200
+        pf_res = c.get("/api/kalshi/portfolio")
+        assert pf_res.status_code == 200
+        assert "PRIVATE KEY" not in pf_res.text
+        settled_tr = next(
+            t for t in pf_res.json()["paper_trades"] if t["ticker"] == "KXGOLDD-26DEC1617-T3650"
+        )
+        assert settled_tr["status"] == "settled"
+        assert settled_tr["outcome"] == "WIN"
+        assert settled_tr["payout_usd"] == 10.0
+        assert settled_tr["pnl_usd"] > 0
+
+        # 4. Live safety lock: mode='live' without confirm_live=True MUST fail with 400 and send 0 orders
+        live_calls.clear()
+        unconfirmed = c.post(
+            "/api/kalshi/order",
+            json={
+                "mode": "live",
+                "ticker": "KXGOLDW-26DEC1817-T3674.99",
+                "side": "NO",
+                "count": 10,
+                "price_cents": 45,
+                "confirm_live": False,
+            },
+        )
+        assert unconfirmed.status_code == 400
+        assert len(live_calls) == 0
+
+        # 5. Confirmed Live V2 order (Buy 10 NO @ 45¢ -> ask @ 0.5500) + Auto-TP @ 65¢ (Sell NO @ 65¢ -> bid @ 0.3500)
+        confirmed = c.post(
+            "/api/kalshi/order",
+            json={
+                "mode": "live",
+                "ticker": "KXGOLDW-26DEC1817-T3674.99",
+                "side": "NO",
+                "count": 10,
+                "price_cents": 45,
+                "auto_tp_cents": 65,
+                "confirm_live": True,
+            },
+        )
+        assert confirmed.status_code == 200, confirmed.text
+        c_body = confirmed.json()
+        assert c_body["live_sent"] is True
+        assert c_body["v2_payload"]["side"] == "ask"
+        assert c_body["v2_payload"]["price"] == "0.5500"
+        assert c_body["v2_payload"]["count"] == "10"
+        assert c_body["auto_tp_order"] is not None
+        assert c_body["auto_tp_order"]["v2_payload"]["side"] == "bid"
+        assert c_body["auto_tp_order"]["v2_payload"]["price"] == "0.3500"
+        assert len(live_calls) == 2
+
+        # 6. Cancel Live order with market_ticker shard routing
+        del_live = c.delete(
+            "/api/kalshi/order/live-ord-111",
+            params={"market_ticker": "KXGOLDW-26DEC1817-T3674.99"},
+        )
+        assert del_live.status_code == 200
+        assert live_calls[-1][0] == "DELETE"
+        assert live_calls[-1][1] == "/portfolio/events/orders/live-ord-111"
+        assert live_calls[-1][2] == {"market_ticker": "KXGOLDW-26DEC1817-T3674.99"}
+
+        # 7. Delete credentials
+        del_cfg = c.delete("/api/kalshi/config")
+        assert del_cfg.status_code == 200
+        assert del_cfg.json()["status"]["connected"] is False
+
+
+def test_kalshi_markets_board_twin_matching_and_safe_json(tmp_path: Path, monkeypatch: Any) -> None:
+    """
+    Verify `/api/kalshi/markets` public board + deterministic Excel twin strike matching (`greater`, `between`),
+    70/30 Barbell recommendation, and zero NaN/Inf in SafeJSONResponse.
+    """
+    app = create_app(data_dir=tmp_path / "kalshi_board_data")
+    km = app.state.kalshi_manager
+
+    with TestClient(app) as c:
+        # 1. Live or graceful offline probe (must always return 200 OK with zero NaN/Inf)
+        live_probe = c.get("/api/kalshi/markets", params={"target_date": "2026-12-18"})
+        assert live_probe.status_code == 200
+        assert b"NaN" not in live_probe.content and b"Infinity" not in live_probe.content
+        assert live_probe.json()["ok"] is True
+
+        # 2. Deterministic mocked open KXGOLDD event on 2026-12-16 (DOWN signal day, base_price ~ 3674)
+        def _mock_public_get(
+            cache_key: str,
+            endpoint_path: str,
+            params: Any = None,
+            force_refresh: bool = False,
+        ) -> dict[str, Any]:
+            if endpoint_path == "/markets":
+                if (params or {}).get("series_ticker") == "KXGOLDD":
+                    return {
+                        "markets": [
+                            {
+                                "ticker": "KXGOLDD-26DEC1617-T3674.99",
+                                "event_ticker": "KXGOLDD-26DEC1617",
+                                "status": "open",
+                                "strike_type": "greater",
+                                "floor_strike": 3674.99,
+                                "close_time": "2026-12-16T22:00:00Z",
+                                "yes_bid_dollars": "0.5800",
+                                "yes_ask_dollars": "0.6000",
+                                "no_bid_dollars": "0.4000",
+                                "no_ask_dollars": "0.4200",
+                                "volume_fp": "840.00",
+                                "title": "Gold above 3674.99 at 5pm EST?",
+                            },
+                            {
+                                "ticker": "KXGOLDD-26DEC1617-T3624.99",
+                                "event_ticker": "KXGOLDD-26DEC1617",
+                                "status": "open",
+                                "strike_type": "greater",
+                                "floor_strike": 3624.99,
+                                "close_time": "2026-12-16T22:00:00Z",
+                                "yes_bid_dollars": "0.8500",
+                                "yes_ask_dollars": "0.8800",
+                                "no_bid_dollars": "0.1200",
+                                "no_ask_dollars": "0.1500",
+                                "volume_fp": "310.00",
+                                "title": "Gold above 3624.99 at 5pm EST?",
+                            },
+                            {
+                                "ticker": "KXGOLDD-26DEC1617-B3650",
+                                "event_ticker": "KXGOLDD-26DEC1617",
+                                "status": "open",
+                                "strike_type": "between",
+                                "floor_strike": 3640.0,
+                                "cap_strike": 3674.99,
+                                "close_time": "2026-12-16T22:00:00Z",
+                                "yes_bid_dollars": "0.2000",
+                                "yes_ask_dollars": "0.2400",
+                                "no_bid_dollars": "0.7600",
+                                "no_ask_dollars": "0.8000",
+                                "volume_fp": "120.00",
+                                "title": "Gold between 3640 and 3674.99?",
+                            },
+                        ]
+                    }
+                return {"markets": []}
+            if endpoint_path == "/events":
+                if (params or {}).get("series_ticker") == "KXGOLDD":
+                    return {
+                        "events": [
+                            {
+                                "event_ticker": "KXGOLDD-26DEC1617",
+                                "series_ticker": "KXGOLDD",
+                                "title": "Gold price on Dec 16, 2026 at 5:00 PM EST?",
+                                "strike_date": "2026-12-16T22:00:00Z",
+                            }
+                        ]
+                    }
+                return {"events": []}
+            if endpoint_path == "/events/KXGOLDD-26DEC1617":
+                mkts = _mock_public_get("", "/markets", {"series_ticker": "KXGOLDD"})["markets"]
+                return {
+                    "event": {
+                        "event_ticker": "KXGOLDD-26DEC1617",
+                        "series_ticker": "KXGOLDD",
+                        "title": "Gold price on Dec 16, 2026 at 5:00 PM EST?",
+                        "strike_date": "2026-12-16T22:00:00Z",
+                    },
+                    "markets": mkts,
+                }
+            return {}
+
+        monkeypatch.setattr(km, "_cached_public_get", _mock_public_get)
+
+        m_res = c.get("/api/kalshi/markets", params={"target_date": "2026-12-16", "force_refresh": True})
+        assert m_res.status_code == 200
+        assert b"NaN" not in m_res.content and b"Infinity" not in m_res.content
+        body = m_res.json()
+        assert body["market_board_status"] == "open_matched"
+        assert body["active_event"]["event_ticker"] == "KXGOLDD-26DEC1617"
+        assert body["predicted_dir"] == "DOWN"
+        assert body["recommended_side"] == "NO"
+        assert len(body["markets"]) == 3
+        for m in body["markets"]:
+            assert m["yes_win_count"] + m["no_win_count"] == body["total_twins"]
+            assert abs((m["fair_yes_prob"] + m["fair_no_prob"]) - 1.0) < 1e-6
+        assert body["barbell_recommendation"]["available"] is True
+        assert body["barbell_recommendation"]["safe_anchor"] is not None
+
+
+
 

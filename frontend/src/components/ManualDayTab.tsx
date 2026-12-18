@@ -718,6 +718,10 @@ export const ManualDayTab: React.FC<Props> = ({
       {/* 2b. Collapsible Leak-Free (Date < Target) Kalshi Barbell Targets & Strike Fair-Value Panel for Current AutoFilter */}
       <KalshiTargetLadderPanel
         kalshi={data?.kalshi_targets}
+        profileId={profileId}
+        sourceMode="manual"
+        manualFilters={filters}
+        dayFilter={dayFilter}
         customBasePrice={customBasePrice}
         onChangeCustomBasePrice={onChangeCustomBasePrice}
         scalingMode={scalingMode}
@@ -728,6 +732,7 @@ export const ManualDayTab: React.FC<Props> = ({
         defaultExpanded={false}
         titlePrefix="فیلتر دستی AutoFilter"
         onSelectRefDate={onChangeTargetDate}
+        onNotify={onNotify}
       />
 
       {/* 3. Main Excel Data Table with AutoFilter Buttons on EVERY Column Header & Pinned TARGET ★ Row */}

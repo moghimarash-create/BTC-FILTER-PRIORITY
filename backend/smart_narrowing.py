@@ -384,6 +384,15 @@ class SmartNarrowingEngine:
         with self._lock:
             self._cache.pop(profile_id, None)
 
+    def get_settled_closes_map(self, profile_id: str, parquet_path: Path) -> Dict[str, float]:
+        """Return `{date_str: close_price}` for all valid settled rows in O(N) memory scan."""
+        idx_ds = self._get_indexed(profile_id, parquet_path)
+        out: Dict[str, float] = {}
+        for d_str, cl in zip(idx_ds.settled_dates, idx_ds.settled_closes):
+            if cl is not None and not math.isnan(cl) and not math.isinf(cl) and cl > 0:
+                out[d_str] = round(float(cl), 2)
+        return out
+
     @staticmethod
     def _decode_pool_stats(idx_ds: _IndexedDataset, pool_mask: int) -> Tuple[int, int, float, float, float, List[int]]:
         """Extract exact up_count, down_count, avg_up, avg_down, sum_chg, and daily positions from bitmask."""

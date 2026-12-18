@@ -14,6 +14,8 @@ interface Props {
     symbol: string;
     spreadsheet_url: string;
     sheet_tab: string;
+    kalshi_daily_series?: string;
+    kalshi_weekly_series?: string;
     auto_sync: boolean;
   }) => Promise<void>;
   onDeleteProfile: (id: string) => Promise<void>;
@@ -33,6 +35,8 @@ export const ProfileSettingsModal: React.FC<Props> = ({
   const [symbol, setSymbol] = useState('');
   const [sheetUrl, setSheetUrl] = useState('');
   const [sheetTab, setSheetTab] = useState('');
+  const [kalshiDailySeries, setKalshiDailySeries] = useState('KXGOLDD');
+  const [kalshiWeeklySeries, setKalshiWeeklySeries] = useState('KXGOLDW');
   const [autoSync, setAutoSync] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
@@ -48,6 +52,8 @@ export const ProfileSettingsModal: React.FC<Props> = ({
         symbol: symbol.trim() || name.trim().split(' ')[0].toUpperCase(),
         spreadsheet_url: sheetUrl.trim(),
         sheet_tab: sheetTab.trim(),
+        kalshi_daily_series: kalshiDailySeries.trim().toUpperCase() || undefined,
+        kalshi_weekly_series: kalshiWeeklySeries.trim().toUpperCase() || undefined,
         auto_sync: autoSync,
       });
       setName('');
@@ -113,7 +119,7 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                   }`}
                 >
                   <div className="space-y-0.5 min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-bold text-slate-800 ltr-num">{p.name}</span>
                       <span
                         className={`text-[10px] px-1.5 py-0.5 rounded ltr-num ${
@@ -123,6 +129,9 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                         }`}
                       >
                         {p.has_parquet ? 'Parquet Ready' : 'Needs Sync / XLSX'}
+                      </span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 font-mono font-bold ltr-num">
+                        Kalshi: {p.kalshi_daily_series || 'KXGOLDD'} / {p.kalshi_weekly_series || 'KXGOLDW'}
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-500 ltr-num truncate max-w-md">
@@ -198,6 +207,22 @@ export const ProfileSettingsModal: React.FC<Props> = ({
               placeholder="Sheet Tab Name (مثلاً GOLD_TAB3_MERGED_2012_2027)"
               className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-blue-500"
             />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input
+                type="text"
+                value={kalshiDailySeries}
+                onChange={(e) => setKalshiDailySeries(e.target.value)}
+                placeholder="سری روزانه کالشی (مثلاً KXGOLDD یا KXBTCD)"
+                className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+              <input
+                type="text"
+                value={kalshiWeeklySeries}
+                onChange={(e) => setKalshiWeeklySeries(e.target.value)}
+                placeholder="سری هفتگی کالشی (مثلاً KXGOLDW یا KXBTC)"
+                className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+            </div>
             <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
               <input
                 type="checkbox"

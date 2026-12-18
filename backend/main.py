@@ -26,6 +26,7 @@ from .safe_json import SafeJSONResponse
 from .schema import COLUMNS_94, CORE_3X3_COLUMNS, DRAWER_TITLES, GROUP_TITLES, KEY_GRID_COLUMNS
 from .smart_narrowing import SmartNarrowingEngine
 from .storage import StorageManager
+from .kalshi_client import KalshiTradingManager
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
@@ -168,6 +169,8 @@ class ProfileCreateRequest(BaseModel):
     spreadsheet_url: str
     sheet_tab: str
     gid: Optional[str] = None
+    kalshi_daily_series: Optional[str] = None
+    kalshi_weekly_series: Optional[str] = None
     auto_sync: bool = False
 
 
@@ -194,10 +197,65 @@ class FormulaReorderRequest(BaseModel):
     ordered_ids: List[str]
 
 
+class KalshiConfigRequest(BaseModel):
+    api_key_id: Optional[str] = None
+    private_key_pem: Optional[str] = None
+    env: Optional[str] = None
+    paper_bankroll_usd: Optional[float] = None
+    max_order_usd: Optional[float] = None
+    max_daily_exposure_usd: Optional[float] = None
+    test_connection: bool = True
+
+
+class KalshiOrderRequest(BaseModel):
+    mode: str = "dry_run"  # 'dry_run' | 'live'
+    ticker: str
+    side: str = "YES"  # 'YES' | 'NO'
+    action: str = "buy"  # 'buy' | 'sell'
+    count: int = 1
+    price_cents: int
+    time_in_force: str = "good_till_canceled"
+    confirm_live: bool = False
+    auto_tp_cents: Optional[int] = None
+    target_date: Optional[str] = None
+    strike_type: Optional[str] = None
+    floor_strike: Optional[float] = None
+    cap_strike: Optional[float] = None
+    fair_cents: Optional[float] = None
+    predicted_dir: Optional[str] = None
+    total_twins: Optional[int] = None
+    win_twins: Optional[int] = None
+
+
+class KalshiBarbellLegModel(BaseModel):
+    role: Optional[str] = None
+    ticker: str
+    side: str = "YES"
+    count: int
+    price_cents: int
+    time_in_force: str = "good_till_canceled"
+    auto_tp_cents: Optional[int] = None
+    strike_type: Optional[str] = None
+    floor_strike: Optional[float] = None
+    cap_strike: Optional[float] = None
+    fair_cents: Optional[float] = None
+    total_twins: Optional[int] = None
+    win_twins: Optional[int] = None
+
+
+class KalshiBarbellRequest(BaseModel):
+    mode: str = "dry_run"
+    legs: List[KalshiBarbellLegModel]
+    confirm_live: bool = False
+    target_date: Optional[str] = None
+    predicted_dir: Optional[str] = None
+
+
 def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     storage = StorageManager(data_dir=data_dir)
     engine = DuckDBEngine()
     smart_engine = SmartNarrowingEngine()
+    kalshi_manager = KalshiTradingManager(data_dir=storage.data_dir)
 
     app = FastAPI(
         title="GOLD-FILTER-PRIORITY",
@@ -208,6 +266,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     app.state.storage = storage
     app.state.engine = engine
     app.state.smart_engine = smart_engine
+    app.state.kalshi_manager = kalshi_manager
 
     app.add_middleware(
         CORSMiddleware,
@@ -302,6 +361,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 profile_id=payload.profile_id,
                 symbol=payload.symbol,
                 gid=payload.gid,
+                kalshi_daily_series=payload.kalshi_daily_series,
+                kalshi_weekly_series=payload.kalshi_weekly_series,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -787,6 +848,243 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid optimizer payload: {exc}")
         return api_optimizer_optimize(parsed)
+
+    # ---- Level 2: Official Kalshi Trade API v2 Live Board, Auth, Portfolio & Barbell Execution ----
+    @app.get("/api/kalshi/status")
+    def api_kalshi_status() -> Dict[str, Any]:
+        return {"ok": True, **kalshi_manager.get_public_status()}
+
+    @app.post("/api/kalshi/config")
+    def api_kalshi_save_config(payload: KalshiConfigRequest) -> Dict[str, Any]:
+        try:
+            res = kalshi_manager.save_config_and_test(
+                api_key_id=payload.api_key_id,
+                private_key_pem=payload.private_key_pem,
+                env=payload.env,
+                paper_bankroll_usd=payload.paper_bankroll_usd,
+                max_order_usd=payload.max_order_usd,
+                max_daily_exposure_usd=payload.max_daily_exposure_usd,
+                test_connection=payload.test_connection,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, **res}
+
+    @app.delete("/api/kalshi/config")
+    def api_kalshi_delete_config() -> Dict[str, Any]:
+        status = kalshi_manager.delete_saved_credentials()
+        return {
+            "ok": True,
+            "status": status,
+            "message": "کلید ذخیره‌شده Kalshi API از والیوم سرور پاک شد و سیستم به حالت Dry-Run برگشت.",
+        }
+
+    @app.get("/api/kalshi/portfolio")
+    def api_kalshi_portfolio(
+        profile_id: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        settled_map: Dict[str, float] = {}
+        prefixes = ["KXGOLDD", "KXGOLDW"]
+        try:
+            prof, pq_path = _resolve_active_parquet(profile_id)
+            settled_map = smart_engine.get_settled_closes_map(prof["id"], pq_path)
+            prefixes = [
+                str(prof.get("kalshi_daily_series") or "KXGOLDD"),
+                str(prof.get("kalshi_weekly_series") or "KXGOLDW"),
+            ]
+        except Exception:
+            pass
+        blotter = kalshi_manager.fetch_portfolio_blotter(
+            settled_close_by_date=settled_map,
+            gold_series_prefixes=prefixes,
+        )
+        return {"ok": True, **blotter}
+
+    @app.get("/api/kalshi/markets")
+    def api_kalshi_markets(
+        profile_id: Optional[str] = Query(default=None),
+        target_date: Optional[str] = Query(default=None),
+        event_ticker: Optional[str] = Query(default=None),
+        scaling_mode: str = Query(default="pct"),
+        custom_base_price: Optional[float] = Query(default=None),
+        execution_mode: str = Query(default="dry_run"),
+        source_mode: str = Query(default="auto"),
+        force_refresh: bool = Query(default=False),
+        q: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        extra: Dict[str, Any] = {}
+        if q:
+            try:
+                extra = json.loads(q)
+                if not isinstance(extra, dict):
+                    extra = {}
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid kalshi markets q payload: {exc}")
+
+        eff_profile_id = extra.get("profile_id") or profile_id
+        eff_target_date = extra.get("target_date") or target_date
+        eff_event_ticker = extra.get("event_ticker") or event_ticker
+        eff_scaling = str(extra.get("scaling_mode") or scaling_mode or "pct")
+        eff_base_price = (
+            extra.get("custom_base_price")
+            if extra.get("custom_base_price") is not None
+            else custom_base_price
+        )
+        eff_exec_mode = str(extra.get("execution_mode") or execution_mode or "dry_run")
+        eff_source = str(extra.get("source_mode") or source_mode or "auto").lower()
+        eff_force = bool(extra.get("force_refresh", force_refresh))
+
+        prof, pq_path = _resolve_active_parquet(eff_profile_id)
+        daily_series = str(prof.get("kalshi_daily_series") or "KXGOLDD")
+        weekly_series = str(prof.get("kalshi_weekly_series") or "KXGOLDW")
+
+        # Resolve leak-free Excel twins (`Date < Target`, `N = N_UP + N_DOWN`) for either Manual AutoFilter or Auto Priority Chain
+        if eff_source == "manual":
+            raw_filters = extra.get("filters") or []
+            day_filter_val = str(extra.get("day_filter") or "TARGET_DAY")
+            man_res = smart_engine.query_manual_day(
+                profile_id=prof["id"],
+                parquet_path=pq_path,
+                conn=None,
+                tbl="",
+                target_date=eff_target_date,
+                day_filter=day_filter_val,
+                include_today=False,
+                filters=raw_filters,
+                page=1,
+                page_size=5,
+                custom_base_price=eff_base_price,
+                scaling_mode=eff_scaling,
+            )
+            kalshi_targets = man_res["kalshi_targets"]
+            resolved_date = man_res["target_date"]
+        else:
+            active_chain = storage.load_chains_state()["active_chain"]
+            steps = extra.get("steps") if extra.get("steps") is not None else active_chain["steps"]
+            min_s = (
+                int(extra["min_samples"])
+                if extra.get("min_samples") is not None
+                else int(active_chain.get("min_samples", 5))
+            )
+            max_c = (
+                extra.get("max_cap")
+                if "max_cap" in extra
+                else active_chain.get("max_cap")
+            )
+            ord_m = str(extra.get("order_mode") or active_chain.get("order_mode", "priority"))
+            auto_res = smart_engine.run_auto_for_target(
+                profile_id=prof["id"],
+                parquet_path=pq_path,
+                conn=None,
+                tbl="",
+                target_date=eff_target_date,
+                chain_steps=steps,
+                min_samples=min_s,
+                max_cap=max_c,
+                include_today=False,
+                order_mode=ord_m,
+                custom_base_price=eff_base_price,
+                scaling_mode=eff_scaling,
+            )
+            kalshi_targets = auto_res["kalshi_targets"]
+            resolved_date = auto_res["target_date"]
+
+        live_bal: Optional[float] = None
+        if eff_exec_mode.lower() == "live" and kalshi_manager.get_public_status()["connected"]:
+            try:
+                live_bal = kalshi_manager.fetch_live_balance()["balance_dollars"]
+            except Exception:
+                live_bal = None
+
+        board = kalshi_manager.fetch_and_match_markets(
+            target_date=resolved_date,
+            kalshi_targets=kalshi_targets,
+            daily_series=daily_series,
+            weekly_series=weekly_series,
+            selected_event_ticker=eff_event_ticker,
+            execution_mode=eff_exec_mode,
+            live_balance_usd=live_bal,
+            force_refresh=eff_force,
+        )
+        return {"ok": True, "profile_id": prof["id"], **board}
+
+    @app.get("/api/kalshi/orderbook/{ticker}")
+    def api_kalshi_orderbook(
+        ticker: str,
+        force_refresh: bool = Query(default=False),
+    ) -> Dict[str, Any]:
+        try:
+            ob = kalshi_manager.fetch_orderbook(ticker=ticker, force_refresh=force_refresh)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"خطا در دریافت اردربوک کالشی: {exc}")
+        return {"ok": True, **ob}
+
+    @app.post("/api/kalshi/order")
+    def api_kalshi_place_order(payload: KalshiOrderRequest) -> Dict[str, Any]:
+        try:
+            res = kalshi_manager.place_order(
+                mode=payload.mode,
+                ticker=payload.ticker,
+                side=payload.side,
+                action=payload.action,
+                count=payload.count,
+                price_cents=payload.price_cents,
+                time_in_force=payload.time_in_force,
+                confirm_live=payload.confirm_live,
+                auto_tp_cents=payload.auto_tp_cents,
+                target_date=payload.target_date,
+                strike_type=payload.strike_type,
+                floor_strike=payload.floor_strike,
+                cap_strike=payload.cap_strike,
+                fair_cents=payload.fair_cents,
+                predicted_dir=payload.predicted_dir,
+                total_twins=payload.total_twins,
+                win_twins=payload.win_twins,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        return {"ok": True, **res}
+
+    @app.post("/api/kalshi/barbell")
+    def api_kalshi_place_barbell(payload: KalshiBarbellRequest) -> Dict[str, Any]:
+        try:
+            res = kalshi_manager.place_barbell_orders(
+                mode=payload.mode,
+                legs=[lg.model_dump() for lg in payload.legs],
+                confirm_live=payload.confirm_live,
+                target_date=payload.target_date,
+                predicted_dir=payload.predicted_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        return {"ok": True, **res}
+
+    @app.delete("/api/kalshi/order/{order_id}")
+    def api_kalshi_cancel_order(
+        order_id: str,
+        market_ticker: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        try:
+            res = kalshi_manager.cancel_order(order_id=order_id, market_ticker=market_ticker)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        return {"ok": True, **res}
 
     # ---- Serve Compiled React SPA in Single-Container Production Mode ----
     if FRONTEND_DIST.exists():

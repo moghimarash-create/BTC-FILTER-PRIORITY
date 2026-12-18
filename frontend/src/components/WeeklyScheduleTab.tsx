@@ -496,6 +496,8 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                                     {/* Full Inline Kalshi Barbell Target & Strike Fair-Value Panel */}
                                     <KalshiTargetLadderPanel
                                       kalshi={detail.kalshi_targets}
+                                      profileId={data?.profile_id}
+                                      sourceMode="auto"
                                       scalingMode={scalingMode}
                                       onChangeScalingMode={onChangeScalingMode}
                                       strikeStep={strikeStep}

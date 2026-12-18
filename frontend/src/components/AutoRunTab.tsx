@@ -187,6 +187,8 @@ export const AutoRunTab: React.FC<Props> = ({
       {/* Section 2: Kalshi 17:00 ET Barbell Targets & Empirical Strike Fair-Value Ladder (Placed Directly Above Surviving Excel Rows) */}
       <KalshiTargetLadderPanel
         kalshi={data?.kalshi_targets}
+        profileId={data?.profile_id}
+        sourceMode="auto"
         customBasePrice={customBasePrice}
         onChangeCustomBasePrice={onChangeCustomBasePrice}
         scalingMode={scalingMode}

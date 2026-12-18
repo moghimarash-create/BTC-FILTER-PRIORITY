@@ -1,33 +1,62 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BookOpen,
+  Briefcase,
+  Calculator,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Crosshair,
+  ExternalLink,
+  KeyRound,
+  Radio,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Target,
   TrendingDown,
   TrendingUp,
   XCircle,
+  Zap,
 } from 'lucide-react';
+import { api } from '../api';
 import {
   KalshiBasePriceSource,
+  KalshiBoardTab,
   KalshiEdgeSide,
+  KalshiExecutionMode,
+  KalshiLiveMarketRow,
+  KalshiLiveMarketsResponse,
+  KalshiOrderbookResponse,
+  KalshiPortfolioResponse,
   KalshiScalingMode,
+  KalshiStatusResponse,
   KalshiStrikeRow,
   KalshiTargetLevel,
   KalshiTargetsPayload,
+  ManualFilterInput,
 } from '../types';
 import {
   computeEdgeAndQuarterKelly,
+  computeKalshiFeeAdjustedMetrics,
   recomputeKalshiEmpiricalView,
 } from '../utils/kalshiEngine';
+import { KalshiAccountModal } from './KalshiAccountModal';
+import {
+  BarbellLegDraft,
+  KalshiOrderConfirmModal,
+  OrderModalDraft,
+} from './KalshiOrderConfirmModal';
 import { formatPrice } from './TableBadges';
 
 interface Props {
   kalshi: KalshiTargetsPayload | null | undefined;
+  profileId?: string;
+  sourceMode?: 'auto' | 'manual';
+  manualFilters?: ManualFilterInput[];
+  dayFilter?: string;
   customBasePrice?: number | null;
   onChangeCustomBasePrice?: (next: number | null) => void;
   scalingMode?: KalshiScalingMode;
@@ -38,6 +67,7 @@ interface Props {
   defaultExpanded?: boolean;
   titlePrefix?: string;
   onSelectRefDate?: (date: string) => void;
+  onNotify?: (msg: string, isError?: boolean) => void;
 }
 
 const PRESET_STEPS = [5, 10, 15, 20, 25];
@@ -71,8 +101,17 @@ function formatSignedUsd(delta: number | null | undefined): string {
   })}`;
 }
 
+function formatCentsQuote(val: number | null | undefined): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '—';
+  return `${Math.round(val)}¢`;
+}
+
 export const KalshiTargetLadderPanel: React.FC<Props> = ({
   kalshi,
+  profileId = 'gold',
+  sourceMode = 'auto',
+  manualFilters,
+  dayFilter = 'TARGET_DAY',
   customBasePrice,
   onChangeCustomBasePrice,
   scalingMode: controlledScalingMode,
@@ -83,6 +122,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   defaultExpanded = true,
   titlePrefix,
   onSelectRefDate,
+  onNotify,
 }) => {
   const [expanded, setExpanded] = useState<boolean>(defaultExpanded);
 
@@ -91,8 +131,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   const [localScalingMode, setLocalScalingMode] = useState<KalshiScalingMode>('pct');
   const [localStrikeStep, setLocalStrikeStep] = useState<number>(10);
 
-  const effCustomBase =
-    customBasePrice !== undefined ? customBasePrice : localBaseOverride;
+  const effCustomBase = customBasePrice !== undefined ? customBasePrice : localBaseOverride;
   const setEffCustomBase = onChangeCustomBasePrice || setLocalBaseOverride;
 
   const effScalingMode = controlledScalingMode ?? localScalingMode;
@@ -110,11 +149,171 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     kalshi?.predicted_dir === 'DOWN' ? 'NO' : 'YES'
   );
 
-  // Auto-sync Edge Side default to predicted_dir (YES for UP, NO for DOWN) when target day or signal direction changes
+  // ---- Level 2: Live Kalshi Trade API v2 States ----
+  const [executionMode, setExecutionMode] = useState<KalshiExecutionMode>('dry_run');
+  const [boardTab, setBoardTab] = useState<KalshiBoardTab>('live_board');
+  const [userPickedTab, setUserPickedTab] = useState<boolean>(false);
+  const [selectedEventTicker, setSelectedEventTicker] = useState<string | null>(null);
+  const [autoRefresh15s, setAutoRefresh15s] = useState<boolean>(false);
+  const [showAllLiveStrikes, setShowAllLiveStrikes] = useState<boolean>(false);
+
+  const [kalshiStatus, setKalshiStatus] = useState<KalshiStatusResponse | null>(null);
+  const [portfolio, setPortfolio] = useState<KalshiPortfolioResponse | null>(null);
+  const [liveBoard, setLiveBoard] = useState<KalshiLiveMarketsResponse | null>(null);
+  const [loadingBoard, setLoadingBoard] = useState<boolean>(false);
+  const [panelFeedback, setPanelFeedback] = useState<{ msg: string; isError: boolean } | null>(
+    null
+  );
+
+  const [accountModalOpen, setAccountModalOpen] = useState<boolean>(false);
+  const [orderDraft, setOrderDraft] = useState<OrderModalDraft | null>(null);
+  const [blotterExpanded, setBlotterExpanded] = useState<boolean>(false);
+  const [inlineOrderbookTicker, setInlineOrderbookTicker] = useState<string | null>(null);
+  const [inlineOrderbook, setInlineOrderbook] = useState<KalshiOrderbookResponse | null>(null);
+
+  // Editable Barbell 70/30 overrides
+  const [anchorCountOverride, setAnchorCountOverride] = useState<number | null>(null);
+  const [anchorPriceOverride, setAnchorPriceOverride] = useState<number | null>(null);
+  const [anchorTpCentsOverride, setAnchorTpCentsOverride] = useState<number | null>(null);
+  const [sniperCountOverride, setSniperCountOverride] = useState<number | null>(null);
+  const [sniperPriceOverride, setSniperPriceOverride] = useState<number | null>(null);
+  const [sniperTpCentsOverride, setSniperTpCentsOverride] = useState<number | null>(null);
+  const [barbellAutoTp, setBarbellAutoTp] = useState<boolean>(true);
+
+  const emitFeedback = useCallback(
+    (msg: string, isError = false) => {
+      setPanelFeedback({ msg, isError });
+      if (onNotify) onNotify(msg, isError);
+      setTimeout(() => {
+        setPanelFeedback((prev) => (prev?.msg === msg ? null : prev));
+      }, 6000);
+    },
+    [onNotify]
+  );
+
+  // Reset selected event & user tab preference when target_date changes
   useEffect(() => {
     if (!kalshi) return;
     setEdgeSide(kalshi.predicted_dir === 'DOWN' ? 'NO' : 'YES');
+    setSelectedEventTicker(null);
+    setUserPickedTab(false);
+    setAnchorCountOverride(null);
+    setAnchorPriceOverride(null);
+    setAnchorTpCentsOverride(null);
+    setSniperCountOverride(null);
+    setSniperPriceOverride(null);
+    setSniperTpCentsOverride(null);
   }, [kalshi?.target_date, kalshi?.predicted_dir]);
+
+  const manualFiltersKey = useMemo(
+    () => (sourceMode === 'manual' ? JSON.stringify(manualFilters || []) : ''),
+    [sourceMode, manualFilters]
+  );
+
+  const refreshStatusAndPortfolio = useCallback(async () => {
+    try {
+      const [st, pf] = await Promise.all([
+        api.getKalshiStatus(),
+        api.getKalshiPortfolio(profileId),
+      ]);
+      setKalshiStatus(st);
+      setPortfolio(pf);
+      if (!st.connected) {
+        setExecutionMode('dry_run');
+      }
+    } catch {
+      // Soft ignore on initial mount
+    }
+  }, [profileId]);
+
+  const refreshLiveMarkets = useCallback(
+    async (force = false) => {
+      if (!kalshi?.target_date) return;
+      setLoadingBoard(true);
+      try {
+        const res = await api.getKalshiMarkets({
+          profile_id: profileId,
+          target_date: kalshi.target_date,
+          event_ticker: selectedEventTicker,
+          scaling_mode: effScalingMode,
+          custom_base_price: effCustomBase,
+          execution_mode: executionMode,
+          source_mode: sourceMode,
+          filters: sourceMode === 'manual' ? manualFilters : undefined,
+          day_filter: sourceMode === 'manual' ? dayFilter : undefined,
+          force_refresh: force,
+        });
+        setLiveBoard(res);
+        // Auto-select tab when user hasn't manually switched tabs for this target_date
+        if (!userPickedTab) {
+          if (
+            res.market_board_status === 'open_matched' ||
+            res.market_board_status === 'open_selected' ||
+            res.market_board_status === 'settled_matched' ||
+            res.market_board_status === 'settled_selected'
+          ) {
+            setBoardTab('live_board');
+          } else {
+            setBoardTab('simulator');
+          }
+        }
+      } catch (err: unknown) {
+        if (force) {
+          emitFeedback(
+            err instanceof Error ? err.message : 'خطا در بروزرسانی تابلوی زنده کالشی',
+            true
+          );
+        }
+      } finally {
+        setLoadingBoard(false);
+      }
+    },
+    [
+      kalshi?.target_date,
+      profileId,
+      selectedEventTicker,
+      effScalingMode,
+      effCustomBase,
+      executionMode,
+      sourceMode,
+      manualFilters,
+      dayFilter,
+      userPickedTab,
+      emitFeedback,
+    ]
+  );
+
+  useEffect(() => {
+    if (!expanded) return;
+    refreshStatusAndPortfolio();
+  }, [expanded, refreshStatusAndPortfolio]);
+
+  useEffect(() => {
+    if (!expanded || !kalshi?.target_date) return;
+    refreshLiveMarkets(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    expanded,
+    kalshi?.target_date,
+    profileId,
+    selectedEventTicker,
+    effScalingMode,
+    effCustomBase,
+    executionMode,
+    sourceMode,
+    manualFiltersKey,
+    dayFilter,
+  ]);
+
+  // Optional 15-second live auto-refresh timer
+  useEffect(() => {
+    if (!expanded || !autoRefresh15s) return;
+    const timer = window.setInterval(() => {
+      refreshLiveMarkets(true);
+      refreshStatusAndPortfolio();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [expanded, autoRefresh15s, refreshLiveMarkets, refreshStatusAndPortfolio]);
 
   const parsedCustomStrike = useMemo(() => {
     const n = Number(customStrikeInput);
@@ -137,6 +336,35 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
       setP0Draft(String(view.base_price));
     }
   }, [view?.base_price, kalshi?.target_date]);
+
+  // Filter live Kalshi strikes to focused liquid/near-target band unless "show all" is toggled
+  const visibleLiveMarkets = useMemo(() => {
+    const mkts = liveBoard?.markets || [];
+    if (showAllLiveStrikes || mkts.length <= 16) return mkts;
+    const p0 = view?.base_price || liveBoard?.implied_spot_price || 0;
+    const tp3Price = view?.tp3?.price || p0;
+    const bandRadius = Math.max(85, Math.abs(tp3Price - p0) * 1.45);
+    const filtered = mkts.filter((m) => {
+      if (m.tags.length > 0) return true;
+      if (
+        m.ticker === liveBoard?.barbell_recommendation?.safe_anchor?.ticker ||
+        m.ticker === liveBoard?.barbell_recommendation?.sniper_leg?.ticker
+      ) {
+        return true;
+      }
+      if (p0 > 0 && Math.abs(m.sort_strike - p0) <= bandRadius) return true;
+      if (
+        m.yes_bid_cents !== null &&
+        m.yes_ask_cents !== null &&
+        m.yes_bid_cents >= 2 &&
+        m.yes_ask_cents <= 98
+      ) {
+        return true;
+      }
+      return false;
+    });
+    return filtered.length >= 6 ? filtered : mkts;
+  }, [liveBoard, showAllLiveStrikes, view]);
 
   if (!kalshi || !view) return null;
 
@@ -168,11 +396,166 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     setP0Draft(String(view.default_base_price));
   };
 
+  const handleSyncP0FromImpliedKalshi = () => {
+    if (!liveBoard?.implied_spot_price) return;
+    setEffCustomBase(liveBoard.implied_spot_price);
+    setP0Draft(String(liveBoard.implied_spot_price));
+    emitFeedback(
+      `قیمت پایه P₀ از قیمت ضمنی تابلوی زنده کالشی ($${formatPrice(liveBoard.implied_spot_price)}) همگام‌سازی شد.`
+    );
+  };
+
   const handleCustomStepChange = (raw: string) => {
     setCustomStepDraft(raw);
     const n = Number(raw);
     if (Number.isFinite(n) && n > 0) {
       setEffStrikeStep(n);
+    }
+  };
+
+  const handleToggleInlineOrderbook = async (ticker: string) => {
+    if (inlineOrderbookTicker === ticker) {
+      setInlineOrderbookTicker(null);
+      setInlineOrderbook(null);
+      return;
+    }
+    setInlineOrderbookTicker(ticker);
+    setInlineOrderbook(null);
+    try {
+      const ob = await api.getKalshiOrderbook(ticker, true);
+      setInlineOrderbook(ob);
+    } catch (err: unknown) {
+      emitFeedback(err instanceof Error ? err.message : 'خطا در دریافت اردربوک', true);
+    }
+  };
+
+  const handleOpenSingleOrderModal = (
+    mkt: KalshiLiveMarketRow,
+    side: 'YES' | 'NO',
+    action: 'buy' | 'sell' = 'buy'
+  ) => {
+    const rawAsk = side === 'YES' ? mkt.yes_ask_cents : mkt.no_ask_cents;
+    const priceCents =
+      rawAsk !== null && rawAsk >= 1 && rawAsk <= 99 ? Math.round(rawAsk) : 50;
+    const fairCents = side === 'YES' ? mkt.fair_yes_cents : mkt.fair_no_cents;
+    const met = side === 'YES' ? mkt.yes_metrics : mkt.no_metrics;
+    const recContracts = Math.max(1, met.recommended_contracts || 1);
+    const suggestedTp = Math.min(99, Math.max(priceCents + 1, Math.round(fairCents)));
+
+    setOrderDraft({
+      kind: 'single',
+      ticker: mkt.ticker,
+      strikeDisplay: mkt.strike_display,
+      side,
+      action,
+      count: recContracts,
+      priceCents,
+      fairCents,
+      enableAutoTp: action === 'buy' && fairCents > priceCents + 1,
+      autoTpCents: suggestedTp,
+      targetDate: kalshi.target_date,
+      predictedDir: kalshi.predicted_dir,
+      strikeType: mkt.strike_type,
+      floorStrike: mkt.floor_strike,
+      capStrike: mkt.cap_strike,
+      totalTwins: mkt.total_twins,
+      winTwins: side === 'YES' ? mkt.yes_win_count : mkt.no_win_count,
+    });
+  };
+
+  const handleOpenPositionTpModal = (
+    ticker: string,
+    side: 'YES' | 'NO',
+    contracts: number
+  ) => {
+    const matchedMkt = liveBoard?.markets?.find((m) => m.ticker === ticker);
+    const fairC = matchedMkt
+      ? side === 'YES'
+        ? matchedMkt.fair_yes_cents
+        : matchedMkt.fair_no_cents
+      : 70;
+    const tpDefault = Math.min(99, Math.max(5, Math.round(fairC)));
+    setOrderDraft({
+      kind: 'single',
+      ticker,
+      strikeDisplay: matchedMkt?.strike_display || ticker,
+      side,
+      action: 'sell',
+      count: Math.max(1, contracts),
+      priceCents: tpDefault,
+      fairCents: fairC,
+      enableAutoTp: false,
+      autoTpCents: tpDefault,
+      targetDate: kalshi.target_date,
+      predictedDir: kalshi.predicted_dir,
+    });
+  };
+
+  const handleExecuteBarbellClick = () => {
+    const bb = liveBoard?.barbell_recommendation;
+    if (!bb?.available) return;
+    const legs: BarbellLegDraft[] = [];
+    if (bb.safe_anchor) {
+      const p = anchorPriceOverride ?? bb.safe_anchor.price_cents;
+      const c = anchorCountOverride ?? bb.safe_anchor.contracts;
+      const tp = anchorTpCentsOverride ?? bb.safe_anchor.auto_tp_cents;
+      legs.push({
+        role: bb.safe_anchor.role,
+        roleLabel: bb.safe_anchor.role_label,
+        ticker: bb.safe_anchor.ticker,
+        strikeDisplay: bb.safe_anchor.strike_display,
+        side: bb.safe_anchor.side,
+        count: Math.max(1, c),
+        priceCents: Math.min(99, Math.max(1, p)),
+        fairCents: bb.safe_anchor.fair_cents,
+        enableAutoTp: barbellAutoTp,
+        autoTpCents: Math.min(99, Math.max(p + 1, tp)),
+        strikeType: bb.safe_anchor.strike_type,
+        floorStrike: bb.safe_anchor.floor_strike,
+        capStrike: bb.safe_anchor.cap_strike,
+        totalTwins: bb.safe_anchor.total_twins,
+        winTwins: bb.safe_anchor.win_twins,
+      });
+    }
+    if (bb.sniper_leg) {
+      const p = sniperPriceOverride ?? bb.sniper_leg.price_cents;
+      const c = sniperCountOverride ?? bb.sniper_leg.contracts;
+      const tp = sniperTpCentsOverride ?? bb.sniper_leg.auto_tp_cents;
+      legs.push({
+        role: bb.sniper_leg.role,
+        roleLabel: bb.sniper_leg.role_label,
+        ticker: bb.sniper_leg.ticker,
+        strikeDisplay: bb.sniper_leg.strike_display,
+        side: bb.sniper_leg.side,
+        count: Math.max(1, c),
+        priceCents: Math.min(99, Math.max(1, p)),
+        fairCents: bb.sniper_leg.fair_cents,
+        enableAutoTp: barbellAutoTp,
+        autoTpCents: Math.min(99, Math.max(p + 1, tp)),
+        strikeType: bb.sniper_leg.strike_type,
+        floorStrike: bb.sniper_leg.floor_strike,
+        capStrike: bb.sniper_leg.cap_strike,
+        totalTwins: bb.sniper_leg.total_twins,
+        winTwins: bb.sniper_leg.win_twins,
+      });
+    }
+    if (legs.length === 0) return;
+    setOrderDraft({
+      kind: 'barbell',
+      targetDate: kalshi.target_date,
+      predictedDir: kalshi.predicted_dir,
+      legs,
+    });
+  };
+
+  const handleCancelOrder = async (orderId: string, marketTicker?: string) => {
+    try {
+      const res = await api.cancelKalshiOrder(orderId, marketTicker);
+      emitFeedback(res.message);
+      refreshStatusAndPortfolio();
+      refreshLiveMarkets(false);
+    } catch (err: unknown) {
+      emitFeedback(err instanceof Error ? err.message : 'خطا در لغو سفارش', true);
     }
   };
 
@@ -204,7 +587,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     );
   };
 
-  const renderStrikeRow = (row: KalshiStrikeRow, isCustomRow = false) => {
+  const renderSimulatorStrikeRow = (row: KalshiStrikeRow, isCustomRow = false) => {
     const key = isCustomRow ? 'custom' : String(row.strike);
     const rawMkt = isCustomRow ? customMarketCents : marketPricesByStrike[key] || '';
     const fairForSelectedSide = edgeSide === 'YES' ? row.fair_yes_cents : row.fair_no_cents;
@@ -230,7 +613,6 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
 
     return (
       <tr key={key} className={`transition-colors ${rowBg}`}>
-        {/* 1. Strike Level K */}
         <td className="px-2.5 py-2 whitespace-nowrap">
           <div className="flex items-center gap-1.5 flex-wrap">
             {isCustomRow ? (
@@ -290,7 +672,6 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
           </div>
         </td>
 
-        {/* 2. Twins Crossing Count (x / N) */}
         <td className="px-2.5 py-2 text-center whitespace-nowrap">
           <div dir="ltr" className="inline-flex items-center gap-1.5 font-mono text-xs">
             <span className="font-extrabold text-slate-900">
@@ -302,7 +683,6 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
           </div>
         </td>
 
-        {/* 3. Fair Value YES Above K (¢ / %) */}
         <td className="px-2.5 py-2 text-center whitespace-nowrap">
           <div
             dir="ltr"
@@ -315,14 +695,16 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
             <span>{row.fair_yes_cents.toFixed(1)}¢</span>
             <span className="text-[10px] text-emerald-700/80">({row.prob_above.toFixed(1)}%)</span>
             {isSettled && row.actual_settled_above === true && (
-              <span className="text-[10px] text-emerald-700 font-extrabold" title="در تسویه واقعی ۱۷:۰۰ بالای K بسته شد">
+              <span
+                className="text-[10px] text-emerald-700 font-extrabold"
+                title="در تسویه واقعی ۱۷:۰۰ بالای K بسته شد"
+              >
                 ✓
               </span>
             )}
           </div>
         </td>
 
-        {/* 4. Fair Value NO Below K (¢ / %) */}
         <td className="px-2.5 py-2 text-center whitespace-nowrap">
           <div
             dir="ltr"
@@ -335,16 +717,21 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
             <span>{row.fair_no_cents.toFixed(1)}¢</span>
             <span className="text-[10px] text-rose-700/80">({row.prob_below.toFixed(1)}%)</span>
             {isSettled && row.actual_settled_above === false && (
-              <span className="text-[10px] text-rose-700 font-extrabold" title="در تسویه واقعی ۱۷:۰۰ زیر K بسته شد">
+              <span
+                className="text-[10px] text-rose-700 font-extrabold"
+                title="در تسویه واقعی ۱۷:۰۰ زیر K بسته شد"
+              >
                 ✓
               </span>
             )}
           </div>
         </td>
 
-        {/* 5. Range / Bracket [K, K + Step) (¢ / %) */}
         <td className="px-2.5 py-2 text-center whitespace-nowrap">
-          <div dir="ltr" className="font-mono text-[11px] text-slate-700 flex items-center justify-center gap-1">
+          <div
+            dir="ltr"
+            className="font-mono text-[11px] text-slate-700 flex items-center justify-center gap-1"
+          >
             <span className="text-[10px] text-slate-400">
               [{row.strike}, {row.bracket_upper})
             </span>
@@ -360,7 +747,6 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
           </div>
         </td>
 
-        {/* 6. Optional Kalshi Market Price Input (¢) */}
         <td className="px-2.5 py-2 text-center whitespace-nowrap">
           <div dir="ltr" className="inline-flex items-center gap-1">
             <input
@@ -382,7 +768,6 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
           </div>
         </td>
 
-        {/* 7. Live Edge (¢) & Quarter-Kelly (%) */}
         <td className="px-2.5 py-2 text-center whitespace-nowrap">
           {edgeCalc.valid && edgeCalc.edgeCents !== null && edgeCalc.quarterKellyPct !== null ? (
             edgeCalc.isPositiveEv ? (
@@ -413,6 +798,13 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     );
   };
 
+  const dailySeriesLabel = liveBoard?.daily_series || 'KXGOLDD';
+  const weeklySeriesLabel = liveBoard?.weekly_series || 'KXGOLDW';
+  const bbRec = liveBoard?.barbell_recommendation;
+  const openPaperCount = portfolio?.paper_summary?.open_trades_count ?? 0;
+  const openLivePositionsCount = portfolio?.positions?.length ?? 0;
+  const restingLiveOrdersCount = portfolio?.resting_orders?.length ?? 0;
+
   return (
     <section
       data-testid="kalshi-target-ladder-panel"
@@ -428,10 +820,8 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
         <div className="flex flex-wrap items-center gap-2">
           <Target className="h-4 w-4 text-amber-600 shrink-0" />
           <h3 className="text-xs sm:text-sm font-extrabold text-slate-900">
-            {titlePrefix
-              ? `${titlePrefix} · `
-              : ''}
-            تارگت پرایس ۳ پله‌ای باربل و نردبان ارزش منصفانه استرایک ۱۷:۰۰ کالشی (17:00 ET)
+            {titlePrefix ? `${titlePrefix} · ` : ''}
+            تارگت پرایس ۳ پله‌ای باربل و تابلوی زنده استرایک ۱۷:۰۰ کالشی (Kalshi Trade API v2)
           </h3>
 
           <span
@@ -454,7 +844,6 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
             </span>
           </span>
 
-          {/* Quick Inline Summary Pills (Always Visible Even When Collapsed!) */}
           {view.tp2 && (
             <div
               dir="ltr"
@@ -473,7 +862,9 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
           {isSettled && (
             <span className="rounded bg-slate-100 border border-slate-300 px-2 py-0.5 text-[11px] font-bold text-slate-800 inline-flex items-center gap-1">
               <span>تسویه واقعی ۱۷:۰۰:</span>
-              <span className="ltr-num font-extrabold">${formatPrice(kalshi.actual_close_price)}</span>
+              <span className="ltr-num font-extrabold">
+                ${formatPrice(kalshi.actual_close_price)}
+              </span>
             </span>
           )}
           {collapsible && (
@@ -482,7 +873,11 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
               className="h-7 px-2.5 rounded-md border border-slate-300 bg-white text-[11px] font-bold text-slate-700 inline-flex items-center gap-1"
             >
               <span>{expanded ? 'بستن پنل کالشی' : 'بازکردن تارگت و استرایک کالشی'}</span>
-              {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              {expanded ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
             </button>
           )}
         </div>
@@ -490,9 +885,186 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
 
       {expanded && (
         <div className="p-3.5 space-y-3.5">
-          {/* 1. Top Control Bar: Base Price P0 + Source Badge | Scaling Mode Switch | Strike Step Buttons | Edge Side Switch */}
+          {/* 0. Kalshi Live Header Bar (Status, 15s Auto-Refresh, Account Modal, Wallet/Paper Balance & DRY-RUN / LIVE Safety Switch) */}
+          <div
+            data-testid="kalshi-live-header-bar"
+            className="rounded-xl border border-slate-300 bg-gradient-to-l from-slate-900 via-slate-800 to-slate-900 text-white p-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+          >
+            {/* Left/Right Group 1: Live Board Badge + Refresh + Account Modal Button */}
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-bold text-[11px] border ${
+                  liveBoard?.market_board_status === 'offline'
+                    ? 'bg-amber-950/80 border-amber-500/60 text-amber-200'
+                    : 'bg-emerald-950/80 border-emerald-500/60 text-emerald-200'
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    liveBoard?.market_board_status === 'offline'
+                      ? 'bg-amber-400'
+                      : 'bg-emerald-400 animate-pulse'
+                  }`}
+                />
+                <span>
+                  {liveBoard?.market_board_status === 'offline'
+                    ? 'تابلوی کالشی آفلاین (شبیه‌ساز فعال)'
+                    : `تابلوی زنده کالشی متصل (${dailySeriesLabel} / ${weeklySeriesLabel})`}
+                </span>
+              </span>
+
+              <button
+                type="button"
+                onClick={() => {
+                  refreshLiveMarkets(true);
+                  refreshStatusAndPortfolio();
+                }}
+                disabled={loadingBoard}
+                data-testid="kalshi-live-refresh-btn"
+                className="h-7 px-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 border border-slate-600 text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${loadingBoard ? 'animate-spin' : ''}`} />
+                <span>رفرش زنده</span>
+              </button>
+
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none px-1.5">
+                <input
+                  type="checkbox"
+                  checked={autoRefresh15s}
+                  onChange={(e) => setAutoRefresh15s(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <span>۱۵ثانیه خودکار</span>
+              </label>
+
+              <button
+                type="button"
+                onClick={() => setAccountModalOpen(true)}
+                data-testid="kalshi-open-account-modal-btn"
+                className="h-7 px-2.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-extrabold inline-flex items-center gap-1 shadow-2xs"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>
+                  تنظیمات حساب Kalshi API
+                  {kalshiStatus?.connected ? ` (${kalshiStatus.key_type})` : ''}
+                </span>
+              </button>
+            </div>
+
+            {/* Group 2: Live Balance / Paper Bankroll Telemetry */}
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              {kalshiStatus?.connected && portfolio?.balance ? (
+                <div className="inline-flex flex-wrap items-center gap-2 rounded-lg bg-slate-800/90 border border-slate-600 px-2.5 py-1">
+                  <span>
+                    موجودی نقد:{' '}
+                    <b className="font-mono text-emerald-300 ltr-num">
+                      ${portfolio.balance.balance_dollars.toFixed(2)}
+                    </b>
+                  </span>
+                  <span className="text-slate-600">|</span>
+                  <span>
+                    ارزش پورتفو:{' '}
+                    <b className="font-mono text-amber-300 ltr-num">
+                      ${portfolio.balance.portfolio_value_dollars.toFixed(2)}
+                    </b>
+                  </span>
+                  <span className="text-slate-600">|</span>
+                  <span>
+                    پوزیشن باز طلا:{' '}
+                    <b className="font-mono text-sky-300 ltr-num">{portfolio.gold_positions_count}</b>
+                  </span>
+                </div>
+              ) : (
+                <div className="inline-flex flex-wrap items-center gap-2 rounded-lg bg-slate-800/90 border border-slate-600 px-2.5 py-1">
+                  <span>
+                    موجودی کاغذی Dry-Run:{' '}
+                    <b className="font-mono text-emerald-300 ltr-num">
+                      $
+                      {(
+                        portfolio?.paper_summary?.available_cash_usd ??
+                        kalshiStatus?.paper_available_usd ??
+                        1000
+                      ).toFixed(2)}
+                    </b>
+                  </span>
+                  {openPaperCount > 0 && (
+                    <>
+                      <span className="text-slate-600">|</span>
+                      <span>
+                        پوزیشن کاغذی باز:{' '}
+                        <b className="font-mono text-amber-300 ltr-num">{openPaperCount}</b>
+                      </span>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* Group 3: Execution Safety Mode Switch (DRY-RUN vs LIVE) */}
+              <div
+                data-testid="kalshi-execution-mode-switch"
+                className="inline-flex rounded-lg bg-slate-950 border border-slate-700 p-0.5"
+              >
+                <button
+                  type="button"
+                  data-testid="kalshi-mode-dryrun-btn"
+                  onClick={() => setExecutionMode('dry_run')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-extrabold inline-flex items-center gap-1 transition ${
+                    executionMode === 'dry_run'
+                      ? 'bg-emerald-600 text-white shadow-2xs'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <span>DRY-RUN (کاغذی امن)</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="kalshi-mode-live-btn"
+                  disabled={!kalshiStatus?.connected}
+                  onClick={() => {
+                    if (kalshiStatus?.connected) setExecutionMode('live');
+                  }}
+                  title={
+                    kalshiStatus?.connected
+                      ? 'ارسال سفارش واقعی به حساب متصل کالشی (با پنجره تایید)'
+                      : 'برای فعال‌سازی حالت LIVE ابتدا کلید Kalshi API را در تنظیمات حساب متصل کنید'
+                  }
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-extrabold inline-flex items-center gap-1 transition ${
+                    executionMode === 'live'
+                      ? 'bg-rose-600 text-white shadow-2xs'
+                      : kalshiStatus?.connected
+                      ? 'text-amber-300 hover:text-white'
+                      : 'text-slate-600 cursor-not-allowed'
+                  }`}
+                >
+                  <Zap className="h-3.5 w-3.5" />
+                  <span>LIVE (واقعی)</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {panelFeedback && (
+            <div
+              className={`rounded-lg px-3 py-2 text-xs font-bold border flex items-center justify-between ${
+                panelFeedback.isError
+                  ? 'bg-rose-50 border-rose-300 text-rose-900'
+                  : 'bg-emerald-50 border-emerald-300 text-emerald-900'
+              }`}
+            >
+              <span>{panelFeedback.msg}</span>
+              <button
+                type="button"
+                onClick={() => setPanelFeedback(null)}
+                className="text-slate-400 hover:text-slate-700 px-1"
+              >
+                ×
+              </button>
+            </div>
+          )}
+
+          {/* 1. Top Control Bar: Base Price P0 + Sync from Implied Kalshi + Scaling Mode + Strike Step */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-slate-200 bg-slate-50/90 p-2.5 text-xs">
-            {/* Base Price P0 Quick Edit + Source Indicator */}
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="font-extrabold text-slate-800">قیمت پایه ۱۷:۰۰ (P₀ $):</span>
               <input
@@ -513,6 +1085,22 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                   : ''}
               </span>
 
+              {liveBoard?.implied_spot_price && (
+                <button
+                  type="button"
+                  onClick={handleSyncP0FromImpliedKalshi}
+                  data-testid="kalshi-sync-implied-p0-btn"
+                  className="h-7 px-2 rounded-md border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-[11px] font-bold text-emerald-900 inline-flex items-center gap-1"
+                  title={`پر کردن قیمت پایه P₀ از قیمت ضمنی تابلوی زنده کالشی (${liveBoard.implied_spot_event || ''})`}
+                >
+                  <Radio className="h-3 w-3 text-emerald-600" />
+                  <span>
+                    P₀ ضمنی کالشی:{' '}
+                    <b className="font-mono ltr-num">${formatPrice(liveBoard.implied_spot_price)}</b>
+                  </span>
+                </button>
+              )}
+
               {view.base_price_source === 'user_override' && (
                 <button
                   type="button"
@@ -527,7 +1115,6 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
               )}
             </div>
 
-            {/* Two-State Scaling Mode Toggle: Return_Pct (Recommended) vs Raw Dollar Price_Change */}
             <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 text-[11px]">
               <button
                 type="button"
@@ -555,9 +1142,8 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
               </button>
             </div>
 
-            {/* Strike Step Quick Buttons ($5, $10, $15, $20, $25 + Custom Step Input) */}
             <div className="flex flex-wrap items-center gap-1">
-              <span className="text-[11px] font-bold text-slate-600 ml-1">گام استرایک:</span>
+              <span className="text-[11px] font-bold text-slate-600 ml-1">گام شبیه‌ساز:</span>
               {PRESET_STEPS.map((st) => (
                 <button
                   key={st}
@@ -592,7 +1178,11 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
           {/* 2. Row of 4 Empirical Barbell Summary Cards */}
           {kalshi.total_twins === 0 || !view.tp1 || !view.tp2 || !view.tp3 ? (
             <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-900 font-semibold">
-              برای ترکیب فیلتر فعلی هیچ ردیف تسویه‌شده‌ای با شرط <span dir="ltr" className="font-mono">Date &lt; {kalshi.target_date}</span> در دیتابیس یافت نشد.
+              برای ترکیب فیلتر فعلی هیچ ردیف تسویه‌شده‌ای با شرط{' '}
+              <span dir="ltr" className="font-mono">
+                Date &lt; {kalshi.target_date}
+              </span>{' '}
+              در دیتابیس یافت نشد.
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
@@ -641,7 +1231,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* Card 2: TP2 · Primary 17:00 Median Settlement (P50 — Highlighted Primary Card) */}
+              {/* Card 2: TP2 · Primary 17:00 Median Settlement (P50) */}
               <div
                 data-testid="kalshi-card-tp2"
                 className={`rounded-xl border-2 p-3 flex flex-col justify-between gap-2 shadow-xs ${
@@ -744,7 +1334,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* Card 4: Adverse Bound (Opposing Twins P50 or Pure Subset Floor) */}
+              {/* Card 4: Adverse Bound */}
               {view.adverse_bound && (
                 <div
                   data-testid="kalshi-card-adverse"
@@ -759,7 +1349,9 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                       <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1">
                         <ShieldAlert
                           className={`h-3.5 w-3.5 ${
-                            view.adverse_bound.is_pure_fallback ? 'text-emerald-700' : 'text-rose-600'
+                            view.adverse_bound.is_pure_fallback
+                              ? 'text-emerald-700'
+                              : 'text-rose-600'
                           }`}
                         />
                         <span>مرز خلاف‌جهت (Adverse)</span>
@@ -782,14 +1374,16 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                         view.adverse_bound.delta >= 0 ? 'text-emerald-700' : 'text-rose-700'
                       }`}
                     >
-                      {formatSignedPct(view.adverse_bound.pct)} ({formatSignedUsd(view.adverse_bound.delta)})
+                      {formatSignedPct(view.adverse_bound.pct)} (
+                      {formatSignedUsd(view.adverse_bound.delta)})
                     </span>
                   </div>
 
                   <div className="pt-1.5 border-t border-slate-200/80 flex items-center justify-between text-[10px] text-slate-700">
                     <span>مرجع اکسل:</span>
                     <span dir="ltr" className="font-mono font-bold">
-                      {view.adverse_bound.ref_date} ({formatSignedPct(view.adverse_bound.ref_return_pct)} /{' '}
+                      {view.adverse_bound.ref_date} (
+                      {formatSignedPct(view.adverse_bound.ref_return_pct)} /{' '}
                       {formatSignedUsd(view.adverse_bound.ref_price_change)})
                     </span>
                   </div>
@@ -798,119 +1392,1052 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
             </div>
           )}
 
-          {/* 3. Interactive 17:00 ET Strike Fair-Value Ladder Table */}
+          {/* 3. Strike Source 2-Tab Switcher: Live Kalshi Board vs Excel Simulator Ladder */}
           {kalshi.total_twins > 0 && (
-            <div className="rounded-xl border border-slate-200 overflow-hidden">
-              {/* Table Top Toolbar: Unbiased Denominator Note + Edge Side Switch + Custom Strike Input */}
-              <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-extrabold text-slate-800">
-                    جدول نردبان استرایک ۱۷:۰۰ کالشی (17:00 ET Strike Fair-Value Ladder)
-                  </span>
-                  <span
-                    dir="ltr"
-                    className="rounded bg-white border border-slate-300 px-2 py-0.5 font-mono text-[10px] font-bold text-slate-700"
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                <div className="inline-flex rounded-xl border border-slate-300 bg-slate-100 p-0.5 text-xs">
+                  <button
+                    type="button"
+                    data-testid="kalshi-tab-live-board"
+                    onClick={() => {
+                      setUserPickedTab(true);
+                      setBoardTab('live_board');
+                    }}
+                    className={`px-3 py-1.5 rounded-lg font-extrabold inline-flex items-center gap-1.5 transition ${
+                      boardTab === 'live_board'
+                        ? 'bg-slate-900 text-amber-300 shadow-xs'
+                        : 'text-slate-700 hover:text-slate-950'
+                    }`}
                   >
-                    N = {kalshi.total_twins} ({kalshi.up_twins} UP + {kalshi.down_twins} DOWN)
-                  </span>
+                    <Radio className="h-3.5 w-3.5" />
+                    <span>
+                      تابلوی زنده کالشی ({dailySeriesLabel} روزانه ۱۷:۰۰ | {weeklySeriesLabel} هفتگی)
+                    </span>
+                    {liveBoard?.markets && liveBoard.markets.length > 0 && (
+                      <span className="rounded bg-amber-400/20 text-amber-300 px-1.5 py-0.2 font-mono text-[10px] ltr-num">
+                        {liveBoard.markets.length}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="kalshi-tab-simulator"
+                    onClick={() => {
+                      setUserPickedTab(true);
+                      setBoardTab('simulator');
+                    }}
+                    className={`px-3 py-1.5 rounded-lg font-extrabold inline-flex items-center gap-1.5 transition ${
+                      boardTab === 'simulator'
+                        ? 'bg-slate-900 text-amber-300 shadow-xs'
+                        : 'text-slate-700 hover:text-slate-950'
+                    }`}
+                  >
+                    <Calculator className="h-3.5 w-3.5" />
+                    <span>نردبان شبیه‌ساز اکسل ($5/$10/$25)</span>
+                  </button>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  {/* Edge Side Switch: YES (Above K) vs NO (Below K) */}
-                  <div className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white p-0.5 text-[11px]">
-                    <span className="px-1.5 text-slate-600 font-bold">سمت محاسبه Edge:</span>
-                    <button
-                      type="button"
-                      data-testid="kalshi-edge-side-yes"
-                      onClick={() => setEdgeSide('YES')}
-                      className={`px-2 py-0.5 rounded font-extrabold transition ${
-                        edgeSide === 'YES'
-                          ? 'bg-emerald-600 text-white'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      قرارداد YES (≥ K)
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="kalshi-edge-side-no"
-                      onClick={() => setEdgeSide('NO')}
-                      className={`px-2 py-0.5 rounded font-extrabold transition ${
-                        edgeSide === 'NO'
-                          ? 'bg-rose-600 text-white'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      قرارداد NO (&lt; K)
-                    </button>
-                  </div>
-
-                  {/* Quick Custom Strike Tester */}
-                  <div className="inline-flex items-center gap-1 rounded-lg border border-sky-300 bg-sky-50/70 px-2 py-0.5">
-                    <span className="text-[11px] font-bold text-sky-900">تست استرایک دلخواه:</span>
-                    <input
-                      dir="ltr"
-                      type="number"
-                      step="any"
-                      min={0.01}
-                      value={customStrikeInput}
-                      onChange={(e) => setCustomStrikeInput(e.target.value)}
-                      placeholder={`مثلاً ${view.k_center}`}
-                      data-testid="kalshi-custom-strike-input"
-                      className="h-6 w-24 rounded border border-sky-300 bg-white px-1.5 font-mono text-[11px] font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-sky-600"
-                    />
-                    {customStrikeInput && (
+                {/* Quick 1-Click Open Kalshi Event Switcher Pills */}
+                {liveBoard?.open_events && liveBoard.open_events.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="text-slate-500 font-bold">رویدادهای باز امروز کالشی:</span>
+                    {liveBoard.open_events.map((ev) => {
+                      const isCurrent =
+                        liveBoard.active_event?.event_ticker === ev.event_ticker;
+                      return (
+                        <button
+                          key={ev.event_ticker}
+                          type="button"
+                          data-testid={`kalshi-open-event-btn-${ev.event_ticker}`}
+                          onClick={() => {
+                            setSelectedEventTicker(ev.event_ticker);
+                            setUserPickedTab(true);
+                            setBoardTab('live_board');
+                          }}
+                          className={`px-2.5 py-1 rounded-lg border font-mono text-[11px] font-extrabold inline-flex items-center gap-1 transition ${
+                            isCurrent
+                              ? 'bg-emerald-600 text-white border-emerald-700 shadow-2xs'
+                              : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border-emerald-300'
+                          }`}
+                        >
+                          <span className="ltr-num">{ev.event_ticker}</span>
+                          {ev.settlement_date && (
+                            <span className="text-[10px] opacity-85 ltr-num">
+                              ({ev.settlement_date})
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                    {selectedEventTicker && (
                       <button
                         type="button"
-                        onClick={() => {
-                          setCustomStrikeInput('');
-                          setCustomMarketCents('');
-                        }}
-                        className="text-slate-400 hover:text-rose-600 font-bold px-1"
-                        title="پاک‌کردن استرایک دلخواه"
+                        onClick={() => setSelectedEventTicker(null)}
+                        className="px-2 py-1 rounded border border-slate-300 bg-white text-[10px] font-bold text-slate-600 hover:bg-slate-50"
                       >
-                        ×
+                        تطبیق خودکار روز هدف
                       </button>
                     )}
                   </div>
-                </div>
+                )}
               </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs text-right border-collapse" dir="rtl">
-                  <thead className="bg-slate-100 border-b border-slate-200 text-slate-700 text-[11px] font-extrabold">
-                    <tr>
-                      <th className="px-2.5 py-2 text-right">سطح استرایک (K)</th>
-                      <th className="px-2.5 py-2 text-center">
-                        عبور همزادها ({edgeSide === 'YES' ? '≥ K' : '< K'} از N)
-                      </th>
-                      <th className="px-2.5 py-2 text-center text-emerald-800">
-                        ارزش منصفانه YES بالای K (¢ / %)
-                      </th>
-                      <th className="px-2.5 py-2 text-center text-rose-800">
-                        ارزش منصفانه NO زیر K (¢ / %)
-                      </th>
-                      <th className="px-2.5 py-2 text-center">
-                        داخل براکت [K , K+{view.strike_step}) (¢ / %)
-                      </th>
-                      <th className="px-2.5 py-2 text-center">
-                        قیمت بازار کالشی ({edgeSide} ¢)
-                      </th>
-                      <th className="px-2.5 py-2 text-center">
-                        برتری Edge (¢) و ۱/۴ کلی (Quarter-Kelly %)
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {view.custom_strike_eval && renderStrikeRow(view.custom_strike_eval, true)}
-                    {view.strike_ladder.map((stRow) => renderStrikeRow(stRow, false))}
-                  </tbody>
-                </table>
-              </div>
+              {/* TAB 1: LIVE KALSHI MARKET BOARD + BARBELL 70/30 EXECUTION CARD */}
+              {boardTab === 'live_board' && (
+                <div data-testid="kalshi-live-board-view" className="space-y-3">
+                  {/* Event Status Banner */}
+                  {liveBoard?.market_board_message && (
+                    <div
+                      className={`rounded-xl border px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                        liveBoard.active_event?.is_open
+                          ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                          : 'bg-amber-50/80 border-amber-200 text-amber-950'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold">{liveBoard.market_board_message}</span>
+                        {liveBoard.active_event && (
+                          <a
+                            href={liveBoard.active_event.kalshi_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 rounded bg-white border border-slate-300 px-2 py-0.5 font-mono text-[11px] font-extrabold text-sky-800 hover:underline ltr-num"
+                          >
+                            <span>{liveBoard.active_event.event_ticker}</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                      </div>
+
+                      {!liveBoard.active_event?.is_open && (
+                        <div className="flex items-center gap-1.5">
+                          {liveBoard.open_events?.[0] && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedEventTicker(liveBoard.open_events[0].event_ticker)
+                              }
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]"
+                            >
+                              سوییچ به تابلوی باز امروز ({liveBoard.open_events[0].event_ticker})
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setUserPickedTab(true);
+                              setBoardTab('simulator');
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-slate-800 font-bold text-[11px]"
+                          >
+                            مشاهده نردبان شبیه‌ساز اکسل
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Barbell 70/30 One-Click Execution Card */}
+                  {bbRec?.available && (bbRec.safe_anchor || bbRec.sniper_leg) && (
+                    <div
+                      data-testid="kalshi-barbell-execution-card"
+                      className="rounded-xl border-2 border-amber-400 bg-gradient-to-l from-amber-50/90 via-white to-emerald-50/50 p-3 space-y-2.5 shadow-2xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Sparkles className="h-4 w-4 text-amber-600" />
+                          <span className="text-xs font-extrabold text-slate-950">
+                            پیشنهاد خودکار سبد باربل ۷۰/۳۰ از تابلوی زنده کالشی (هم‌جهت با سیگنال{' '}
+                            <span className="font-mono">{kalshi.predicted_dir}</span> ➔ خرید{' '}
+                            <span className="font-mono">{bbRec.side}</span> با{' '}
+                            <span className="font-mono">Net Edge &gt; 0</span>)
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <label className="inline-flex items-center gap-1.5 font-bold text-amber-950 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={barbellAutoTp}
+                              onChange={(e) => setBarbellAutoTp(e.target.checked)}
+                              className="accent-amber-600"
+                            />
+                            <span>ثبت خودکار فروش در ارزش منصفانه (Auto-TP)</span>
+                          </label>
+
+                          <button
+                            type="button"
+                            onClick={handleExecuteBarbellClick}
+                            data-testid="kalshi-execute-barbell-btn"
+                            className={`px-3 py-1.5 rounded-lg font-extrabold text-white inline-flex items-center gap-1.5 shadow-xs ${
+                              executionMode === 'live'
+                                ? 'bg-rose-600 hover:bg-rose-700'
+                                : 'bg-slate-900 hover:bg-slate-800 text-amber-300'
+                            }`}
+                          >
+                            <Zap className="h-3.5 w-3.5" />
+                            <span>
+                              {executionMode === 'live'
+                                ? 'بررسی و اجرای یکجای باربل (LIVE)'
+                                : 'اجرای یکجای باربل ۷۰/۳۰ (Dry-Run)'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 text-xs">
+                        {[
+                          {
+                            leg: bbRec.safe_anchor,
+                            cntOv: anchorCountOverride,
+                            setCntOv: setAnchorCountOverride,
+                            prcOv: anchorPriceOverride,
+                            setPrcOv: setAnchorPriceOverride,
+                            tpOv: anchorTpCentsOverride,
+                            setTpOv: setAnchorTpCentsOverride,
+                            borderCls: 'border-teal-300 bg-teal-50/50',
+                          },
+                          {
+                            leg: bbRec.sniper_leg,
+                            cntOv: sniperCountOverride,
+                            setCntOv: setSniperCountOverride,
+                            prcOv: sniperPriceOverride,
+                            setPrcOv: setSniperPriceOverride,
+                            tpOv: sniperTpCentsOverride,
+                            setTpOv: setSniperTpCentsOverride,
+                            borderCls: 'border-indigo-300 bg-indigo-50/50',
+                          },
+                        ]
+                          .filter((item) => item.leg !== null)
+                          .map((item) => {
+                            const lg = item.leg!;
+                            const effCnt = item.cntOv ?? lg.contracts;
+                            const effPrc = item.prcOv ?? lg.price_cents;
+                            const effTp = item.tpOv ?? lg.auto_tp_cents;
+                            const liveMet = computeKalshiFeeAdjustedMetrics({
+                              fairCents: lg.fair_cents,
+                              priceCents: effPrc,
+                              contracts: effCnt,
+                            });
+                            return (
+                              <div
+                                key={lg.ticker}
+                                className={`rounded-xl border p-2.5 space-y-2 ${item.borderCls}`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-extrabold text-slate-900">
+                                    {lg.role_label}
+                                  </span>
+                                  <span className="font-mono font-bold text-[11px] bg-white border border-slate-300 rounded px-2 py-0.5 ltr-num">
+                                    {lg.ticker} ({lg.strike_display})
+                                  </span>
+                                </div>
+
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-slate-600">تعداد:</span>
+                                    <input
+                                      dir="ltr"
+                                      type="number"
+                                      min={1}
+                                      value={effCnt}
+                                      onChange={(e) =>
+                                        item.setCntOv(Math.max(1, Math.floor(Number(e.target.value) || 1)))
+                                      }
+                                      className="h-6 w-16 rounded border border-slate-300 bg-white px-1.5 font-mono font-bold text-center"
+                                    />
+                                    <span className="text-slate-600">قیمت ¢:</span>
+                                    <input
+                                      dir="ltr"
+                                      type="number"
+                                      min={1}
+                                      max={99}
+                                      value={effPrc}
+                                      onChange={(e) =>
+                                        item.setPrcOv(
+                                          Math.min(99, Math.max(1, Math.round(Number(e.target.value) || 1)))
+                                        )
+                                      }
+                                      className="h-6 w-14 rounded border border-slate-300 bg-white px-1 font-mono font-bold text-center"
+                                    />
+                                    {barbellAutoTp && (
+                                      <>
+                                        <span className="text-amber-800 font-bold">TP ¢:</span>
+                                        <input
+                                          dir="ltr"
+                                          type="number"
+                                          min={effPrc + 1}
+                                          max={99}
+                                          value={effTp}
+                                          onChange={(e) =>
+                                            item.setTpOv(
+                                              Math.min(
+                                                99,
+                                                Math.max(effPrc + 1, Math.round(Number(e.target.value) || effPrc + 1))
+                                              )
+                                            )
+                                          }
+                                          className="h-6 w-14 rounded border border-amber-400 bg-white px-1 font-mono font-bold text-center"
+                                        />
+                                      </>
+                                    )}
+                                  </div>
+
+                                  <div className="font-mono ltr-num text-[11px] font-bold text-slate-800">
+                                    Fair:{lg.fair_cents.toFixed(0)}¢ ({lg.win_twins}/{lg.total_twins}) ·
+                                    Net:{liveMet.netEdgeCents >= 0 ? '+' : ''}
+                                    {liveMet.netEdgeCents.toFixed(1)}¢ · Cost:$
+                                    {liveMet.totalCostDollars.toFixed(2)} (Fee:$
+                                    {liveMet.activeFeeDollars.toFixed(2)})
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Live Kalshi Strikes Table */}
+                  {liveBoard?.markets && liveBoard.markets.length > 0 && (
+                    <div className="rounded-xl border border-slate-200 overflow-hidden">
+                      <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-extrabold text-slate-800">
+                            استرایک‌های واقعی کالشی · تطبیق مستقیم با{' '}
+                            <span className="font-mono ltr-num">N={kalshi.total_twins}</span> همزاد اکسل
+                          </span>
+                          <span className="text-[11px] text-slate-500">
+                            (مخرج کسر کل بدون تورش:{' '}
+                            <span dir="ltr" className="font-mono ltr-num">
+                              {kalshi.up_twins} UP + {kalshi.down_twins} DOWN
+                            </span>
+                            )
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white p-0.5 text-[11px]">
+                            <span className="px-1.5 text-slate-600 font-bold">سمت نمایش Net Edge:</span>
+                            <button
+                              type="button"
+                              onClick={() => setEdgeSide('YES')}
+                              className={`px-2 py-0.5 rounded font-extrabold ${
+                                edgeSide === 'YES'
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              YES
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEdgeSide('NO')}
+                              className={`px-2 py-0.5 rounded font-extrabold ${
+                                edgeSide === 'NO'
+                                  ? 'bg-rose-600 text-white'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              NO
+                            </button>
+                          </div>
+
+                          {liveBoard.markets.length > visibleLiveMarkets.length ||
+                          showAllLiveStrikes ? (
+                            <button
+                              type="button"
+                              onClick={() => setShowAllLiveStrikes((v) => !v)}
+                              className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-bold text-slate-700"
+                            >
+                              {showAllLiveStrikes
+                                ? 'فقط استرایک‌های نزدیک قیمت / نقدشونده'
+                                : `نمایش همه استرایک‌ها (${liveBoard.markets.length})`}
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs text-right border-collapse" dir="rtl">
+                          <thead className="bg-slate-100 border-b border-slate-200 text-slate-700 text-[11px] font-extrabold">
+                            <tr>
+                              <th className="px-2.5 py-2 text-right">تیکر رسمی و استرایک کالشی</th>
+                              <th className="px-2 py-2 text-center text-emerald-800">
+                                YES Bid / Ask
+                              </th>
+                              <th className="px-2 py-2 text-center text-rose-800">NO Bid / Ask</th>
+                              <th className="px-2 py-2 text-center">حجم</th>
+                              <th className="px-2.5 py-2 text-center">
+                                ارزش منصفانه اکسل ({edgeSide} · x/N)
+                              </th>
+                              <th className="px-2.5 py-2 text-center">
+                                کارمزد و Net Edge ({edgeSide})
+                              </th>
+                              <th className="px-2.5 py-2 text-center">
+                                <span dir="ltr" className="ltr-num">
+                                  ¼Kelly %
+                                </span>{' '}
+                                (قرارداد پیشنهادی)
+                              </th>
+                              <th className="px-2.5 py-2 text-center">ثبت سریع سفارش</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {visibleLiveMarkets.map((mkt) => {
+                              const sideMet =
+                                edgeSide === 'YES' ? mkt.yes_metrics : mkt.no_metrics;
+                              const fairSideCents =
+                                edgeSide === 'YES' ? mkt.fair_yes_cents : mkt.fair_no_cents;
+                              const winSideCnt =
+                                edgeSide === 'YES' ? mkt.yes_win_count : mkt.no_win_count;
+                              const isAnchor =
+                                bbRec?.safe_anchor?.ticker === mkt.ticker;
+                              const isSniper =
+                                bbRec?.sniper_leg?.ticker === mkt.ticker;
+                              const posNet = sideMet.is_positive_net_edge;
+
+                              return (
+                                <React.Fragment key={mkt.ticker}>
+                                  <tr
+                                    className={`transition-colors ${
+                                      isAnchor || isSniper
+                                        ? 'bg-amber-50/80 hover:bg-amber-100/60'
+                                        : posNet
+                                        ? 'bg-emerald-50/60 hover:bg-emerald-100/50'
+                                        : 'bg-white hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    {/* 1. Official Ticker & Strike + Link + Book Depth Button */}
+                                    <td className="px-2.5 py-2 whitespace-nowrap">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span className="font-mono font-extrabold text-slate-950 ltr-num">
+                                          {mkt.strike_display}
+                                        </span>
+                                        <a
+                                          href={mkt.kalshi_url}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          title="مشاهده مستقیم در سایت Kalshi.com"
+                                          className="inline-flex items-center gap-0.5 font-mono text-[10px] text-sky-700 hover:underline ltr-num"
+                                        >
+                                          <span>{mkt.ticker}</span>
+                                          <ExternalLink className="h-2.5 w-2.5" />
+                                        </a>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleToggleInlineOrderbook(mkt.ticker)}
+                                          className="px-1.5 py-0.2 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[10px] font-bold text-slate-600 inline-flex items-center gap-0.5"
+                                          title="مشاهده عمق لحظه‌ای اردربوک"
+                                        >
+                                          <BookOpen className="h-2.5 w-2.5" />
+                                          <span>بوک</span>
+                                        </button>
+                                        {isAnchor && (
+                                          <span className="rounded bg-teal-600 text-white px-1.5 py-0.2 text-[9px] font-extrabold">
+                                            ★ باربل ۷۰٪
+                                          </span>
+                                        )}
+                                        {isSniper && (
+                                          <span className="rounded bg-indigo-600 text-white px-1.5 py-0.2 text-[9px] font-extrabold">
+                                            🎯 اسنایپر ۳۰٪
+                                          </span>
+                                        )}
+                                        {mkt.tags.map((tg) => (
+                                          <span
+                                            key={tg}
+                                            className="rounded bg-amber-200 text-amber-950 px-1 py-0.2 font-mono text-[9px] font-extrabold"
+                                          >
+                                            ≈{tg}
+                                          </span>
+                                        ))}
+                                        {!mkt.is_tradable && mkt.result && (
+                                          <span className="rounded bg-slate-200 text-slate-800 px-1.5 py-0.2 font-mono text-[9px] font-extrabold uppercase">
+                                            Settled: {mkt.result}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </td>
+
+                                    {/* 2. YES Bid / Ask */}
+                                    <td className="px-2 py-2 text-center whitespace-nowrap font-mono ltr-num">
+                                      <span className="text-slate-500">
+                                        {formatCentsQuote(mkt.yes_bid_cents)}
+                                      </span>
+                                      <span className="text-slate-300 mx-0.5">/</span>
+                                      <span className="font-extrabold text-emerald-800">
+                                        {formatCentsQuote(mkt.yes_ask_cents)}
+                                      </span>
+                                    </td>
+
+                                    {/* 3. NO Bid / Ask */}
+                                    <td className="px-2 py-2 text-center whitespace-nowrap font-mono ltr-num">
+                                      <span className="text-slate-500">
+                                        {formatCentsQuote(mkt.no_bid_cents)}
+                                      </span>
+                                      <span className="text-slate-300 mx-0.5">/</span>
+                                      <span className="font-extrabold text-rose-800">
+                                        {formatCentsQuote(mkt.no_ask_cents)}
+                                      </span>
+                                    </td>
+
+                                    {/* 4. Volume */}
+                                    <td className="px-2 py-2 text-center whitespace-nowrap font-mono text-[11px] text-slate-600 ltr-num">
+                                      {Math.round(mkt.volume).toLocaleString()}
+                                    </td>
+
+                                    {/* 5. Excel Twins Fair Value */}
+                                    <td className="px-2.5 py-2 text-center whitespace-nowrap font-mono ltr-num">
+                                      <span className="font-extrabold text-slate-950">
+                                        {fairSideCents.toFixed(1)}¢
+                                      </span>{' '}
+                                      <span className="text-[10px] text-slate-500">
+                                        ({winSideCnt}/{mkt.total_twins})
+                                      </span>
+                                    </td>
+
+                                    {/* 6. Kalshi Fee & Net Edge */}
+                                    <td className="px-2.5 py-2 text-center whitespace-nowrap font-mono ltr-num">
+                                      {sideMet.valid_price && sideMet.net_edge_cents !== null ? (
+                                        <span
+                                          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-extrabold ${
+                                            posNet
+                                              ? 'bg-emerald-600 text-white'
+                                              : 'bg-slate-100 text-slate-600 border border-slate-200'
+                                          }`}
+                                        >
+                                          <span>
+                                            {sideMet.net_edge_cents >= 0 ? '+' : ''}
+                                            {sideMet.net_edge_cents.toFixed(1)}¢
+                                          </span>
+                                          <span className="text-[9px] opacity-80">
+                                            (Fee:{sideMet.fee_per_contract_cents.toFixed(1)}¢)
+                                          </span>
+                                        </span>
+                                      ) : (
+                                        <span className="text-[10px] text-slate-400">بدون Ask</span>
+                                      )}
+                                    </td>
+
+                                    {/* 7. Quarter-Kelly & Recommended Contracts */}
+                                    <td className="px-2.5 py-2 text-center whitespace-nowrap font-mono ltr-num">
+                                      {posNet ? (
+                                        <div className="inline-flex items-center gap-1 text-[11px] font-extrabold text-emerald-900">
+                                          <span>{sideMet.quarter_kelly_pct.toFixed(1)}%</span>
+                                          {sideMet.recommended_contracts > 0 && (
+                                            <span className="rounded bg-emerald-100 border border-emerald-300 px-1.5 py-0.2 text-[10px]">
+                                              {sideMet.recommended_contracts}× قرارداد
+                                            </span>
+                                          )}
+                                        </div>
+                                      ) : (
+                                        <span className="text-[10px] text-slate-400">0.0%</span>
+                                      )}
+                                    </td>
+
+                                    {/* 8. Quick Buy YES / Buy NO Action Buttons */}
+                                    <td className="px-2.5 py-2 text-center whitespace-nowrap">
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={!mkt.is_tradable}
+                                          onClick={() => handleOpenSingleOrderModal(mkt, 'YES', 'buy')}
+                                          data-testid={`kalshi-buy-yes-${mkt.ticker}`}
+                                          className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold disabled:opacity-40"
+                                        >
+                                          خرید YES
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={!mkt.is_tradable}
+                                          onClick={() => handleOpenSingleOrderModal(mkt, 'NO', 'buy')}
+                                          data-testid={`kalshi-buy-no-${mkt.ticker}`}
+                                          className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold disabled:opacity-40"
+                                        >
+                                          خرید NO
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+
+                                  {/* Inline Live Orderbook Depth Drawer */}
+                                  {inlineOrderbookTicker === mkt.ticker && (
+                                    <tr className="bg-slate-900 text-slate-100">
+                                      <td colSpan={8} className="px-3 py-2.5">
+                                        {inlineOrderbook ? (
+                                          <div className="flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono ltr-num">
+                                            <span className="font-extrabold text-amber-300">
+                                              Orderbook {inlineOrderbook.ticker}:
+                                            </span>
+                                            <span>
+                                              YES Bids:{' '}
+                                              {inlineOrderbook.yes_bids
+                                                .slice(0, 4)
+                                                .map((l) => `${l.price_cents}¢(${l.count})`)
+                                                .join(' · ') || '—'}
+                                            </span>
+                                            <span>
+                                              YES Asks:{' '}
+                                              {inlineOrderbook.yes_asks
+                                                .slice(0, 4)
+                                                .map((l) => `${l.price_cents}¢(${l.count})`)
+                                                .join(' · ') || '—'}
+                                            </span>
+                                            <span>
+                                              NO Asks:{' '}
+                                              {inlineOrderbook.no_asks
+                                                .slice(0, 4)
+                                                .map((l) => `${l.price_cents}¢(${l.count})`)
+                                                .join(' · ') || '—'}
+                                            </span>
+                                          </div>
+                                        ) : (
+                                          <div className="text-[11px] text-slate-300">
+                                            در حال دریافت عمق لحظه‌ای اردربوک از کالشی...
+                                          </div>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  )}
+                                </React.Fragment>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* TAB 2: EXCEL SIMULATOR STRIKE FAIR-VALUE LADDER */}
+              {boardTab === 'simulator' && (
+                <div
+                  data-testid="kalshi-simulator-view"
+                  className="rounded-xl border border-slate-200 overflow-hidden"
+                >
+                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-extrabold text-slate-800">
+                        جدول نردبان شبیه‌ساز استرایک ۱۷:۰۰ کالشی (17:00 ET Strike Fair-Value Ladder)
+                      </span>
+                      <span
+                        dir="ltr"
+                        className="rounded bg-white border border-slate-300 px-2 py-0.5 font-mono text-[10px] font-bold text-slate-700"
+                      >
+                        N = {kalshi.total_twins} ({kalshi.up_twins} UP + {kalshi.down_twins} DOWN)
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white p-0.5 text-[11px]">
+                        <span className="px-1.5 text-slate-600 font-bold">سمت محاسبه Edge:</span>
+                        <button
+                          type="button"
+                          data-testid="kalshi-edge-side-yes"
+                          onClick={() => setEdgeSide('YES')}
+                          className={`px-2 py-0.5 rounded font-extrabold transition ${
+                            edgeSide === 'YES'
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          قرارداد YES (≥ K)
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="kalshi-edge-side-no"
+                          onClick={() => setEdgeSide('NO')}
+                          className={`px-2 py-0.5 rounded font-extrabold transition ${
+                            edgeSide === 'NO'
+                              ? 'bg-rose-600 text-white'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          قرارداد NO (&lt; K)
+                        </button>
+                      </div>
+
+                      <div className="inline-flex items-center gap-1 rounded-lg border border-sky-300 bg-sky-50/70 px-2 py-0.5">
+                        <span className="text-[11px] font-bold text-sky-900">
+                          تست استرایک دلخواه:
+                        </span>
+                        <input
+                          dir="ltr"
+                          type="number"
+                          step="any"
+                          min={0.01}
+                          value={customStrikeInput}
+                          onChange={(e) => setCustomStrikeInput(e.target.value)}
+                          placeholder={`مثلاً ${view.k_center}`}
+                          data-testid="kalshi-custom-strike-input"
+                          className="h-6 w-24 rounded border border-sky-300 bg-white px-1.5 font-mono text-[11px] font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-sky-600"
+                        />
+                        {customStrikeInput && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCustomStrikeInput('');
+                              setCustomMarketCents('');
+                            }}
+                            className="text-slate-400 hover:text-rose-600 font-bold px-1"
+                            title="پاک‌کردن استرایک دلخواه"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-right border-collapse" dir="rtl">
+                      <thead className="bg-slate-100 border-b border-slate-200 text-slate-700 text-[11px] font-extrabold">
+                        <tr>
+                          <th className="px-2.5 py-2 text-right">سطح استرایک (K)</th>
+                          <th className="px-2.5 py-2 text-center">
+                            عبور همزادها ({edgeSide === 'YES' ? '≥ K' : '< K'} از N)
+                          </th>
+                          <th className="px-2.5 py-2 text-center text-emerald-800">
+                            ارزش منصفانه YES بالای K (¢ / %)
+                          </th>
+                          <th className="px-2.5 py-2 text-center text-rose-800">
+                            ارزش منصفانه NO زیر K (¢ / %)
+                          </th>
+                          <th className="px-2.5 py-2 text-center">
+                            داخل براکت [K , K+{view.strike_step}) (¢ / %)
+                          </th>
+                          <th className="px-2.5 py-2 text-center">
+                            قیمت بازار کالشی ({edgeSide} ¢)
+                          </th>
+                          <th className="px-2.5 py-2 text-center">
+                            برتری Edge (¢) و ۱/۴ کلی (Quarter-Kelly %)
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {view.custom_strike_eval &&
+                          renderSimulatorStrikeRow(view.custom_strike_eval, true)}
+                        {view.strike_ladder.map((stRow) =>
+                          renderSimulatorStrikeRow(stRow, false)
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           )}
+
+          {/* 4. Collapsible Bottom Live & Dry-Run Blotter (Open Positions, Resting Orders & Paper Trades) */}
+          <div
+            data-testid="kalshi-blotter-section"
+            className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden"
+          >
+            <button
+              type="button"
+              data-testid="kalshi-toggle-blotter-btn"
+              onClick={() => setBlotterExpanded((v) => !v)}
+              className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs hover:bg-slate-100/80 transition"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <Briefcase className="h-4 w-4 text-slate-700" />
+                <span className="font-extrabold text-slate-900">
+                  سبد سفارش‌ها، پوزیشن‌های باز و دفتر معاملات کاغذی (Live &amp; Dry-Run Blotter)
+                </span>
+                {kalshiStatus?.connected && (
+                  <>
+                    <span className="rounded bg-sky-100 text-sky-900 border border-sky-300 px-2 py-0.5 text-[10px] font-bold">
+                      پوزیشن باز کالشی: <span className="ltr-num">{openLivePositionsCount}</span>
+                    </span>
+                    <span className="rounded bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 text-[10px] font-bold">
+                      سفارش استراحت‌کننده: <span className="ltr-num">{restingLiveOrdersCount}</span>
+                    </span>
+                  </>
+                )}
+                <span className="rounded bg-emerald-100 text-emerald-900 border border-emerald-300 px-2 py-0.5 text-[10px] font-bold">
+                  معاملات کاغذی Dry-Run:{' '}
+                  <span className="ltr-num">{portfolio?.paper_trades?.length ?? 0}</span>
+                </span>
+              </div>
+
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-600">
+                <span>{blotterExpanded ? 'بستن دفتر معاملات' : 'بازکردن دفتر معاملات'}</span>
+                {blotterExpanded ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
+
+            {blotterExpanded && (
+              <div className="p-3 border-t border-slate-200 bg-white space-y-3 text-xs">
+                {/* 4A. Live Open Positions (When Connected) */}
+                {kalshiStatus?.connected && (
+                  <div className="space-y-1.5">
+                    <div className="font-extrabold text-slate-800">
+                      پوزیشن‌های باز حساب کالشی ({openLivePositionsCount}):
+                    </div>
+                    {openLivePositionsCount === 0 ? (
+                      <div className="text-[11px] text-slate-400">
+                        هیچ پوزیشن تسویه‌نشده‌ای در حساب کالشی یافت نشد.
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto rounded-lg border border-slate-200">
+                        <table className="w-full text-[11px] text-right" dir="rtl">
+                          <thead className="bg-slate-100 font-bold text-slate-700">
+                            <tr>
+                              <th className="px-2.5 py-1.5">تیکر</th>
+                              <th className="px-2 py-1.5 text-center">سمت</th>
+                              <th className="px-2 py-1.5 text-center">تعداد</th>
+                              <th className="px-2 py-1.5 text-center">ریسک ($)</th>
+                              <th className="px-2 py-1.5 text-center">سود تحقق‌یافته ($)</th>
+                              <th className="px-2.5 py-1.5 text-center">عملیات حد سود</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {(portfolio?.positions || []).map((pos) => (
+                              <tr key={pos.ticker}>
+                                <td className="px-2.5 py-1.5 font-mono font-bold ltr-num">
+                                  {pos.ticker}
+                                </td>
+                                <td className="px-2 py-1.5 text-center font-mono font-extrabold">
+                                  {pos.side}
+                                </td>
+                                <td className="px-2 py-1.5 text-center font-mono ltr-num">
+                                  {pos.contracts}
+                                </td>
+                                <td className="px-2 py-1.5 text-center font-mono ltr-num">
+                                  ${pos.market_exposure_dollars.toFixed(2)}
+                                </td>
+                                <td className="px-2 py-1.5 text-center font-mono ltr-num">
+                                  ${pos.realized_pnl_dollars.toFixed(2)}
+                                </td>
+                                <td className="px-2.5 py-1.5 text-center">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleOpenPositionTpModal(
+                                        pos.ticker,
+                                        pos.side,
+                                        pos.contracts
+                                      )
+                                    }
+                                    className="px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-300 font-bold"
+                                  >
+                                    🎯 ثبت حد سود TP
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 4B. Live Resting Orders (When Connected) */}
+                {kalshiStatus?.connected && (
+                  <div className="space-y-1.5">
+                    <div className="font-extrabold text-slate-800">
+                      سفارش‌های باز استراحت‌کننده در کالشی ({restingLiveOrdersCount}):
+                    </div>
+                    {restingLiveOrdersCount === 0 ? (
+                      <div className="text-[11px] text-slate-400">
+                        هیچ سفارش استراحت‌کننده‌ای (Resting) وجود ندارد.
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto rounded-lg border border-slate-200">
+                        <table className="w-full text-[11px] text-right" dir="rtl">
+                          <thead className="bg-slate-100 font-bold text-slate-700">
+                            <tr>
+                              <th className="px-2.5 py-1.5">تیکر</th>
+                              <th className="px-2 py-1.5 text-center">عملیات / سمت</th>
+                              <th className="px-2 py-1.5 text-center">قیمت</th>
+                              <th className="px-2 py-1.5 text-center">باقی‌مانده</th>
+                              <th className="px-2.5 py-1.5 text-center">لغو سفارش</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {(portfolio?.resting_orders || []).map((od) => (
+                              <tr key={od.order_id}>
+                                <td className="px-2.5 py-1.5 font-mono font-bold ltr-num">
+                                  {od.ticker}
+                                </td>
+                                <td className="px-2 py-1.5 text-center font-mono font-bold uppercase">
+                                  {od.action} {od.side}
+                                </td>
+                                <td className="px-2 py-1.5 text-center font-mono ltr-num">
+                                  {formatCentsQuote(od.price_cents)}
+                                </td>
+                                <td className="px-2 py-1.5 text-center font-mono ltr-num">
+                                  {od.remaining_count} / {od.initial_count}
+                                </td>
+                                <td className="px-2.5 py-1.5 text-center">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCancelOrder(od.order_id, od.ticker)}
+                                    className="px-2 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-300 font-bold"
+                                  >
+                                    ✕ لغو سفارش
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 4C. Dry-Run Paper Trades Blotter */}
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-extrabold text-slate-800">
+                      دفتر معاملات کاغذی Dry-Run ({portfolio?.paper_trades?.length ?? 0}):
+                    </span>
+                    {portfolio?.paper_summary && (
+                      <div className="font-mono text-[11px] text-slate-600 ltr-num">
+                        Cash: ${portfolio.paper_summary.available_cash_usd.toFixed(2)} | Open
+                        Exposure: ${portfolio.paper_summary.open_exposure_usd.toFixed(2)} |
+                        Realized PnL:{' '}
+                        <b
+                          className={
+                            portfolio.paper_summary.realized_pnl_usd >= 0
+                              ? 'text-emerald-700'
+                              : 'text-rose-600'
+                          }
+                        >
+                          {portfolio.paper_summary.realized_pnl_usd >= 0 ? '+' : ''}$
+                          {portfolio.paper_summary.realized_pnl_usd.toFixed(2)}
+                        </b>
+                      </div>
+                    )}
+                  </div>
+
+                  {!portfolio?.paper_trades || portfolio.paper_trades.length === 0 ? (
+                    <div className="text-[11px] text-slate-400">
+                      هنوز معامله کاغذی ثبت نشده است. از تابلوی زنده بالا روی «خرید YES / NO» یا «اجرای یکجای باربل» در حالت DRY-RUN کلیک کنید.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto rounded-lg border border-slate-200 max-h-60">
+                      <table className="w-full text-[11px] text-right" dir="rtl">
+                        <thead className="bg-slate-100 font-bold text-slate-700 sticky top-0">
+                          <tr>
+                            <th className="px-2.5 py-1.5">تیکر / تاریخ هدف</th>
+                            <th className="px-2 py-1.5 text-center">سمت</th>
+                            <th className="px-2 py-1.5 text-center">تعداد × قیمت</th>
+                            <th className="px-2 py-1.5 text-center">کارمزد / کل ($)</th>
+                            <th className="px-2 py-1.5 text-center">Auto-TP</th>
+                            <th className="px-2 py-1.5 text-center">وضعیت / سود</th>
+                            <th className="px-2.5 py-1.5 text-center">عملیات</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {portfolio.paper_trades.map((tr) => (
+                            <tr key={tr.order_id} className="hover:bg-slate-50">
+                              <td className="px-2.5 py-1.5 font-mono ltr-num">
+                                <div className="font-bold text-slate-900">{tr.ticker}</div>
+                                <div className="text-[10px] text-slate-500">
+                                  {tr.target_date || '—'}
+                                  {tr.barbell_leg ? ` · ${tr.barbell_leg}` : ''}
+                                </div>
+                              </td>
+                              <td className="px-2 py-1.5 text-center">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded font-mono font-extrabold text-[10px] ${
+                                    tr.side === 'YES'
+                                      ? 'bg-emerald-100 text-emerald-900'
+                                      : 'bg-rose-100 text-rose-900'
+                                  }`}
+                                >
+                                  {tr.side}
+                                </span>
+                              </td>
+                              <td className="px-2 py-1.5 text-center font-mono ltr-num font-bold">
+                                {tr.count}× @ {tr.price_cents}¢
+                              </td>
+                              <td className="px-2 py-1.5 text-center font-mono ltr-num">
+                                ${tr.fee_dollars.toFixed(2)} / <b>${tr.total_cost_usd.toFixed(2)}</b>
+                              </td>
+                              <td className="px-2 py-1.5 text-center font-mono ltr-num">
+                                {tr.auto_tp_cents ? `${tr.auto_tp_cents}¢` : '—'}
+                              </td>
+                              <td className="px-2 py-1.5 text-center font-mono ltr-num">
+                                {tr.status === 'settled' ? (
+                                  <span
+                                    className={`font-extrabold ${
+                                      (tr.pnl_usd || 0) >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                                    }`}
+                                  >
+                                    {tr.outcome} ({(tr.pnl_usd || 0) >= 0 ? '+' : ''}$
+                                    {(tr.pnl_usd || 0).toFixed(2)})
+                                  </span>
+                                ) : tr.status === 'canceled' ? (
+                                  <span className="text-slate-400">لغو شد</span>
+                                ) : (
+                                  <span className="rounded bg-sky-100 text-sky-900 px-1.5 py-0.5 text-[10px] font-bold uppercase">
+                                    {tr.status}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-1.5 text-center">
+                                {(tr.status === 'open' || tr.status === 'resting') && (
+                                  <button
+                                    type="button"
+                                    data-testid={`kalshi-cancel-paper-${tr.order_id}`}
+                                    onClick={() => handleCancelOrder(tr.order_id, tr.ticker)}
+                                    className="px-2 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-300 font-bold text-[10px]"
+                                  >
+                                    ✕ لغو سفارش
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
+
+      {/* Modals */}
+      <KalshiAccountModal
+        isOpen={accountModalOpen}
+        onClose={() => setAccountModalOpen(false)}
+        status={kalshiStatus}
+        onSaved={(nextStatus, msg) => {
+          setKalshiStatus(nextStatus);
+          if (!nextStatus.connected) setExecutionMode('dry_run');
+          emitFeedback(msg);
+          refreshStatusAndPortfolio();
+          refreshLiveMarkets(true);
+        }}
+      />
+
+      <KalshiOrderConfirmModal
+        isOpen={orderDraft !== null}
+        mode={executionMode}
+        maxOrderUsd={kalshiStatus?.max_order_usd ?? 50}
+        draft={orderDraft}
+        onClose={() => setOrderDraft(null)}
+        onExecuted={(msg) => {
+          emitFeedback(msg);
+          setBlotterExpanded(true);
+          refreshStatusAndPortfolio();
+          refreshLiveMarkets(false);
+        }}
+      />
     </section>
   );
 };

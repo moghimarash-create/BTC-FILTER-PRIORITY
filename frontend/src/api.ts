@@ -5,6 +5,13 @@ import {
   ColumnSchemaItem,
   DatasetAudit,
   DatasetProfile,
+  KalshiConfigSaveResponse,
+  KalshiExecutionMode,
+  KalshiLiveMarketsResponse,
+  KalshiOrderbookResponse,
+  KalshiPortfolioResponse,
+  KalshiScalingMode,
+  KalshiStatusResponse,
   ManualDayResponse,
   ManualFilterInput,
   OptimizerResponse,
@@ -65,6 +72,8 @@ export const api = {
     symbol?: string;
     spreadsheet_url: string;
     sheet_tab: string;
+    kalshi_daily_series?: string;
+    kalshi_weekly_series?: string;
     auto_sync?: boolean;
   }): Promise<{
     ok: boolean;
@@ -253,4 +262,144 @@ export const api = {
     a.remove();
     window.URL.revokeObjectURL(url);
   },
+
+  // ---- Level 2: Official Kalshi Trade API v2 Client Methods ----
+  getKalshiStatus(): Promise<{ ok: boolean } & KalshiStatusResponse> {
+    return requestJson('/api/kalshi/status');
+  },
+
+  saveKalshiConfig(payload: {
+    api_key_id?: string;
+    private_key_pem?: string;
+    env?: 'prod' | 'demo';
+    paper_bankroll_usd?: number;
+    max_order_usd?: number;
+    max_daily_exposure_usd?: number;
+    test_connection?: boolean;
+  }): Promise<KalshiConfigSaveResponse> {
+    return requestJson('/api/kalshi/config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteKalshiConfig(): Promise<{
+    ok: boolean;
+    status: KalshiStatusResponse;
+    message: string;
+  }> {
+    return requestJson('/api/kalshi/config', {
+      method: 'DELETE',
+    });
+  },
+
+  getKalshiPortfolio(profile_id?: string): Promise<KalshiPortfolioResponse> {
+    const qs = profile_id ? `?profile_id=${encodeURIComponent(profile_id)}` : '';
+    return requestJson(`/api/kalshi/portfolio${qs}`);
+  },
+
+  getKalshiMarkets(payload: {
+    profile_id?: string;
+    target_date?: string;
+    event_ticker?: string | null;
+    scaling_mode?: KalshiScalingMode;
+    custom_base_price?: number | null;
+    execution_mode?: KalshiExecutionMode;
+    source_mode?: 'auto' | 'manual';
+    filters?: ManualFilterInput[];
+    day_filter?: string;
+    steps?: ChainStep[];
+    min_samples?: number;
+    max_cap?: number | null;
+    order_mode?: string;
+    force_refresh?: boolean;
+  }): Promise<KalshiLiveMarketsResponse> {
+    const encoded = encodeURIComponent(JSON.stringify(payload));
+    return requestJson(`/api/kalshi/markets?q=${encoded}`);
+  },
+
+  getKalshiOrderbook(ticker: string, force_refresh = false): Promise<KalshiOrderbookResponse> {
+    return requestJson(
+      `/api/kalshi/orderbook/${encodeURIComponent(ticker)}?force_refresh=${force_refresh}`
+    );
+  },
+
+  placeKalshiOrder(payload: {
+    mode: KalshiExecutionMode;
+    ticker: string;
+    side: 'YES' | 'NO';
+    action?: 'buy' | 'sell';
+    count: number;
+    price_cents: number;
+    time_in_force?: 'good_till_canceled' | 'immediate_or_cancel' | 'fill_or_kill';
+    confirm_live?: boolean;
+    auto_tp_cents?: number | null;
+    target_date?: string;
+    strike_type?: string | null;
+    floor_strike?: number | null;
+    cap_strike?: number | null;
+    fair_cents?: number | null;
+    predicted_dir?: string | null;
+    total_twins?: number | null;
+    win_twins?: number | null;
+  }): Promise<{
+    ok: boolean;
+    mode: KalshiExecutionMode;
+    live_sent: boolean;
+    order_id?: string;
+    fill_count?: number;
+    remaining_count?: number;
+    message: string;
+  }> {
+    return requestJson('/api/kalshi/order', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  placeKalshiBarbell(payload: {
+    mode: KalshiExecutionMode;
+    legs: Array<{
+      role?: string;
+      ticker: string;
+      side: 'YES' | 'NO';
+      count: number;
+      price_cents: number;
+      time_in_force?: string;
+      auto_tp_cents?: number | null;
+      strike_type?: string | null;
+      floor_strike?: number | null;
+      cap_strike?: number | null;
+      fair_cents?: number | null;
+      total_twins?: number | null;
+      win_twins?: number | null;
+    }>;
+    confirm_live?: boolean;
+    target_date?: string;
+    predicted_dir?: string;
+  }): Promise<{
+    ok: boolean;
+    mode: KalshiExecutionMode;
+    live_sent: boolean;
+    legs_executed: number;
+    message: string;
+  }> {
+    return requestJson('/api/kalshi/barbell', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  cancelKalshiOrder(order_id: string, market_ticker?: string): Promise<{
+    ok: boolean;
+    mode: string;
+    order_id: string;
+    message: string;
+  }> {
+    const qs = market_ticker ? `?market_ticker=${encodeURIComponent(market_ticker)}` : '';
+    return requestJson(`/api/kalshi/order/${encodeURIComponent(order_id)}${qs}`, {
+      method: 'DELETE',
+    });
+  },
 };
+

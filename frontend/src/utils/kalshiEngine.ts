@@ -378,3 +378,100 @@ export function computeEdgeAndQuarterKelly(
     isPositiveEv: edge > 0,
   };
 }
+
+/**
+ * Verbatim Kalshi Taker (0.07) & Maker (0.0175) Fee, Net Edge (¢), and Fee-Adjusted Quarter-Kelly (%) calculator:
+ *   taker_fee_dollars = ceil(0.07 * C * P * (1 - P) * 100) / 100
+ *   maker_fee_dollars = ceil(0.0175 * C * P * (1 - P) * 100) / 100
+ *   gross_edge_cents  = (fair_prob - P) * 100
+ *   effective_cost    = P + (fee_dollars / C)
+ *   net_edge_cents    = (fair_prob - effective_cost) * 100
+ *   quarter_kelly     = 0.25 * (fair_prob - effective_cost) / (1 - effective_cost)  if fair_prob > effective_cost else 0
+ */
+export function computeKalshiFeeAdjustedMetrics(opts: {
+  fairCents: number;
+  priceCents: number;
+  contracts: number;
+  isMaker?: boolean;
+}): {
+  valid: boolean;
+  priceDollars: number;
+  takerFeeDollars: number;
+  makerFeeDollars: number;
+  activeFeeDollars: number;
+  totalCostDollars: number;
+  maxPayoutDollars: number;
+  maxProfitDollars: number;
+  effectiveCost: number;
+  grossEdgeCents: number;
+  netEdgeCents: number;
+  quarterKellyPct: number;
+  isPositiveNetEdge: boolean;
+} {
+  const c = Math.max(1, Math.floor(Number(opts.contracts) || 1));
+  const pCents = Math.round(Number(opts.priceCents) || 0);
+  if (pCents < 1 || pCents > 99) {
+    return {
+      valid: false,
+      priceDollars: 0,
+      takerFeeDollars: 0,
+      makerFeeDollars: 0,
+      activeFeeDollars: 0,
+      totalCostDollars: 0,
+      maxPayoutDollars: c,
+      maxProfitDollars: 0,
+      effectiveCost: 0,
+      grossEdgeCents: 0,
+      netEdgeCents: 0,
+      quarterKellyPct: 0,
+      isPositiveNetEdge: false,
+    };
+  }
+  const p = roundTo(pCents / 100.0, 4);
+  const fp = Math.max(0, Math.min(1, (Number(opts.fairCents) || 0) / 100.0));
+  const takerFee = Math.ceil(0.07 * c * p * (1.0 - p) * 100.0 - 1e-12) / 100.0;
+  const makerFee = Math.ceil(0.0175 * c * p * (1.0 - p) * 100.0 - 1e-12) / 100.0;
+  const activeFee = opts.isMaker ? makerFee : takerFee;
+  const effCost = p + activeFee / c;
+  const grossEdge = (fp - p) * 100.0;
+  const netEdge = (fp - effCost) * 100.0;
+  const qk =
+    fp > effCost && effCost < 1.0 ? 0.25 * ((fp - effCost) / (1.0 - effCost)) : 0.0;
+  const totalCost = roundTo(c * p + activeFee, 2);
+  return {
+    valid: true,
+    priceDollars: p,
+    takerFeeDollars: roundTo(takerFee, 2),
+    makerFeeDollars: roundTo(makerFee, 2),
+    activeFeeDollars: roundTo(activeFee, 2),
+    totalCostDollars: totalCost,
+    maxPayoutDollars: roundTo(c, 2),
+    maxProfitDollars: roundTo(c - totalCost, 2),
+    effectiveCost: roundTo(effCost, 4),
+    grossEdgeCents: roundTo(grossEdge, 2),
+    netEdgeCents: roundTo(netEdge, 2),
+    quarterKellyPct: roundTo(qk * 100.0, 2),
+    isPositiveNetEdge: netEdge > 0 && qk > 0,
+  };
+}
+
+export function previewKalshiV2OrderConversion(opts: {
+  action: 'buy' | 'sell';
+  outcome: 'YES' | 'NO';
+  priceCents: number;
+  count: number;
+}): { side: 'bid' | 'ask'; price: string; count: string } {
+  const p = Math.min(99, Math.max(1, Math.round(opts.priceCents || 50)));
+  const c = Math.max(1, Math.floor(opts.count || 1));
+  if (opts.action === 'buy' && opts.outcome === 'YES') {
+    return { side: 'bid', price: (p / 100.0).toFixed(4), count: String(c) };
+  }
+  if (opts.action === 'buy' && opts.outcome === 'NO') {
+    return { side: 'ask', price: ((100 - p) / 100.0).toFixed(4), count: String(c) };
+  }
+  if (opts.action === 'sell' && opts.outcome === 'YES') {
+    return { side: 'ask', price: (p / 100.0).toFixed(4), count: String(c) };
+  }
+  return { side: 'bid', price: ((100 - p) / 100.0).toFixed(4), count: String(c) };
+}
+

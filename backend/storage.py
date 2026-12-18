@@ -42,6 +42,8 @@ DEFAULT_GOLD_PROFILE: Dict[str, Any] = {
     "spreadsheet_id": "1G83p-Ar9YnrrQmVcXiG_uQxvpM__hFg5CMoyzA44QHU",
     "sheet_tab": "GOLD_TAB3_MERGED_2012_2027",
     "gid": "192258515",
+    "kalshi_daily_series": "KXGOLDD",
+    "kalshi_weekly_series": "KXGOLDW",
     "is_default": True,
     "created_at": "2026-12-17T00:00:00+00:00",
     "last_synced_at": "2026-12-17T05:30:00+00:00",
@@ -276,6 +278,21 @@ class StorageManager:
             active_id = profiles[0]["id"]
         for p in profiles:
             p["has_parquet"] = self.parquet_path(p["id"]).exists()
+            sym_up = str(p.get("symbol") or p.get("id") or "").upper()
+            if "kalshi_daily_series" not in p or p["kalshi_daily_series"] is None:
+                if p.get("id") == "gold" or "XAU" in sym_up or "GOLD" in sym_up:
+                    p["kalshi_daily_series"] = "KXGOLDD"
+                elif "BTC" in sym_up:
+                    p["kalshi_daily_series"] = "KXBTCD"
+                else:
+                    p["kalshi_daily_series"] = "KXGOLDD"
+            if "kalshi_weekly_series" not in p or p["kalshi_weekly_series"] is None:
+                if p.get("id") == "gold" or "XAU" in sym_up or "GOLD" in sym_up:
+                    p["kalshi_weekly_series"] = "KXGOLDW"
+                elif "BTC" in sym_up:
+                    p["kalshi_weekly_series"] = "KXBTC"
+                else:
+                    p["kalshi_weekly_series"] = "KXGOLDW"
         return {"active_profile_id": active_id, "profiles": profiles}
 
     def get_profile(self, profile_id: Optional[str] = None) -> Dict[str, Any]:
@@ -302,6 +319,8 @@ class StorageManager:
         profile_id: Optional[str] = None,
         symbol: Optional[str] = None,
         gid: Optional[str] = None,
+        kalshi_daily_series: Optional[str] = None,
+        kalshi_weekly_series: Optional[str] = None,
     ) -> Dict[str, Any]:
         from .ingestion import parse_spreadsheet_id_and_gid
 
@@ -321,22 +340,32 @@ class StorageManager:
 
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         existing = next((p for p in profiles if p["id"] == slug), None)
+        sym_clean = (symbol or (existing.get("symbol") if existing else None) or slug.upper()).strip()
+        default_daily = "KXBTCD" if "BTC" in sym_clean.upper() else "KXGOLDD"
+        default_weekly = "KXBTC" if "BTC" in sym_clean.upper() else "KXGOLDW"
+
         if existing:
             existing["name"] = name.strip()
-            existing["symbol"] = (symbol or existing.get("symbol") or slug.upper()).strip()
+            existing["symbol"] = sym_clean
             existing["spreadsheet_url"] = spreadsheet_url.strip()
             existing["spreadsheet_id"] = spreadsheet_id
             existing["sheet_tab"] = sheet_tab.strip()
             existing["gid"] = resolved_gid
+            if kalshi_daily_series is not None:
+                existing["kalshi_daily_series"] = kalshi_daily_series.strip().upper() or default_daily
+            if kalshi_weekly_series is not None:
+                existing["kalshi_weekly_series"] = kalshi_weekly_series.strip().upper() or default_weekly
         else:
             existing = {
                 "id": slug,
                 "name": name.strip(),
-                "symbol": (symbol or slug.upper()).strip(),
+                "symbol": sym_clean,
                 "spreadsheet_url": spreadsheet_url.strip(),
                 "spreadsheet_id": spreadsheet_id,
                 "sheet_tab": sheet_tab.strip(),
                 "gid": resolved_gid,
+                "kalshi_daily_series": (kalshi_daily_series or default_daily).strip().upper(),
+                "kalshi_weekly_series": (kalshi_weekly_series or default_weekly).strip().upper(),
                 "is_default": False,
                 "created_at": now_iso,
                 "last_synced_at": None,

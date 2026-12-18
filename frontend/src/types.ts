@@ -22,6 +22,8 @@ export interface DatasetProfile {
   spreadsheet_id: string;
   sheet_tab: string;
   gid?: string | null;
+  kalshi_daily_series?: string;
+  kalshi_weekly_series?: string;
   is_default: boolean;
   has_parquet?: boolean;
   last_synced_at?: string | null;
@@ -542,3 +544,302 @@ export interface OptimizerResponse {
   require_day_first: boolean;
   chains: OptimizedChainCandidate[];
 }
+
+// ---- Level 2: Official Kalshi Trade API v2 Live Board, Account, Portfolio & Execution Types ----
+export type KalshiExecutionMode = 'dry_run' | 'live';
+export type KalshiBoardTab = 'live_board' | 'simulator';
+
+export interface KalshiStatusResponse {
+  ok?: boolean;
+  connected: boolean;
+  public_board_enabled: boolean;
+  env: 'prod' | 'demo';
+  base_url: string;
+  fallback_base_url: string | null;
+  key_type: 'Ed25519' | 'RSA-PSS' | 'none' | 'invalid' | string;
+  masked_key_id: string | null;
+  credential_source: 'volume_file' | 'env' | 'none' | string;
+  key_error: string | null;
+  dry_run: boolean;
+  paper_bankroll_usd: number;
+  paper_available_usd: number;
+  max_order_usd: number;
+  max_daily_exposure_usd: number;
+}
+
+export interface KalshiBalanceSummary {
+  balance_dollars: number;
+  portfolio_value_dollars: number;
+  total_equity_dollars: number;
+  updated_ts?: number | string | null;
+}
+
+export interface KalshiConfigSaveResponse {
+  ok: boolean;
+  status: KalshiStatusResponse;
+  connection_verified: boolean;
+  balance: KalshiBalanceSummary | null;
+  message: string;
+}
+
+export interface KalshiLivePosition {
+  ticker: string;
+  side: 'YES' | 'NO';
+  contracts: number;
+  position_fp: number;
+  market_exposure_dollars: number;
+  realized_pnl_dollars: number;
+  fees_paid_dollars: number;
+  is_gold: boolean;
+  last_updated_ts?: string | null;
+}
+
+export interface KalshiRestingOrder {
+  order_id: string;
+  client_order_id: string;
+  ticker: string;
+  side: 'YES' | 'NO' | string;
+  action: 'buy' | 'sell' | string;
+  book_side: string;
+  price_cents: number | null;
+  yes_price_cents: number | null;
+  no_price_cents: number | null;
+  remaining_count: number;
+  fill_count: number;
+  initial_count: number;
+  status: string;
+  created_time?: string | null;
+}
+
+export interface KalshiPaperSummary {
+  starting_bankroll_usd: number;
+  available_cash_usd: number;
+  open_exposure_usd: number;
+  realized_pnl_usd: number;
+  total_equity_usd: number;
+  open_trades_count: number;
+  settled_trades_count: number;
+}
+
+export interface KalshiPaperTrade {
+  order_id: string;
+  client_order_id: string;
+  mode: 'dry_run';
+  ticker: string;
+  side: 'YES' | 'NO';
+  action: 'buy' | 'sell';
+  count: number;
+  requested_price_cents: number;
+  price_cents: number;
+  fee_dollars: number;
+  total_cost_usd: number;
+  max_payout_usd: number;
+  auto_tp_cents: number | null;
+  time_in_force: string;
+  status: 'open' | 'resting' | 'settled' | 'canceled' | string;
+  outcome: 'WIN' | 'LOSS' | 'PENDING' | string;
+  payout_usd: number | null;
+  pnl_usd: number | null;
+  settled_source?: string | null;
+  target_date?: string | null;
+  predicted_dir?: string | null;
+  strike_type?: string | null;
+  floor_strike?: number | null;
+  cap_strike?: number | null;
+  fair_cents?: number | null;
+  net_edge_cents?: number | null;
+  total_twins?: number | null;
+  win_twins?: number | null;
+  barbell_leg?: string | null;
+  created_at: string;
+}
+
+export interface KalshiPortfolioResponse {
+  ok: boolean;
+  connected: boolean;
+  env: 'prod' | 'demo';
+  live_error: string | null;
+  balance: KalshiBalanceSummary | null;
+  positions: KalshiLivePosition[];
+  gold_positions_count: number;
+  resting_orders: KalshiRestingOrder[];
+  paper_summary: KalshiPaperSummary;
+  paper_trades: KalshiPaperTrade[];
+}
+
+export interface KalshiFeeEdgeMetrics {
+  valid_price: boolean;
+  price_cents: number | null;
+  price_dollars: number | null;
+  fee_dollars: number;
+  maker_fee_dollars: number;
+  active_fee_dollars?: number;
+  fee_per_contract_cents: number;
+  effective_cost: number | null;
+  gross_edge_cents: number | null;
+  net_edge_cents: number | null;
+  full_kelly: number;
+  quarter_kelly: number;
+  quarter_kelly_pct: number;
+  is_positive_net_edge: boolean;
+  recommended_contracts: number;
+  recommended_cost_usd: number;
+  unit_fee_dollars?: number;
+  unit_net_edge_cents?: number | null;
+}
+
+export interface KalshiLiveMarketRow {
+  ticker: string;
+  event_ticker: string;
+  series_ticker: string;
+  title: string;
+  subtitle: string;
+  yes_sub_title: string;
+  no_sub_title: string;
+  status: string;
+  is_tradable: boolean;
+  result: string;
+  expiration_value: string;
+  strike_type: string;
+  floor_strike: number | null;
+  cap_strike: number | null;
+  sort_strike: number;
+  strike_display: string;
+  settlement_date: string | null;
+  settlement_time_et: string | null;
+  close_time: string | null;
+  yes_bid_cents: number | null;
+  yes_ask_cents: number | null;
+  yes_mid_cents: number | null;
+  no_bid_cents: number | null;
+  no_ask_cents: number | null;
+  last_price_cents: number | null;
+  volume: number;
+  volume_24h: number;
+  open_interest: number;
+  kalshi_url: string;
+  total_twins: number;
+  yes_win_count: number;
+  no_win_count: number;
+  fair_yes_prob: number;
+  fair_no_prob: number;
+  fair_yes_cents: number;
+  fair_no_cents: number;
+  yes_metrics: KalshiFeeEdgeMetrics;
+  no_metrics: KalshiFeeEdgeMetrics;
+  signal_side: 'YES' | 'NO';
+  signal_metrics: KalshiFeeEdgeMetrics;
+  tags: string[];
+}
+
+export interface KalshiEventSummary {
+  event_ticker: string;
+  series_ticker: string;
+  title: string;
+  sub_title?: string;
+  settlement_date: string | null;
+  settlement_time_et: string | null;
+  is_open?: boolean;
+  status?: string;
+  matched_target_date?: boolean;
+  markets_count?: number;
+  kalshi_url?: string;
+}
+
+export interface KalshiBarbellLeg {
+  role: 'safe_anchor' | 'sniper' | string;
+  role_label: string;
+  weight_pct: number;
+  ticker: string;
+  event_ticker: string;
+  strike_type?: string;
+  strike_display: string;
+  floor_strike: number | null;
+  cap_strike: number | null;
+  side: 'YES' | 'NO';
+  price_cents: number;
+  fair_cents: number;
+  auto_tp_cents: number;
+  contracts: number;
+  fee_dollars: number;
+  total_cost_usd: number;
+  max_payout_usd: number;
+  max_profit_usd: number;
+  net_edge_cents: number | null;
+  quarter_kelly_pct: number;
+  win_twins: number;
+  total_twins: number;
+}
+
+export interface KalshiBarbellRecommendation {
+  available: boolean;
+  side: 'YES' | 'NO';
+  reason: string | null;
+  safe_anchor: KalshiBarbellLeg | null;
+  sniper_leg: KalshiBarbellLeg | null;
+  total_cost_usd: number;
+  total_fee_usd: number;
+  total_max_payout_usd: number;
+  total_max_profit_usd?: number;
+}
+
+export interface KalshiLiveMarketsResponse {
+  ok: boolean;
+  profile_id: string;
+  target_date: string;
+  daily_series: string;
+  weekly_series: string;
+  market_board_status:
+    | 'open_matched'
+    | 'open_selected'
+    | 'settled_matched'
+    | 'settled_selected'
+    | 'unlisted_pending'
+    | 'offline'
+    | string;
+  market_board_message: string;
+  board_error: string | null;
+  active_event: KalshiEventSummary | null;
+  open_events: KalshiEventSummary[];
+  implied_spot_price: number | null;
+  implied_spot_event: string | null;
+  predicted_dir: 'UP' | 'DOWN';
+  recommended_side: 'YES' | 'NO';
+  scaling_mode: KalshiScalingMode;
+  base_price: number;
+  total_twins: number;
+  up_twins: number;
+  down_twins: number;
+  sizing_context: {
+    mode: KalshiExecutionMode;
+    bankroll_usd: number;
+    max_order_usd: number;
+    max_daily_exposure_usd: number;
+    today_exposure_usd: number;
+    remaining_daily_exposure_usd: number;
+  };
+  markets: KalshiLiveMarketRow[];
+  barbell_recommendation: KalshiBarbellRecommendation;
+  fetched_at: string;
+}
+
+export interface KalshiOrderbookLevel {
+  price_cents: number;
+  count: number;
+}
+
+export interface KalshiOrderbookResponse {
+  ok: boolean;
+  ticker: string;
+  best_yes_bid_cents: number | null;
+  best_yes_ask_cents: number | null;
+  best_no_bid_cents: number | null;
+  best_no_ask_cents: number | null;
+  yes_bids: KalshiOrderbookLevel[];
+  yes_asks: KalshiOrderbookLevel[];
+  no_bids: KalshiOrderbookLevel[];
+  no_asks: KalshiOrderbookLevel[];
+  total_yes_bid_depth: number;
+  total_no_bid_depth: number;
+}
+
