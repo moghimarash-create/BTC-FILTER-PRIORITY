@@ -132,7 +132,7 @@ class OptimizerRequest(BaseModel):
     min_samples: int = 5
     max_steps: int = 6
     require_day_first: bool = False
-    target_window: str = "1m_3m"
+    target_window: str = "composite"
     timeframe: str = "daily"
 
 
@@ -686,30 +686,84 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return api_export_xlsx(parsed)
 
     # ---- Smart Narrowing Priority Chains, 94-Col Excel AutoFilter, Manual Day Tab, Auto Run, Weekly Schedule & Optimizer ----
-    @app.get("/api/priority-chains")
-    def api_get_priority_chains(timeframe: str = Query(default="daily")) -> Dict[str, Any]:
+    def _build_chains_response(timeframe: str, profile_id: Optional[str] = None) -> Dict[str, Any]:
+        st = storage.load_chains_state(timeframe=timeframe)
+        col_defaults: Dict[str, Dict[str, Any]] = {}
+        try:
+            prof, pq_path = _resolve_active_parquet(profile_id)
+            col_defaults = smart_engine.get_column_default_tolerances(
+                profile_id=prof["id"],
+                parquet_path=pq_path,
+                timeframe=st["timeframe"],
+            )
+        except Exception:
+            col_defaults = {}
         return {
             "ok": True,
             "core_3x3_columns": CORE_3X3_COLUMNS,
-            **storage.load_chains_state(timeframe=timeframe),
+            "column_defaults": col_defaults,
+            **st,
         }
 
+    @app.get("/api/priority-chains")
+    @app.get("/api/chains")
+    def api_get_priority_chains(
+        timeframe: str = Query(default="daily"),
+        profile_id: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        return _build_chains_response(timeframe=timeframe, profile_id=profile_id)
+
     @app.post("/api/priority-chains")
+    @app.post("/api/chains")
     def api_save_priority_chain(payload: ChainSaveRequest) -> Dict[str, Any]:
         steps_dumped = [s.model_dump() for s in payload.steps] if payload.steps is not None else None
-        state = storage.save_chain_or_activate(
-            chain_id=payload.chain_id,
-            name=payload.name,
-            method_badge=payload.method_badge,
-            order_mode=payload.order_mode,
-            min_samples=payload.min_samples,
-            max_cap=payload.max_cap,
-            steps=steps_dumped,
-            reset_defaults=payload.reset_defaults,
-            delete_chain_id=payload.delete_chain_id,
-            timeframe=payload.timeframe,
+        try:
+            state = storage.save_chain_or_activate(
+                chain_id=payload.chain_id,
+                name=payload.name,
+                method_badge=payload.method_badge,
+                order_mode=payload.order_mode,
+                min_samples=payload.min_samples,
+                max_cap=payload.max_cap,
+                steps=steps_dumped,
+                reset_defaults=payload.reset_defaults,
+                delete_chain_id=payload.delete_chain_id,
+                timeframe=payload.timeframe,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+        col_defaults: Dict[str, Dict[str, Any]] = {}
+        try:
+            prof, pq_path = _resolve_active_parquet(None)
+            col_defaults = smart_engine.get_column_default_tolerances(
+                profile_id=prof["id"],
+                parquet_path=pq_path,
+                timeframe=state["timeframe"],
+            )
+        except Exception:
+            col_defaults = {}
+        return {"ok": True, "column_defaults": col_defaults, **state}
+
+    @app.get("/api/priority-chains/consensus")
+    @app.get("/api/chains/consensus")
+    def api_get_formula_consensus(
+        timeframe: str = Query(default="daily"),
+        target_date: Optional[str] = Query(default=None),
+        profile_id: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        prof, pq_path = _resolve_active_parquet(profile_id)
+        chains_state = storage.load_chains_state(timeframe=timeframe)
+        res = smart_engine.compute_formula_consensus(
+            profile_id=prof["id"],
+            parquet_path=pq_path,
+            chains_for_tf=chains_state["chains"],
+            target_date=target_date,
+            timeframe=timeframe,
         )
-        return {"ok": True, **state}
+        return {"ok": True, "profile_id": prof["id"], **res}
 
     @app.post("/api/autofilter/facet")
     def api_autofilter_facet(payload: AutoFilterFacetRequest) -> Dict[str, Any]:
@@ -777,8 +831,18 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/auto/run")
     def api_auto_run(payload: AutoRunRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
-        active_chain = storage.load_chains_state(timeframe=payload.timeframe)["active_chain"]
-        steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else active_chain["steps"]
+        chains_state = storage.load_chains_state(timeframe=payload.timeframe)
+        active_chain = chains_state["active_chain"]
+        fallback_builtin = next(
+            (c for c in chains_state["chains"] if c.get("locked_builtin")),
+            active_chain,
+        )
+        default_steps = (
+            fallback_builtin["steps"]
+            if (active_chain.get("is_empty") and not active_chain.get("steps"))
+            else active_chain["steps"]
+        )
+        steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else default_steps
         min_s = payload.min_samples if payload.min_samples is not None else active_chain.get("min_samples", 5)
         max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
         ord_m = payload.order_mode or active_chain.get("order_mode", "priority")
@@ -801,6 +865,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             strike_step=payload.strike_step,
             custom_strike=payload.custom_strike,
             timeframe=payload.timeframe,
+            reference_chains=chains_state["chains"],
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -815,8 +880,18 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/weekly/schedule")
     def api_weekly_schedule(payload: WeeklyScheduleRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
-        active_chain = storage.load_chains_state(timeframe=payload.timeframe)["active_chain"]
-        steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else active_chain["steps"]
+        chains_state = storage.load_chains_state(timeframe=payload.timeframe)
+        active_chain = chains_state["active_chain"]
+        fallback_builtin = next(
+            (c for c in chains_state["chains"] if c.get("locked_builtin")),
+            active_chain,
+        )
+        default_steps = (
+            fallback_builtin["steps"]
+            if (active_chain.get("is_empty") and not active_chain.get("steps"))
+            else active_chain["steps"]
+        )
+        steps = [s.model_dump() for s in payload.steps] if payload.steps is not None else default_steps
         min_s = payload.min_samples if payload.min_samples is not None else active_chain.get("min_samples", 5)
         max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
         ord_m = payload.order_mode or active_chain.get("order_mode", "priority")

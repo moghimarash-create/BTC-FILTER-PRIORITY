@@ -2,9 +2,11 @@ import {
   AutoFilterFacetResponse,
   AutoRunResponse,
   ChainStep,
+  ColumnDefaultTolerance,
   ColumnSchemaItem,
   DatasetAudit,
   DatasetProfile,
+  FormulaConsensusPayload,
   KalshiConfigSaveResponse,
   KalshiExecutionMode,
   KalshiLiveMarketsResponse,
@@ -124,15 +126,20 @@ export const api = {
     });
   },
 
-  getPriorityChains(timeframe: TimeframeMode = 'daily'): Promise<{
+  getPriorityChains(
+    timeframe: TimeframeMode = 'daily',
+    profile_id?: string
+  ): Promise<{
     ok: boolean;
     timeframe?: TimeframeMode;
     core_3x3_columns: string[];
+    column_defaults?: Record<string, ColumnDefaultTolerance>;
     active_chain_id: string;
     active_chain: PriorityChain;
     chains: PriorityChain[];
   }> {
-    return requestJson(`/api/priority-chains?timeframe=${encodeURIComponent(timeframe)}`);
+    const profParam = profile_id ? `&profile_id=${encodeURIComponent(profile_id)}` : '';
+    return requestJson(`/api/priority-chains?timeframe=${encodeURIComponent(timeframe)}${profParam}`);
   },
 
   savePriorityChain(payload: {
@@ -149,6 +156,7 @@ export const api = {
   }): Promise<{
     ok: boolean;
     timeframe?: TimeframeMode;
+    column_defaults?: Record<string, ColumnDefaultTolerance>;
     active_chain_id: string;
     active_chain: PriorityChain;
     chains: PriorityChain[];
@@ -157,6 +165,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  getFormulaConsensus(payload: {
+    timeframe?: TimeframeMode;
+    target_date?: string;
+    profile_id?: string;
+  }): Promise<FormulaConsensusPayload> {
+    const params = new URLSearchParams();
+    params.set('timeframe', payload.timeframe || 'daily');
+    if (payload.target_date) params.set('target_date', payload.target_date);
+    if (payload.profile_id) params.set('profile_id', payload.profile_id);
+    return requestJson(`/api/priority-chains/consensus?${params.toString()}`);
   },
 
   getAutoFilterFacet(payload: {

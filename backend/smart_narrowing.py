@@ -52,13 +52,17 @@ PERSIAN_WEEKLY_DAYS_LABELS: Dict[str, str] = {
     "3D": "هفته ۳ روزه (3D)",
 }
 
-PRIORITY_CHAINS_SCHEMA_VERSION = 3
+PRIORITY_CHAINS_SCHEMA_VERSION = 4
 
 # Verified Walk-Forward (`Date < Target`) Daily Priority Formulas on GOLD_TAB3_MERGED_2012_2027 (100% Day Coverage)
 DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
         "id": "gold-weekly-90plus",
         "timeframe": "daily",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
         "name": "فرمول اولویت ۱ · طلایی هفتگی (DAY ← Dom_Elem_2 ← Fast5_Net ← Channel_B ← PRIM-3 ← Retro ← Air)",
         "method_badge": "GOLD-WEEKLY-90+",
         "order_mode": "priority",
@@ -77,6 +81,10 @@ DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
         "id": "gold-day-harmony-weekly",
         "timeframe": "daily",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
         "name": "فرمول اولویت ۲ · روز و هارمونی زوایا (DAY ← Dom_Elem_2 ← Fire_Count ← Harmony ← Friend_W ← PRIM-3)",
         "method_badge": "DAY-HARMONY",
         "order_mode": "priority",
@@ -95,6 +103,10 @@ DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
         "id": "gold-smart-optimal",
         "timeframe": "daily",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
         "name": "فرمول اولویت ۳ · چندلایه بدون قفل روز (Dom_Elem_2 ← ELE-P-2 ← Spread_C_B ← Channel_B ← Opposite)",
         "method_badge": "SMART-MULTI",
         "order_mode": "priority",
@@ -113,6 +125,10 @@ DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
         "id": "gold-largest-freq-step",
         "timeframe": "daily",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
         "name": "فرمول اولویت ۴ · گام‌به‌گام بیشترین تکرار همزادها (DAY ← PRIM/FINAL/ELE-P/GEO پنجره ۵ تا ۸)",
         "method_badge": "AUTO-STEP-5-8",
         "order_mode": "largest_freq",
@@ -138,6 +154,10 @@ DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
         "id": "gold-day-bcd-astro",
         "timeframe": "daily",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
         "name": "فرمول اولویت ۵ · فاز BCD و قدرت نجومی (DAY ← BCD_Phase ← Polarity_Lock ← Spread ← Astro_Power)",
         "method_badge": "BCD-ASTRO",
         "order_mode": "priority",
@@ -159,6 +179,10 @@ DEFAULT_WEEKLY_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
         "id": "gold-weekly-raw-default",
         "timeframe": "weekly",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
         "name": "فرمول هفتگی ۱ · پیش‌فرض جمع خام (Channel_D ← Fast5_Net ← ELE-P-3 ← Fast_Outer_Sync ← Opposite_W ← Fire_Cnt)",
         "method_badge": "GOLD-WEEKLY-RAW-DEFAULT",
         "order_mode": "priority",
@@ -176,6 +200,10 @@ DEFAULT_WEEKLY_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
         "id": "gold-weekly-bcd-raw",
         "timeframe": "weekly",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
         "name": "فرمول هفتگی ۲ · فاز BCD و هم‌فازی حاکم (BCD_Phase ← PRIM-1 ← Ruler_Sync ← Water_Cnt ← Same_Pct ← Fire_Cnt)",
         "method_badge": "WEEKLY-BCD-RAW",
         "order_mode": "priority",
@@ -193,6 +221,10 @@ DEFAULT_WEEKLY_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
         "id": "gold-weekly-largest-freq",
         "timeframe": "weekly",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
         "name": "فرمول هفتگی ۳ · گام‌به‌گام بیشترین تکرار همزادهای هفتگی (GEO/BCD/Dom_Elem/PRIM پنجره ۵ تا ۸)",
         "method_badge": "WEEKLY-STEP-5-8",
         "order_mode": "largest_freq",
@@ -215,6 +247,130 @@ DEFAULT_WEEKLY_PRIORITY_CHAINS: List[Dict[str, Any]] = [
         ],
     },
 ]
+
+BUILTIN_DAILY_CHAIN_IDS: Tuple[str, ...] = tuple(c["id"] for c in DEFAULT_PRIORITY_CHAINS)
+BUILTIN_WEEKLY_CHAIN_IDS: Tuple[str, ...] = tuple(c["id"] for c in DEFAULT_WEEKLY_PRIORITY_CHAINS)
+ALL_BUILTIN_CHAIN_IDS: set[str] = set(BUILTIN_DAILY_CHAIN_IDS) | set(BUILTIN_WEEKLY_CHAIN_IDS)
+
+DISCOVERY_SLOT_SPECS: Dict[str, Tuple[Tuple[str, int, str, str], ...]] = {
+    "daily": (
+        ("daily_discovery_1", 1, "🧪 فرمول کشف ۱", "DAILY-DISC-1"),
+        ("daily_discovery_2", 2, "🧪 فرمول کشف ۲", "DAILY-DISC-2"),
+    ),
+    "weekly": (
+        ("weekly_discovery_1", 1, "🧪 فرمول کشف ۱", "WEEKLY-DISC-1"),
+        ("weekly_discovery_2", 2, "🧪 فرمول کشف ۲", "WEEKLY-DISC-2"),
+    ),
+}
+ALL_DISCOVERY_SLOT_IDS: Dict[str, Tuple[str, int, str, str]] = {
+    slot_id: (tf_key, slot_num, prefix_lbl, badge_code)
+    for tf_key, items in DISCOVERY_SLOT_SPECS.items()
+    for (slot_id, slot_num, prefix_lbl, badge_code) in items
+}
+
+
+def build_empty_discovery_slot(slot_id: str) -> Dict[str, Any]:
+    tf_key, slot_num, prefix_lbl, badge_code = ALL_DISCOVERY_SLOT_IDS[slot_id]
+    return {
+        "id": slot_id,
+        "timeframe": tf_key,
+        "locked_builtin": False,
+        "is_discovery_slot": True,
+        "discovery_slot": slot_num,
+        "is_empty": True,
+        "slot_type": f"discovery_{slot_num}",
+        "name": f"{prefix_lbl} (خالی — آماده ذخیره از بهینه‌ساز)",
+        "method_badge": badge_code,
+        "order_mode": "priority",
+        "min_samples": 4 if tf_key == "weekly" else 5,
+        "max_cap": None,
+        "steps": [],
+    }
+
+
+def build_discovery_slot_title(slot_id: str, steps: Sequence[Dict[str, Any]], custom_suffix: Optional[str] = None) -> str:
+    _, _, prefix_lbl, _ = ALL_DISCOVERY_SLOT_IDS[slot_id]
+    enabled_cols = [
+        str(s.get("col_key") or "").replace("ELE-", "")
+        for s in steps
+        if s.get("col_key") and s.get("enabled", True)
+    ]
+    if not enabled_cols:
+        enabled_cols = [str(s.get("col_key") or "").replace("ELE-", "") for s in steps if s.get("col_key")]
+    if not enabled_cols:
+        return f"{prefix_lbl} (خالی — آماده ذخیره از بهینه‌ساز)"
+    chain_preview = " ← ".join(enabled_cols[:4])
+    if len(enabled_cols) > 4:
+        chain_preview += "…"
+    if custom_suffix and custom_suffix.strip():
+        clean = custom_suffix.strip()
+        if clean.startswith(prefix_lbl):
+            return clean
+        return f"{prefix_lbl} · {clean}"
+    return f"{prefix_lbl} · {chain_preview}"
+
+
+def get_column_family_info(spec: ColumnSpec) -> Tuple[str, str]:
+    """Return deterministic `(family_key, persian_family_label)` for any 94-col predictor."""
+    if spec.index in (85, 86, 87):
+        return "astro_power", "قدرت نجومی"
+    if spec.group_id == 4:
+        return "bcd_channel", "کانال BCD"
+    if spec.index == 19:
+        return "geomancy", "شکل رمل GEO"
+    if spec.group_id == 1 and spec.index >= 5:
+        return "elements_prim_p", "عناصر PRIM/P"
+    if spec.index in (1, 22, 23, 24, 25, 26, 27, 28):
+        return "calendar_ruler", "تقویم و حاکم"
+    if spec.index in (40, 41, 42, 43):
+        return "polarity_5x5", "قطبیت ۵×۵"
+    if spec.group_id == 3:
+        return "dom_elements", "عناصر غالب"
+    if spec.group_id == 5:
+        return "interaction", "برهم‌کنش"
+    if spec.group_id == 6:
+        return "planets_fast_outer", "سیارات Fast/Outer"
+    return f"group_{spec.group_id}", spec.group_title
+
+
+def weekly_candidate_sort_key(cand: Dict[str, Any], target_window: str = "composite") -> Tuple[Any, ...]:
+    """
+    Authoritative anti-overfit comparator for weekly optimizer candidates:
+    When 13W and 26W win rates are tied, strictly breaks ties by:
+      52W Win Rate ➔ 104W Win Rate ➔ TP1 Hit % ➔ 1Y PnL ($) ➔ Avg Confidence % ➔ Fewer Steps.
+    """
+    w1_wr = float(cand.get("w1_win_rate", cand.get("win_rate_1m", 0.0)))
+    w2_wr = float(cand.get("w2_win_rate", cand.get("win_rate_6m", cand.get("win_rate_3m", 0.0))))
+    w3_wr = float(cand.get("w3_win_rate", cand.get("win_rate_1y", 0.0)))
+    w4_wr = float(cand.get("w4_win_rate", cand.get("win_rate_2y", 0.0)))
+    tp1_pct = float(cand.get("tp1_hit_pct", 0.0))
+    pnl_1y = float(cand.get("pnl_1y_usd", cand.get("w3_pnl_usd", 0.0)))
+    avg_conf = float(cand.get("avg_confidence_pct", 0.0))
+    steps_n = int(cand.get("steps_count", len(cand.get("steps") or [])))
+
+    if target_window == "6m":
+        primary = round(w2_wr, 4)
+    elif target_window == "1y":
+        primary = round(w3_wr, 4)
+    elif target_window == "2y":
+        primary = round(w4_wr, 4)
+    elif target_window == "6m_1y":
+        primary = round(w2_wr * 0.50 + w3_wr * 0.50, 4)
+    else:
+        # 'composite' / '3m_6m': short/medium blend first, then strict 52W -> 104W -> TP1 -> 1Y PnL -> Avg Conf
+        primary = round(w1_wr * 0.45 + w2_wr * 0.55, 4)
+
+    return (
+        -primary,
+        -round(w2_wr, 4),
+        -round(w1_wr, 4),
+        -round(w3_wr, 4),
+        -round(w4_wr, 4),
+        -round(tp1_pct, 4),
+        -round(pnl_1y, 2),
+        -round(avg_conf, 4),
+        steps_n,
+    )
 
 
 def _clean_timeframe(timeframe: Optional[str]) -> str:
@@ -536,6 +692,196 @@ class SmartNarrowingEngine:
                 if cl is not None and not math.isnan(cl) and not math.isinf(cl) and cl > 0:
                     out[d_str] = round(float(cl), 2)
         return out
+
+    def get_column_default_tolerances(
+        self,
+        profile_id: str,
+        parquet_path: Path,
+        timeframe: str = "daily",
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        Compute empirical default step mode (`exact` vs `range`) and `±tolerance` strictly from
+        the real Excel distribution (`col_bounds`) of the active `daily` or `weekly` dataset.
+        """
+        tf = _clean_timeframe(timeframe)
+        idx_ds = self._get_indexed(profile_id, parquet_path, timeframe=tf)
+        non_pred = NON_PREDICTIVE_INDICES_WEEKLY if tf == "weekly" else NON_PREDICTIVE_INDICES
+        out: Dict[str, Dict[str, Any]] = {}
+        for c in COLUMNS_94:
+            if c.kind == "blank" or c.is_outcome:
+                continue
+            fam_key, fam_lbl = get_column_family_info(c)
+            eligible = c.index not in non_pred
+            if c.has_numeric and c.index in idx_ds.col_bounds:
+                mn, mx = idx_ds.col_bounds[c.index]
+                span = mx - mn if mx > mn else 0.0
+                if c.kind == "discrete_numeric":
+                    tol = 1.0 if span <= 35.0 else float(max(1.0, round(span * 0.08)))
+                elif c.index == 28:
+                    # Weekly Ruler_Sync integer count 0..5
+                    tol = 1.0
+                else:
+                    tol = round(span * 0.08, 4)
+                mode = "range" if tol > 0 else "exact"
+                out[c.col_key] = {
+                    "col_key": c.col_key,
+                    "eligible": eligible,
+                    "mode": mode,
+                    "tolerance": tol,
+                    "has_numeric_bounds": True,
+                    "excel_min": round(float(mn), 4),
+                    "excel_max": round(float(mx), 4),
+                    "family_key": fam_key,
+                    "family_label": fam_lbl,
+                }
+            else:
+                out[c.col_key] = {
+                    "col_key": c.col_key,
+                    "eligible": eligible,
+                    "mode": "exact",
+                    "tolerance": 0.0,
+                    "has_numeric_bounds": False,
+                    "excel_min": None,
+                    "excel_max": None,
+                    "family_key": fam_key,
+                    "family_label": fam_lbl,
+                }
+        return out
+
+    def compute_formula_consensus(
+        self,
+        profile_id: str,
+        parquet_path: Path,
+        chains_for_tf: Sequence[Dict[str, Any]],
+        target_date: Optional[str] = None,
+        timeframe: str = "daily",
+    ) -> Dict[str, Any]:
+        """
+        Evaluate leak-free Walk-Forward (`Date < Target` / `Week_End_Date < Target`) signals across
+        the active reference formulas:
+          1. Base Formula 1 (`فرمول پایه ۱`)
+          2. Discovery Slot 1 (`🧪 فرمول کشف ۱`, when populated)
+          3. Discovery Slot 2 (`🧪 فرمول کشف ۲`, when populated)
+        """
+        t0 = time.perf_counter()
+        tf = _clean_timeframe(timeframe)
+        idx_ds = self._get_indexed(profile_id, parquet_path, timeframe=tf)
+        if idx_ds.total_daily == 0:
+            raise ValueError("دیتابیس خالی است.")
+
+        t_date = idx_ds.resolve_nearest_date(target_date)
+        t_pos = idx_ds.date_to_pos[t_date]
+        strict_pool = idx_ds.walk_forward_pool_mask(t_date, include_today=False)
+
+        base_id = "gold-weekly-raw-default" if tf == "weekly" else "gold-weekly-90plus"
+        disc1_id = "weekly_discovery_1" if tf == "weekly" else "daily_discovery_1"
+        disc2_id = "weekly_discovery_2" if tf == "weekly" else "daily_discovery_2"
+
+        by_id = {str(ch.get("id") or ""): ch for ch in chains_for_tf}
+        base_chain = by_id.get(base_id) or next(
+            (ch for ch in chains_for_tf if ch.get("locked_builtin")),
+            (DEFAULT_WEEKLY_PRIORITY_CHAINS[0] if tf == "weekly" else DEFAULT_PRIORITY_CHAINS[0]),
+        )
+
+        ref_specs: List[Tuple[str, str, Dict[str, Any]]] = [("builtin_1", "پایه ۱", base_chain)]
+        for slot_type, short_lbl, sid in (
+            ("discovery_1", "کشف ۱", disc1_id),
+            ("discovery_2", "کشف ۲", disc2_id),
+        ):
+            ch_obj = by_id.get(sid)
+            if ch_obj and not ch_obj.get("is_empty", False) and (ch_obj.get("steps") or []):
+                ref_specs.append((slot_type, short_lbl, ch_obj))
+
+        formulas_out: List[Dict[str, Any]] = []
+        up_votes = 0
+        down_votes = 0
+
+        for slot_type, short_lbl, ch_obj in ref_specs:
+            resolved = self._resolve_chain_steps(ch_obj.get("steps") or [])
+            safe_min = max(1, int(ch_obj.get("min_samples") or (4 if tf == "weekly" else 5)))
+            max_cap = ch_obj.get("max_cap")
+            ord_mode = str(ch_obj.get("order_mode") or "priority")
+
+            ev = self._evaluate_day_narrowing(
+                idx_ds=idx_ds,
+                target_pos=t_pos,
+                initial_pool_mask=strict_pool,
+                resolved_chain=resolved,
+                safe_min=safe_min,
+                max_cap=max_cap,
+                order_mode=ord_mode,
+                record_trace=False,
+            )
+            p_mask = ev["pool_mask"]
+            up_c = ev["up_count"]
+            dn_c = ev["down_count"]
+            fin_n = ev["final_count"]
+            p_dir = ev["predicted_dir"]
+            conf_pct = round(max(up_c, dn_c) / fin_n * 100.0, 1) if fin_n > 0 else 50.0
+
+            # Extract highest twin date in p_mask to guarantee strict Date < Target auditability
+            # Exclude fallback only when t_pos is very first historical row (strict_pool == 0)
+            max_twin_dt: Optional[str] = None
+            if strict_pool != 0 and p_mask != 0:
+                msb = p_mask.bit_length() - 1
+                if 0 <= msb < len(idx_ds.settled_dates):
+                    max_twin_dt = idx_ds.settled_dates[msb]
+
+            if p_dir == "UP":
+                up_votes += 1
+            else:
+                down_votes += 1
+
+            formulas_out.append(
+                {
+                    "chain_id": str(ch_obj.get("id") or ""),
+                    "slot_type": slot_type,
+                    "short_label": short_lbl,
+                    "name": str(ch_obj.get("name") or short_lbl),
+                    "predicted_dir": p_dir,
+                    "confidence_pct": conf_pct,
+                    "up_count": up_c,
+                    "down_count": dn_c,
+                    "final_count": fin_n,
+                    "max_twin_date": max_twin_dt,
+                }
+            )
+
+        total_eval = len(formulas_out)
+        if up_votes > down_votes:
+            consensus_dir = "UP"
+            agree_cnt = up_votes
+        elif down_votes > up_votes:
+            consensus_dir = "DOWN"
+            agree_cnt = down_votes
+        else:
+            # 1 vs 1 split when only 1 discovery slot is populated: anchor direction to higher confidence or Base 1
+            best_f = max(formulas_out, key=lambda x: x["confidence_pct"]) if formulas_out else None
+            consensus_dir = best_f["predicted_dir"] if best_f else "UP"
+            agree_cnt = 1
+
+        is_unanimous = agree_cnt == total_eval
+        badge_text = (
+            f"توافق {agree_cnt} از {total_eval}: {consensus_dir} ★"
+            if is_unanimous
+            else f"توافق {agree_cnt} از {total_eval}: {consensus_dir} ⚠️"
+        )
+
+        return {
+            "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "timeframe": tf,
+            "target_date": t_date,
+            "strict_walk_forward": True,
+            "consensus_dir": consensus_dir,
+            "agree_count": agree_cnt,
+            "total_evaluated": total_eval,
+            "up_votes": up_votes,
+            "down_votes": down_votes,
+            "is_unanimous": is_unanimous,
+            "has_discovery": total_eval >= 2,
+            "badge_text": badge_text,
+            "formulas": formulas_out,
+        }
 
     @staticmethod
     def _decode_pool_stats(idx_ds: _IndexedDataset, pool_mask: int) -> Tuple[int, int, float, float, float, List[int]]:
@@ -1413,6 +1759,7 @@ class SmartNarrowingEngine:
         custom_strike: Optional[float] = None,
         timeframe: str = "daily",
         live_implied_spot: Optional[float] = None,
+        reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         tf = _clean_timeframe(timeframe)
@@ -1482,6 +1829,18 @@ class SmartNarrowingEngine:
             r_sum["projected_close"] = proj_usd if use_dollar else proj_pct
             final_rows.append(r_sum)
 
+        consensus = (
+            self.compute_formula_consensus(
+                profile_id=profile_id,
+                parquet_path=parquet_path,
+                chains_for_tf=reference_chains,
+                target_date=t_date,
+                timeframe=tf,
+            )
+            if reference_chains is not None
+            else None
+        )
+
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "timeframe": tf,
@@ -1506,6 +1865,7 @@ class SmartNarrowingEngine:
             "steps": ev["steps_trace"],
             "final_rows": final_rows,
             "kalshi_targets": kalshi_targets,
+            "formula_consensus": consensus,
         }
 
     # ---- Helper: Compile a single Manual/Excel AutoFilter rule into a bitmask ----
@@ -2377,12 +2737,15 @@ class SmartNarrowingEngine:
         min_samples: int = 5,
         max_steps: int = 6,
         require_day_first: bool = False,
-        target_window: str = "1m_3m",  # daily: '1m'|'1m_3m'|'3m'; weekly: '3m_6m'|'6m_1y'|'1y'
+        target_window: str = "composite",  # weekly: 'composite'|'3m_6m'|'6m'|'1y'|'2y'|'6m_1y'; daily: 'composite'|'1m_3m'|'1m'|'3m'|'1y'
         timeframe: str = "daily",
     ) -> Dict[str, Any]:
         """
-        Beam-search Walk-Forward (`Date < Target`) across all predictive columns of the 94-col dataset
-        using O(log N) prefix-XOR range bitmasks + weekly/monthly consistency scoring.
+        Beam-search Walk-Forward (`Date < Target` / `Week_End_Date < Target`) across all predictive
+        columns of the 94-col dataset across all 4 true horizons:
+          - Weekly: 3m (13W), 6m (26W), 1y (52W), 2y (104W)
+          - Daily:  1m (~22D), 3m (~65D), 6m (~130D), 1y (~260D)
+        Computes exact leak-free TP1 Hit %, Avg Twin Confidence %, Lead Column Family, and Anti-Overfit ranking.
         """
         t0 = time.perf_counter()
         tf = _clean_timeframe(timeframe)
@@ -2393,60 +2756,66 @@ class SmartNarrowingEngine:
         non_pred_set = NON_PREDICTIVE_INDICES_WEEKLY if tf == "weekly" else NON_PREDICTIVE_INDICES
 
         if tf == "weekly":
-            if target_window == "6m_1y":
-                short_win_key, long_win_key = "6m", "1y"
-                short_label, long_label = "۶ ماه اخیر (۲۶ هفته)", "۱ سال اخیر (۵۲ هفته)"
-                short_n, long_n = 26, 52
-            elif target_window == "1y":
-                short_win_key, long_win_key = "3m", "1y"
-                short_label, long_label = "۳ ماه اخیر (۱۳ هفته)", "۱ سال اخیر (۵۲ هفته)"
-                short_n, long_n = 13, 52
-            else:
-                short_win_key, long_win_key = "3m", "6m"
-                short_label, long_label = "۳ ماه اخیر (۱۳ هفته)", "۶ ماه اخیر (۲۶ هفته)"
-                short_n, long_n = 13, 26
-
-            start_s_long = max(1, idx_ds.num_settled - long_n)
-            start_s_short = max(1, idx_ds.num_settled - short_n)
-            eval_s_bits = list(range(start_s_long, idx_ds.num_settled))
-
-            # Group short-window settled weeks by calendar month for consistency scoring
-            week_groups_short: Dict[str, List[int]] = {}
-            for sb in range(start_s_short, idx_ds.num_settled):
-                ym = idx_ds.settled_dates[sb][:7]
-                week_groups_short.setdefault(ym, []).append(sb)
+            win_keys = ("3m", "6m", "1y", "2y")
+            win_labels = (
+                "برد ۳ ماه (۱۳ هفته)",
+                "برد ۶ ماه (۲۶ هفته)",
+                "برد ۱ سال (۵۲ هفته)",
+                "برد ۲ سال (۱۰۴ هفته)",
+            )
+            start_w1 = max(1, idx_ds.num_settled - 13)
+            start_w2 = max(1, idx_ds.num_settled - 26)
+            start_w3 = max(1, idx_ds.num_settled - 52)
+            start_w4 = max(1, idx_ds.num_settled - 104)
         else:
-            short_win_key, long_win_key = "1m", "3m"
-            short_label, long_label = "۱ ماه اخیر", "۳ ماه اخیر"
+            win_keys = ("1m", "3m", "6m", "1y")
+            win_labels = (
+                "برد ۱ ماه (~۲۲ روز)",
+                "برد ۳ ماه (~۶۵ روز)",
+                "برد ۶ ماه (~۱۳۰ روز)",
+                "برد ۱ سال (~۲۶۰ روز)",
+            )
             last_dt = datetime.date.fromisoformat(idx_ds.settled_dates[-1])
             d_1m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=31)).isoformat())
             d_3m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=92)).isoformat())
+            d_6m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=183)).isoformat())
+            d_1y, _ = _iso_week_monday((last_dt - datetime.timedelta(days=365)).isoformat())
+            start_w1 = max(1, bisect.bisect_left(idx_ds.settled_dates, d_1m))
+            start_w2 = max(1, bisect.bisect_left(idx_ds.settled_dates, d_3m))
+            start_w3 = max(1, bisect.bisect_left(idx_ds.settled_dates, d_6m))
+            start_w4 = max(1, bisect.bisect_left(idx_ds.settled_dates, d_1y))
 
-            start_s_long = bisect.bisect_left(idx_ds.settled_dates, d_3m)
-            start_s_short = bisect.bisect_left(idx_ds.settled_dates, d_1m)
-            eval_s_bits = list(range(start_s_long, idx_ds.num_settled))
+        eval_s_bits = list(range(start_w4, idx_ds.num_settled))
+        n_eval = len(eval_s_bits)
+        off_w1 = bisect.bisect_left(eval_s_bits, start_w1)
+        off_w2 = bisect.bisect_left(eval_s_bits, start_w2)
+        off_w3 = bisect.bisect_left(eval_s_bits, start_w3)
 
-            week_groups_short = {}
-            for sb in range(start_s_short, idx_ds.num_settled):
-                mon, _ = _iso_week_monday(idx_ds.settled_dates[sb])
-                week_groups_short.setdefault(mon, []).append(sb)
+        # Group w1 entries by calendar month (weekly) or ISO week Monday (daily) for consistency bonus
+        group_offsets_w1: List[List[int]] = []
+        grp_map: Dict[str, List[int]] = {}
+        for k_idx in range(off_w1, n_eval):
+            sb = eval_s_bits[k_idx]
+            g_key = idx_ds.settled_dates[sb][:7] if tf == "weekly" else _iso_week_monday(idx_ds.settled_dates[sb])[0]
+            grp_map.setdefault(g_key, []).append(k_idx)
+        group_offsets_w1 = [v for v in grp_map.values() if v]
+        total_groups_w1 = max(1, len(group_offsets_w1))
 
-        total_groups_short = len(week_groups_short)
         discrete_span_cap = 45 if tf == "weekly" else 30
 
-        # Precompute candidate (col_key, mode, tol, label, {s_bit: match_mask}) with exact 4-decimal rounding
-        candidates: List[Tuple[str, str, float, str, Dict[int, int]]] = []
+        # Precompute candidate (col_key, mode, tol, label, family_key, dense_t_masks)
+        candidates: List[Tuple[str, str, float, str, str, List[int]]] = []
+        col_spec_by_key: Dict[str, ColumnSpec] = {c.col_key: c for c in COLUMNS_94}
+
         for c in COLUMNS_94:
             if c.index in non_pred_set or c.kind == "blank":
                 continue
+            fam_key, _ = get_column_family_info(c)
             if not c.has_numeric:
                 by_v = idx_ds.cat_masks.get(c.index, {})
                 c_strs = idx_ds.str_by_col[c.index]
-                t_masks = {
-                    sb: by_v.get(c_strs[idx_ds.settled_positions[sb]], 0)
-                    for sb in eval_s_bits
-                }
-                candidates.append((c.col_key, "exact", 0.0, f"{c.name} (دقیق)", t_masks))
+                t_masks = [by_v.get(c_strs[idx_ds.settled_positions[sb]], 0) for sb in eval_s_bits]
+                candidates.append((c.col_key, "exact", 0.0, f"{c.name} (دقیق)", fam_key, t_masks))
             else:
                 bounds = idx_ds.col_bounds.get(c.index)
                 if not bounds:
@@ -2457,48 +2826,67 @@ class SmartNarrowingEngine:
                 if c.kind == "discrete_numeric" and span <= discrete_span_cap:
                     by_v = idx_ds.cat_masks.get(c.index, {})
                     c_strs = idx_ds.str_by_col[c.index]
-                    t_masks_exact = {
-                        sb: by_v.get(c_strs[idx_ds.settled_positions[sb]], 0)
-                        for sb in eval_s_bits
-                    }
-                    candidates.append((c.col_key, "exact", 0.0, f"{c.name} (دقیق)", t_masks_exact))
+                    t_masks_exact = [by_v.get(c_strs[idx_ds.settled_positions[sb]], 0) for sb in eval_s_bits]
+                    candidates.append((c.col_key, "exact", 0.0, f"{c.name} (دقیق)", fam_key, t_masks_exact))
                     tols = [1.0, 2.0]
                 else:
                     tols = [round(span * f, 4) for f in (0.04, 0.08, 0.14)]
                 for tol in tols:
-                    t_masks = {}
+                    t_masks_r: List[int] = []
                     for sb in eval_s_bits:
                         nv = c_nums[idx_ds.settled_positions[sb]]
                         if nv is None:
-                            t_masks[sb] = 0
+                            t_masks_r.append(0)
                         else:
                             lo = round(max(mn, nv - tol), 4)
                             hi = round(min(mx, nv + tol), 4)
-                            t_masks[sb] = idx_ds.range_bitmask(c.index, lo, hi)
+                            t_masks_r.append(idx_ds.range_bitmask(c.index, lo, hi))
                     tol_lbl = "دقیق" if tol == 0 else f"±{tol:g}"
-                    candidates.append((c.col_key, "range", tol, f"{c.name} ({tol_lbl})", t_masks))
+                    candidates.append((c.col_key, "range", tol, f"{c.name} ({tol_lbl})", fam_key, t_masks_r))
 
         safe_min = max(1, int(min_samples))
         safe_depth = max(2, min(8, int(max_steps)))
-        actual_is_up = [(idx_ds.up_mask >> sb) & 1 for sb in range(idx_ds.num_settled)]
+        actual_is_up_eval = [((idx_ds.up_mask >> sb) & 1) for sb in eval_s_bits]
+        pchg_eval = [idx_ds.settled_price_changes[sb] for sb in eval_s_bits]
+        up_mask_global = idx_ds.up_mask
 
-        def _score_chain(c_idxs: List[int]) -> Tuple[float, float, float, int, int, int, int, int, int]:
-            w1 = n1 = w3 = n3 = 0
-            hit_by_sb: Dict[int, int] = {}
-            for sb in eval_s_bits:
-                pool = (1 << sb) - 1
-                skipped_ms: List[int] = []
-                for ci in c_idxs:
-                    tm = candidates[ci][4][sb]
-                    if not tm:
-                        continue
-                    nxt = pool & tm
+        def _lead_col_and_family(ch_idxs: Sequence[int]) -> Tuple[str, str]:
+            if not ch_idxs:
+                return "", ""
+            first_ci = ch_idxs[0]
+            if candidates[first_ci][0] == "DAY" and len(ch_idxs) >= 2:
+                first_ci = ch_idxs[1]
+            return candidates[first_ci][0], candidates[first_ci][4]
+
+        def _extend_and_score(
+            prev_pools: List[int],
+            prev_skipped: List[Tuple[int, ...]],
+            ci: int,
+        ) -> Tuple[float, float, float, float, float, float, float, List[int], List[Tuple[int, ...]]]:
+            c_tmasks = candidates[ci][5]
+            new_pools: List[int] = [0] * n_eval
+            new_skipped: List[Tuple[int, ...]] = prev_skipped.copy()
+
+            w1 = w2 = w3 = w4 = 0
+            pnl_w3 = 0.0
+            conf_sum_w3 = 0.0
+            hits_eval = [0] * n_eval
+
+            for k_i in range(n_eval):
+                p_cur = prev_pools[k_i]
+                sk_cur = prev_skipped[k_i]
+                tm = c_tmasks[k_i]
+                if tm:
+                    nxt = p_cur & tm
                     if nxt.bit_count() >= safe_min:
-                        pool = nxt
+                        p_cur = nxt
                     else:
-                        skipped_ms.append(tm)
-                up_c = (pool & idx_ds.up_mask).bit_count()
-                tot_c = pool.bit_count()
+                        sk_cur = sk_cur + (tm,)
+                        new_skipped[k_i] = sk_cur
+                new_pools[k_i] = p_cur
+
+                tot_c = p_cur.bit_count()
+                up_c = (p_cur & up_mask_global).bit_count()
                 dn_c = tot_c - up_c
                 if up_c > dn_c:
                     pred = 1
@@ -2506,62 +2894,111 @@ class SmartNarrowingEngine:
                     pred = 0
                 else:
                     pred = -1
-                    for sm in skipped_ms:
-                        sub_m = pool & sm
+                    for sm in sk_cur:
+                        sub_m = p_cur & sm
                         sn = sub_m.bit_count()
                         if sn >= 1:
-                            su = (sub_m & idx_ds.up_mask).bit_count()
+                            su = (sub_m & up_mask_global).bit_count()
                             sd = sn - su
                             if su != sd:
                                 pred = 1 if su > sd else 0
                                 break
                     if pred == -1:
-                        msb = pool.bit_length() - 1
-                        pred = ((idx_ds.up_mask >> msb) & 1) if msb >= 0 else 1
+                        msb = p_cur.bit_length() - 1
+                        pred = ((up_mask_global >> msb) & 1) if msb >= 0 else 1
 
-                ok = 1 if pred == actual_is_up[sb] else 0
-                w3 += ok
-                n3 += 1
-                if sb >= start_s_short:
-                    w1 += ok
-                    n1 += 1
-                    hit_by_sb[sb] = ok
+                ok = 1 if pred == actual_is_up_eval[k_i] else 0
+                hits_eval[k_i] = ok
+                w4 += ok
+                if k_i >= off_w3:
+                    w3 += ok
+                    chg = pchg_eval[k_i]
+                    pnl_w3 += chg if pred == 1 else -chg
+                    conf_sum_w3 += (max(up_c, dn_c) / tot_c * 100.0) if tot_c > 0 else 50.0
+                    if k_i >= off_w2:
+                        w2 += ok
+                        if k_i >= off_w1:
+                            w1 += ok
 
-            w80 = 0
-            w90 = 0
-            for grp_sbs in week_groups_short.values():
-                if not grp_sbs:
-                    continue
-                grp_wr = sum(hit_by_sb.get(s, 0) for s in grp_sbs) / len(grp_sbs) * 100.0
-                if grp_wr >= 80.0:
+            n1 = max(1, n_eval - off_w1)
+            n2 = max(1, n_eval - off_w2)
+            n3 = max(1, n_eval - off_w3)
+            n4 = max(1, n_eval)
+
+            a1 = w1 / n1 * 100.0
+            a2 = w2 / n2 * 100.0
+            a3 = w3 / n3 * 100.0
+            a4 = w4 / n4 * 100.0
+            avg_conf = conf_sum_w3 / n3
+
+            w80 = w90 = 0
+            for g_offs in group_offsets_w1:
+                g_wr = sum(hits_eval[o] for o in g_offs) / len(g_offs) * 100.0
+                if g_wr >= 80.0:
                     w80 += 1
-                if grp_wr >= 90.0:
+                if g_wr >= 90.0:
                     w90 += 1
+            wk_bonus = (w80 / total_groups_w1) * 5.0 + (w90 / total_groups_w1) * 4.0
+            conf_bonus = (avg_conf - 50.0) * 0.04
 
-            a1 = (w1 / n1 * 100.0) if n1 > 0 else 0.0
-            a3 = (w3 / n3 * 100.0) if n3 > 0 else 0.0
-            wk_bonus = (w80 / max(1, total_groups_short)) * 8.0 + (w90 / max(1, total_groups_short)) * 6.0
-            if target_window == "1m":
-                blend = a1 * 0.82 + a3 * 0.18 + wk_bonus
-            elif target_window in ("3m", "1y"):
-                blend = a1 * 0.30 + a3 * 0.70 + wk_bonus * 0.5
+            if tf == "weekly":
+                if target_window == "6m":
+                    blend = a2 * 0.65 + a3 * 0.22 + a4 * 0.13 + conf_bonus
+                elif target_window == "1y":
+                    blend = a3 * 0.62 + a2 * 0.20 + a4 * 0.18 + conf_bonus
+                elif target_window == "2y":
+                    blend = a4 * 0.62 + a3 * 0.23 + a2 * 0.15 + conf_bonus
+                elif target_window == "6m_1y":
+                    blend = a2 * 0.44 + a3 * 0.42 + a4 * 0.14 + conf_bonus
+                else:
+                    # Anti-overfit 4-window composite ('composite' / '3m_6m')
+                    blend = a1 * 0.26 + a2 * 0.34 + a3 * 0.26 + a4 * 0.14 + wk_bonus * 0.35 + conf_bonus
             else:
-                blend = a1 * 0.62 + a3 * 0.38 + wk_bonus
-            return blend, a1, a3, w1, n1, w3, n3, w80, w90
+                if target_window == "1m":
+                    blend = a1 * 0.72 + a2 * 0.18 + a3 * 0.10 + wk_bonus
+                elif target_window == "3m":
+                    blend = a2 * 0.58 + a1 * 0.22 + a3 * 0.12 + a4 * 0.08 + wk_bonus * 0.5
+                elif target_window == "1y":
+                    blend = a4 * 0.55 + a3 * 0.25 + a2 * 0.12 + a1 * 0.08 + conf_bonus
+                else:
+                    blend = a1 * 0.46 + a2 * 0.28 + a3 * 0.16 + a4 * 0.10 + wk_bonus + conf_bonus
 
+            return blend, a1, a2, a3, a4, pnl_w3, avg_conf, new_pools, new_skipped
+
+        init_pools = [(1 << sb) - 1 for sb in eval_s_bits]
+        init_skipped: List[Tuple[int, ...]] = [() for _ in range(n_eval)]
         initial_chain: List[int] = []
         if require_day_first and tf == "daily":
             day_ci = next((i for i, c in enumerate(candidates) if c[0] == "DAY"), None)
             if day_ci is not None:
                 initial_chain = [day_ci]
+                _, _, _, _, _, _, _, init_pools, init_skipped = _extend_and_score(
+                    init_pools, init_skipped, day_ci
+                )
 
-        beam: List[Tuple[List[int], float]] = [(initial_chain, 0.0)]
-        best_per_depth: List[Tuple[float, float, float, int, int, int, int, int, int, List[int]]] = []
+        # Beam entries: (chain_c_idxs, score, pools, skipped)
+        beam: List[Tuple[List[int], float, List[int], List[Tuple[int, ...]]]] = [
+            (initial_chain, 0.0, init_pools, init_skipped)
+        ]
+        harvested: List[Tuple[float, float, float, float, float, float, float, List[int]]] = []
 
         start_d = len(initial_chain) + 1
         for _depth in range(start_d, safe_depth + 1):
-            nxt_beam: List[Tuple[float, float, float, int, int, int, int, int, int, List[int]]] = []
-            for ch, _ in beam:
+            nxt_all: List[
+                Tuple[
+                    float,
+                    float,
+                    float,
+                    float,
+                    float,
+                    float,
+                    float,
+                    List[int],
+                    List[int],
+                    List[Tuple[int, ...]],
+                ]
+            ] = []
+            for ch, _, b_pools, b_skipped in beam:
                 used_cols = {candidates[ci][0] for ci in ch}
                 if tf == "daily" and ("DAY" in used_cols or "Weekday" in used_cols or "Day_Ruler" in used_cols):
                     used_cols |= {"DAY", "Weekday", "Day_Ruler"}
@@ -2569,23 +3006,184 @@ class SmartNarrowingEngine:
                     if candidates[ci][0] in used_cols:
                         continue
                     c_ch = ch + [ci]
-                    sc, a1, a3, w1, n1, w3, n3, w80, w90 = _score_chain(c_ch)
-                    nxt_beam.append((sc, a1, a3, w1, n1, w3, n3, w80, w90, c_ch))
-            if not nxt_beam:
+                    sc, a1, a2, a3, a4, pnl3, aconf, n_pools, n_skipped = _extend_and_score(
+                        b_pools, b_skipped, ci
+                    )
+                    nxt_all.append((sc, a1, a2, a3, a4, pnl3, aconf, c_ch, n_pools, n_skipped))
+            if not nxt_all:
                 break
-            nxt_beam.sort(key=lambda x: (-x[0], -x[1], -x[2]))
-            best_per_depth.extend(nxt_beam[:3])
-            beam = [(x[9], x[0]) for x in nxt_beam[:6]]
 
-        best_per_depth.sort(key=lambda x: (-x[0], -x[1], -x[2], len(x[9])))
-        top_chains_out: List[Dict[str, Any]] = []
-        seen_sets: List[Tuple[Tuple[str, str, float], ...]] = []
+            nxt_all.sort(key=lambda x: (-x[0], -x[2], -x[3], -x[4], -x[5], -x[6]))
 
-        for _sc, _a1, _a3, _w1, _n1, _w3, _n3, _w80, _w90, ch in best_per_depth:
+            # Harvest top overall + top 1 per distinct lead family at every depth >= 2
+            if _depth >= 2:
+                harvested.extend((x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]) for x in nxt_all[:4])
+                seen_fam_d: set[str] = set()
+                for x in nxt_all:
+                    _, f_key = _lead_col_and_family(x[7])
+                    if f_key and f_key not in seen_fam_d:
+                        seen_fam_d.add(f_key)
+                        harvested.append((x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]))
+                        if len(seen_fam_d) >= 6:
+                            break
+
+            # Build next beam with family diversity (top 5 overall + up to 5 distinct lead families/columns)
+            next_beam: List[Tuple[List[int], float, List[int], List[Tuple[int, ...]]]] = []
+            seen_beam_sigs: set[Tuple[int, ...]] = set()
+            fam_counts: Dict[str, int] = {}
+            for x in nxt_all[:5]:
+                sig_b = tuple(x[7])
+                seen_beam_sigs.add(sig_b)
+                _, f_key = _lead_col_and_family(x[7])
+                fam_counts[f_key] = fam_counts.get(f_key, 0) + 1
+                next_beam.append((x[7], x[0], x[8], x[9]))
+
+            for x in nxt_all:
+                if len(next_beam) >= 10:
+                    break
+                sig_b = tuple(x[7])
+                if sig_b in seen_beam_sigs:
+                    continue
+                _, f_key = _lead_col_and_family(x[7])
+                if fam_counts.get(f_key, 0) < 1:
+                    seen_beam_sigs.add(sig_b)
+                    fam_counts[f_key] = fam_counts.get(f_key, 0) + 1
+                    next_beam.append((x[7], x[0], x[8], x[9]))
+
+            beam = next_beam
+
+        harvested.sort(key=lambda x: (-x[0], -x[2], -x[3], -x[4], -x[5], -x[6], len(x[7])))
+
+        # Deduplicate and select up to 22 diverse finalists for exact 4-window + TP1 Hit% verification
+        finalists: List[List[int]] = []
+        seen_sets: set[Tuple[Tuple[str, str, float], ...]] = set()
+        fam_final_cnt: Dict[str, int] = {}
+        # Pass 1: top 12 overall
+        for item in harvested:
+            ch = item[7]
             sig = tuple((candidates[ci][0], candidates[ci][1], candidates[ci][2]) for ci in ch)
             if sig in seen_sets:
                 continue
-            seen_sets.append(sig)
+            seen_sets.add(sig)
+            _, fk = _lead_col_and_family(ch)
+            fam_final_cnt[fk] = fam_final_cnt.get(fk, 0) + 1
+            finalists.append(ch)
+            if len(finalists) >= 12:
+                break
+        # Pass 2: ensure every discovered lead family has up to 2 representatives
+        for item in harvested:
+            if len(finalists) >= 22:
+                break
+            ch = item[7]
+            sig = tuple((candidates[ci][0], candidates[ci][1], candidates[ci][2]) for ci in ch)
+            if sig in seen_sets:
+                continue
+            _, fk = _lead_col_and_family(ch)
+            if fam_final_cnt.get(fk, 0) < 2:
+                seen_sets.add(sig)
+                fam_final_cnt[fk] = fam_final_cnt.get(fk, 0) + 1
+                finalists.append(ch)
+
+        def _exact_verify_4windows(steps_out: List[Dict[str, Any]]) -> Dict[str, Any]:
+            resolved_ch = self._resolve_chain_steps(steps_out)
+            # Single Walk-Forward pass over eval_s_bits (strict Date < Target, identical to run_weekly_schedule)
+            per_k: List[Tuple[int, float, int, float, str]] = []
+            for sb in eval_s_bits:
+                pos = idx_ds.settled_positions[sb]
+                init_p = (1 << sb) - 1
+                ev = self._evaluate_day_narrowing(
+                    idx_ds=idx_ds,
+                    target_pos=pos,
+                    initial_pool_mask=init_p,
+                    resolved_chain=resolved_ch,
+                    safe_min=safe_min,
+                    record_trace=False,
+                )
+                up_c = ev["up_count"]
+                dn_c = ev["down_count"]
+                fin_n = ev["final_count"]
+                p_dir = ev["predicted_dir"]
+                conf = (max(up_c, dn_c) / fin_n * 100.0) if fin_n > 0 else 50.0
+                act_dir = idx_ds.actual_dirs[pos]
+                is_win = 1 if p_dir == act_dir else 0
+                pchg = float(idx_ds.num_by_col[91][pos] or 0.0)
+                d_pnl = pchg if p_dir == "UP" else -pchg
+
+                kt = self._compute_kalshi_empirical_targets(
+                    idx_ds=idx_ds,
+                    target_pos=pos,
+                    pool_mask=ev["pool_mask"],
+                    predicted_dir=p_dir,
+                    scaling_mode="pct",
+                    include_ladder=False,
+                    include_twins=False,
+                )
+                tp1_obj = kt["tp1"]
+                tp1_hit = 1 if (tp1_obj and tp1_obj["hit"]) else 0
+                wk_key = (
+                    (idx_ds.week_start_dates[pos] or _iso_week_monday(idx_ds.dates[pos])[0])
+                    if tf == "weekly"
+                    else _iso_week_monday(idx_ds.dates[pos])[0]
+                )
+                per_k.append((is_win, d_pnl, tp1_hit, conf, wk_key))
+
+            def _agg_slice(start_off: int) -> Dict[str, Any]:
+                sub = per_k[start_off:]
+                cnt = len(sub)
+                if cnt == 0:
+                    return {
+                        "wins": 0,
+                        "days": 0,
+                        "win_rate_pct": 0.0,
+                        "pnl_usd": 0.0,
+                        "tp1_hits": 0,
+                        "tp1_hit_pct": 0.0,
+                        "win_day_tp1_hit_pct": 0.0,
+                        "avg_confidence_pct": 50.0,
+                        "weeks_80_plus": 0,
+                        "weeks_90_plus": 0,
+                        "total_weeks": 0,
+                    }
+                wins = sum(x[0] for x in sub)
+                pnl = round(sum(x[1] for x in sub), 2)
+                tp1_h = sum(x[2] for x in sub)
+                win_tp1_h = sum(x[2] for x in sub if x[0] == 1)
+                avg_c = round(sum(x[3] for x in sub) / cnt, 1)
+
+                by_wk: Dict[str, List[int]] = {}
+                for x in sub:
+                    by_wk.setdefault(x[4], []).append(x[0])
+                w80 = w90 = 0
+                for arr in by_wk.values():
+                    wr_w = round(sum(arr) / len(arr) * 100.0, 1)
+                    if wr_w >= 80.0:
+                        w80 += 1
+                    if wr_w >= 90.0:
+                        w90 += 1
+
+                return {
+                    "wins": wins,
+                    "days": cnt,
+                    "win_rate_pct": round(wins / cnt * 100.0, 2),
+                    "pnl_usd": pnl,
+                    "tp1_hits": tp1_h,
+                    "tp1_hit_pct": round(tp1_h / cnt * 100.0, 1),
+                    "win_day_tp1_hit_pct": round(win_tp1_h / wins * 100.0, 1) if wins > 0 else 0.0,
+                    "avg_confidence_pct": avg_c,
+                    "weeks_80_plus": w80,
+                    "weeks_90_plus": w90,
+                    "total_weeks": len(by_wk),
+                }
+
+            return {
+                "w1": _agg_slice(off_w1),
+                "w2": _agg_slice(off_w2),
+                "w3": _agg_slice(off_w3),
+                "w4": _agg_slice(0),
+            }
+
+        verified_candidates: List[Dict[str, Any]] = []
+        for ch in finalists:
             steps_out = [
                 {
                     "col_key": candidates[ci][0],
@@ -2596,65 +3194,138 @@ class SmartNarrowingEngine:
                 }
                 for ci in ch
             ]
-            # Verify exact metrics through run_weekly_schedule so displayed numbers match 100.00%
-            ver_short = self.run_weekly_schedule(
-                profile_id,
-                parquet_path,
-                conn,
-                tbl,
-                steps_out,
-                window=short_win_key,
-                min_samples=safe_min,
-                include_pending_52=False,
-                timeframe=tf,
-            )["summary"]
-            ver_long = self.run_weekly_schedule(
-                profile_id,
-                parquet_path,
-                conn,
-                tbl,
-                steps_out,
-                window=long_win_key,
-                min_samples=safe_min,
-                include_pending_52=False,
-                timeframe=tf,
-            )["summary"]
+            lead_ck, _ = _lead_col_and_family(ch)
+            lead_spec = col_spec_by_key.get(lead_ck) or col_spec_by_key[steps_out[0]["col_key"]]
+            fam_key, fam_lbl = get_column_family_info(lead_spec)
 
-            top_chains_out.append(
-                {
-                    "rank": len(top_chains_out) + 1,
-                    "timeframe": tf,
-                    "steps_count": len(steps_out),
-                    "short_window_key": short_win_key,
-                    "long_window_key": long_win_key,
-                    "short_window_label": short_label,
-                    "long_window_label": long_label,
-                    "win_rate_1m": ver_short["overall_win_rate_pct"],
-                    "wins_1m": ver_short["settled_wins"],
-                    "days_1m": ver_short["settled_days"],
-                    "weeks_80_plus_1m": ver_short["weeks_80_plus"],
-                    "weeks_90_plus_1m": ver_short["weeks_90_plus"],
-                    "total_weeks_1m": ver_short["settled_weeks_count"],
-                    "pnl_1m_usd": ver_short["total_pnl_usd"],
-                    "win_rate_3m": ver_long["overall_win_rate_pct"],
-                    "wins_3m": ver_long["settled_wins"],
-                    "days_3m": ver_long["settled_days"],
-                    "pnl_3m_usd": ver_long["total_pnl_usd"],
-                    "coverage_pct": 100.0,
-                    "chain_title": " ← ".join(s["label"] for s in steps_out),
-                    "steps": steps_out,
-                }
-            )
-            if len(top_chains_out) >= 6:
-                break
+            m4 = _exact_verify_4windows(steps_out)
+            s1, s2, s3, s4 = m4["w1"], m4["w2"], m4["w3"], m4["w4"]
+
+            cand_obj: Dict[str, Any] = {
+                "rank": 0,
+                "timeframe": tf,
+                "steps_count": len(steps_out),
+                "lead_col_key": lead_spec.col_key,
+                "lead_col_name": lead_spec.name,
+                "lead_excel_letter": lead_spec.excel_letter,
+                "lead_family_key": fam_key,
+                "lead_family_label": fam_lbl,
+                # Unified 4-window metrics (exact Date < Target / Week_End_Date < Target)
+                "w1_key": win_keys[0],
+                "w2_key": win_keys[1],
+                "w3_key": win_keys[2],
+                "w4_key": win_keys[3],
+                "w1_label": win_labels[0],
+                "w2_label": win_labels[1],
+                "w3_label": win_labels[2],
+                "w4_label": win_labels[3],
+                "w1_win_rate": s1["win_rate_pct"],
+                "w1_wins": s1["wins"],
+                "w1_days": s1["days"],
+                "w1_pnl_usd": s1["pnl_usd"],
+                "w2_win_rate": s2["win_rate_pct"],
+                "w2_wins": s2["wins"],
+                "w2_days": s2["days"],
+                "w2_pnl_usd": s2["pnl_usd"],
+                "w3_win_rate": s3["win_rate_pct"],
+                "w3_wins": s3["wins"],
+                "w3_days": s3["days"],
+                "w3_pnl_usd": s3["pnl_usd"],
+                "w4_win_rate": s4["win_rate_pct"],
+                "w4_wins": s4["wins"],
+                "w4_days": s4["days"],
+                "w4_pnl_usd": s4["pnl_usd"],
+                # Explicit weekly aliases (13W / 26W / 52W / 104W)
+                "win_rate_3m_13w": s1["win_rate_pct"] if tf == "weekly" else s2["win_rate_pct"],
+                "wins_3m_13w": s1["wins"] if tf == "weekly" else s2["wins"],
+                "days_3m_13w": s1["days"] if tf == "weekly" else s2["days"],
+                "win_rate_6m": s2["win_rate_pct"] if tf == "weekly" else s3["win_rate_pct"],
+                "wins_6m": s2["wins"] if tf == "weekly" else s3["wins"],
+                "days_6m": s2["days"] if tf == "weekly" else s3["days"],
+                "pnl_6m_usd": s2["pnl_usd"] if tf == "weekly" else s3["pnl_usd"],
+                "win_rate_1y": s3["win_rate_pct"] if tf == "weekly" else s4["win_rate_pct"],
+                "wins_1y": s3["wins"] if tf == "weekly" else s4["wins"],
+                "days_1y": s3["days"] if tf == "weekly" else s4["days"],
+                "pnl_1y_usd": s3["pnl_usd"] if tf == "weekly" else s4["pnl_usd"],
+                "win_rate_2y": s4["win_rate_pct"] if tf == "weekly" else None,
+                "wins_2y": s4["wins"] if tf == "weekly" else None,
+                "days_2y": s4["days"] if tf == "weekly" else None,
+                "pnl_2y_usd": s4["pnl_usd"] if tf == "weekly" else None,
+                # Kalshi TP1 Hit % & Twin Purity (Avg Confidence %)
+                "tp1_hit_pct": s3["tp1_hit_pct"],
+                "tp1_hits": s3["tp1_hits"],
+                "tp1_hit_pct_6m": s2["tp1_hit_pct"],
+                "win_day_tp1_hit_pct": s3["win_day_tp1_hit_pct"],
+                "avg_confidence_pct": s3["avg_confidence_pct"],
+                "avg_confidence_6m_pct": s2["avg_confidence_pct"],
+                # Backwards-compatible short/medium fields
+                "short_window_key": win_keys[0],
+                "long_window_key": win_keys[1],
+                "short_window_label": win_labels[0],
+                "long_window_label": win_labels[1],
+                "win_rate_1m": s1["win_rate_pct"],
+                "wins_1m": s1["wins"],
+                "days_1m": s1["days"],
+                "weeks_80_plus_1m": s1["weeks_80_plus"],
+                "weeks_90_plus_1m": s1["weeks_90_plus"],
+                "total_weeks_1m": s1["total_weeks"],
+                "pnl_1m_usd": s1["pnl_usd"],
+                "win_rate_3m": s2["win_rate_pct"],
+                "wins_3m": s2["wins"],
+                "days_3m": s2["days"],
+                "pnl_3m_usd": s2["pnl_usd"],
+                "coverage_pct": 100.0,
+                "chain_title": " ← ".join(s["label"] for s in steps_out),
+                "steps": steps_out,
+            }
+            verified_candidates.append(cand_obj)
+
+        if tf == "weekly":
+            verified_candidates.sort(key=lambda c_item: weekly_candidate_sort_key(c_item, target_window))
+        else:
+            def _daily_sort_key(c_item: Dict[str, Any]) -> Tuple[Any, ...]:
+                r1, r2, r3, r4 = (
+                    c_item["w1_win_rate"],
+                    c_item["w2_win_rate"],
+                    c_item["w3_win_rate"],
+                    c_item["w4_win_rate"],
+                )
+                if target_window == "1m":
+                    prim = round(r1, 4)
+                elif target_window == "3m":
+                    prim = round(r2, 4)
+                elif target_window == "1y":
+                    prim = round(r4, 4)
+                else:
+                    prim = round(r1 * 0.50 + r2 * 0.30 + r3 * 0.12 + r4 * 0.08, 4)
+                return (
+                    -prim,
+                    -round(r1, 4),
+                    -round(r2, 4),
+                    -round(r3, 4),
+                    -round(r4, 4),
+                    -round(c_item["tp1_hit_pct"], 4),
+                    -round(c_item["w4_pnl_usd"], 2),
+                    -round(c_item["avg_confidence_pct"], 4),
+                    c_item["steps_count"],
+                )
+
+            verified_candidates.sort(key=_daily_sort_key)
+
+        top_chains_out = verified_candidates[:14]
+        for r_idx, item in enumerate(top_chains_out, start=1):
+            item["rank"] = r_idx
 
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "timeframe": tf,
-            "short_window_key": short_win_key,
-            "long_window_key": long_win_key,
-            "short_window_label": short_label,
-            "long_window_label": long_label,
+            "target_window": target_window,
+            "window_keys": list(win_keys),
+            "window_labels": list(win_labels),
+            "short_window_key": win_keys[0],
+            "long_window_key": win_keys[1],
+            "short_window_label": win_labels[0],
+            "long_window_label": win_labels[1],
             "evaluated_candidates": len(candidates),
             "min_samples": safe_min,
             "max_steps": safe_depth,

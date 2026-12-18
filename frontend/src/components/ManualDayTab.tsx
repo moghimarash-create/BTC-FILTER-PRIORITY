@@ -22,6 +22,7 @@ import {
   RowSummary,
   TimeframeMode,
 } from '../types';
+import { CollapsibleBox } from './CollapsibleBox';
 import { ColumnHeaderFilterBtn, ExcelAutoFilterPopover } from './ExcelAutoFilterPopover';
 import { KalshiTargetLadderPanel } from './KalshiTargetLadderPanel';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
@@ -437,6 +438,29 @@ export const ManualDayTab: React.FC<Props> = ({
 
   return (
     <div className="flex flex-col gap-3">
+      {/* Box 1: Collapsible Quick Group AutoFilter Cards & Helper Controls */}
+      <CollapsibleBox
+        storageKey="tab1_quick_filters"
+        defaultExpanded={true}
+        bodyClassName="p-3 border-t border-slate-200/80 space-y-2.5 bg-slate-50/40"
+        icon={<Filter className="h-4 w-4 text-sky-700" />}
+        title="کارت‌های فیلتر سریع گروه‌های ستونی و قیف Excel AutoFilter (۹۴ ستون A..CP)"
+        summaryPills={
+          stats ? (
+            <>
+              <span className="px-2 py-0.5 rounded bg-slate-900 text-amber-300 font-mono font-bold ltr-num">
+                فیلتر فعال: {filters.filter((f) => f.enabled).length}
+              </span>
+              <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-mono font-bold ltr-num">
+                UP {stats.up_count} / DN {stats.down_count} ({stats.win_rate_pct}%)
+              </span>
+              <span className="px-2 py-0.5 rounded bg-white text-slate-700 border border-slate-200 font-mono font-bold ltr-num">
+                N={stats.total_rows.toLocaleString()}
+              </span>
+            </>
+          ) : null
+        }
+      >
       {/* 1. Manual Mode Helper Controls Card (matching GOLD-FORMULA-PRIORITY FormulaPriorityTab) */}
       <section className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-xs space-y-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -736,6 +760,7 @@ export const ManualDayTab: React.FC<Props> = ({
           </div>
         </div>
       </section>
+      </CollapsibleBox>
 
       {/* 2b. Collapsible Leak-Free (Date < Target) Kalshi Barbell Targets & Strike Fair-Value Panel for Current AutoFilter */}
       <KalshiTargetLadderPanel
@@ -754,13 +779,36 @@ export const ManualDayTab: React.FC<Props> = ({
         onChangeStrikeStep={onChangeStrikeStep}
         collapsible
         defaultExpanded={false}
+        storageKeyPrefix="tab1_kalshi"
         titlePrefix="فیلتر دستی AutoFilter"
         onSelectRefDate={onChangeTargetDate}
         onNotify={onNotify}
       />
 
       {/* 3. Main Excel Data Table with AutoFilter Buttons on EVERY Column Header & Pinned TARGET ★ Row */}
-      <section className="rounded-xl border border-slate-200 overflow-x-auto shadow-xs bg-white">
+      <CollapsibleBox
+        storageKey="tab1_excel_table"
+        defaultExpanded={true}
+        bodyClassName="p-0 border-t border-slate-200"
+        icon={<Columns className="h-4 w-4 text-emerald-700" />}
+        title={`جدول ردیف‌های فیلترشده اکسل و ردیف هدف ★ (${GROUP_SHORT_LABELS[selectedGroupView]})`}
+        summaryPills={
+          stats ? (
+            <>
+              <span className="px-2 py-0.5 rounded bg-slate-900 text-amber-300 font-mono font-bold ltr-num">
+                {stats.total_rows.toLocaleString()} ردیف
+              </span>
+              <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-mono font-bold ltr-num">
+                {stats.up_count}U / {stats.down_count}D ({stats.win_rate_pct}%)
+              </span>
+              <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 font-mono ltr-num">
+                صفحه {data?.pagination.page ?? 1}/{data?.pagination.total_pages ?? 1}
+              </span>
+            </>
+          ) : null
+        }
+      >
+      <div className="overflow-x-auto bg-white">
         {selectedGroupView === 0 ? (
           <table className="w-full text-right text-xs border-collapse" dir="rtl">
             <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-200 text-slate-600 font-mono text-[10px] font-bold uppercase">
@@ -1077,10 +1125,10 @@ export const ManualDayTab: React.FC<Props> = ({
             </tbody>
           </table>
         )}
-      </section>
+      </div>
 
       {/* 4. Bottom Pagination & Copy Selected Rows */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 px-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 px-3.5 py-2.5 border-t border-slate-200 bg-slate-50/70">
         <div className="flex items-center gap-2">
           <span className="ltr-num">
             {data?.pagination.from_row ?? 0}–{data?.pagination.to_row ?? 0}
@@ -1128,6 +1176,7 @@ export const ManualDayTab: React.FC<Props> = ({
           </button>
         </div>
       </div>
+      </CollapsibleBox>
 
       {/* Universal 94-Column Excel AutoFilter Modal Popover */}
       <ExcelAutoFilterPopover

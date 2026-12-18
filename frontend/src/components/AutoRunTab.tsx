@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
-import { CopyCheck, Scale, ShieldCheck, Zap } from 'lucide-react';
+import { CopyCheck, Layers, ListFilter, Scale, ShieldCheck, Zap } from 'lucide-react';
 import { AutoRunResponse, KalshiScalingMode, TimeframeMode } from '../types';
+import { CollapsibleBox } from './CollapsibleBox';
 import { KalshiTargetLadderPanel } from './KalshiTargetLadderPanel';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 
@@ -39,6 +40,40 @@ export const AutoRunTab: React.FC<Props> = ({
     }
     return data?.kalshi_targets?.base_price ?? 0;
   }, [customBasePrice, data?.kalshi_targets?.base_price]);
+
+  const appliedStepsCount = useMemo(
+    () => (data?.steps || []).filter((s) => s.status === 'APPLIED').length,
+    [data?.steps]
+  );
+
+  const stepsSummaryPills = data ? (
+    <>
+      <span className="rounded bg-emerald-50 border border-emerald-300 text-emerald-900 px-2 py-0.5 font-bold">
+        {appliedStepsCount} از {data.steps.length} پله اعمال شد
+      </span>
+      <span className="rounded bg-slate-900 text-amber-300 px-2 py-0.5 font-mono font-extrabold ltr-num">
+        {data.final_count} {isWeekly ? 'هفته همزاد' : 'همزاد'} ({data.up_count}U/{data.down_count}D)
+      </span>
+    </>
+  ) : null;
+
+  const twinsSummaryPills = data ? (
+    <>
+      <span className="rounded bg-sky-50 border border-sky-200 text-sky-900 px-2 py-0.5 font-mono font-bold ltr-num">
+        N={data.final_count} ({data.up_count} UP / {data.down_count} DOWN)
+      </span>
+      <span
+        dir="ltr"
+        className={`rounded border px-2 py-0.5 font-mono font-bold ${
+          data.predicted_dir === 'UP'
+            ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+            : 'bg-rose-50 border-rose-300 text-rose-800'
+        }`}
+      >
+        {data.predicted_dir} {data.win_rate_pct}%
+      </span>
+    </>
+  ) : null;
 
   return (
     <div className="flex flex-col gap-3">
@@ -124,16 +159,19 @@ export const AutoRunTab: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Section 1: Progressive Narrowing Trace Table */}
-      <section className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-xs">
-        <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
-          <h3 className="font-extrabold text-slate-800">
-            ۱. مراحل باریک‌سازی پله‌به‌پله در محدوده دیتای اکسل (حداقل نمونه مجاز:{' '}
-            {data?.min_samples ?? 5} {isWeekly ? 'هفته' : 'ردیف'})
-          </h3>
+      {/* Box 1: Collapsible Progressive Narrowing Trace Table */}
+      <CollapsibleBox
+        storageKey="tab2_narrowing_steps"
+        title={`۱. مراحل باریک‌سازی پله‌به‌پله در محدوده دیتای اکسل (حداقل نمونه مجاز: ${
+          data?.min_samples ?? 5
+        } ${isWeekly ? 'هفته' : 'ردیف'})`}
+        icon={<ListFilter className="h-3.5 w-3.5 text-sky-700" />}
+        summaryPills={stepsSummaryPills}
+        headerRight={
           <span className="font-mono text-[11px] text-slate-400">{data?.query_ms ?? 0} ms</span>
-        </div>
-
+        }
+        bodyClassName="p-0 border-t border-slate-200"
+      >
         <div className="overflow-x-auto">
           <table className="w-full text-xs" dir="rtl">
             <thead className="bg-slate-100 border-b border-slate-200 text-slate-600 font-bold">
@@ -196,15 +234,18 @@ export const AutoRunTab: React.FC<Props> = ({
             </tbody>
           </table>
         </div>
-      </section>
+      </CollapsibleBox>
 
-      {/* Section 2: Kalshi 17:00 ET Barbell Targets & Empirical Strike Fair-Value Ladder (Placed Directly Above Surviving Excel Rows) */}
+      {/* Box 2: Collapsible Kalshi 17:00 ET Barbell Targets, Live Board & Blotter */}
       <KalshiTargetLadderPanel
         kalshi={data?.kalshi_targets}
         profileId={data?.profile_id}
         timeframe={timeframe}
         onSwitchTimeframe={onSwitchTimeframe}
         sourceMode="auto"
+        collapsible
+        defaultExpanded={true}
+        storageKeyPrefix="tab2_kalshi"
         customBasePrice={customBasePrice}
         onChangeCustomBasePrice={onChangeCustomBasePrice}
         scalingMode={scalingMode}
@@ -214,19 +255,25 @@ export const AutoRunTab: React.FC<Props> = ({
         onSelectRefDate={onChangeTargetDate}
       />
 
-      {/* Section 3: Exact Surviving Excel Rows (with Projected_Close column) */}
-      <section className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-xs">
-        <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
-          <h3 className="font-extrabold text-slate-800">
+      {/* Box 3: Collapsible Exact Surviving Excel Rows (with Projected_Close column) */}
+      <CollapsibleBox
+        storageKey="tab2_final_twins"
+        title={
+          <>
             ۲. {isWeekly ? 'هفته‌های نهایی فیلترشده' : 'ردیف‌های نهایی فیلترشده'} از دیتابیس اکسل (
             <span className="font-mono">{data?.final_count ?? 0}</span>{' '}
             {isWeekly ? 'هفته همزاد جمع خام' : 'ردیف مشابه واقعی'})
-          </h3>
+          </>
+        }
+        icon={<Layers className="h-3.5 w-3.5 text-emerald-700" />}
+        summaryPills={twinsSummaryPills}
+        headerRight={
           <span className="text-[11px] text-slate-500">
             کلیک روی تاریخ هر ردیف = انتخاب به عنوان {isWeekly ? 'هفته هدف ★' : 'روز هدف ★'}
           </span>
-        </div>
-
+        }
+        bodyClassName="p-0 border-t border-slate-200"
+      >
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-right" dir="rtl">
             <thead className="bg-slate-100 border-b border-slate-200 text-slate-600 font-mono text-[10px] font-bold uppercase">
@@ -341,7 +388,7 @@ export const AutoRunTab: React.FC<Props> = ({
             </tbody>
           </table>
         </div>
-      </section>
+      </CollapsibleBox>
     </div>
   );
 };

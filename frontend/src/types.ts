@@ -362,15 +362,63 @@ export interface ChainStep {
   label?: string;
 }
 
+export interface ColumnDefaultTolerance {
+  col_key: string;
+  eligible: boolean;
+  mode: 'exact' | 'range';
+  tolerance: number;
+  has_numeric_bounds: boolean;
+  excel_min: number | null;
+  excel_max: number | null;
+  family_key: string;
+  family_label: string;
+}
+
 export interface PriorityChain {
   id: string;
   timeframe?: TimeframeMode;
+  locked_builtin?: boolean;
+  is_discovery_slot?: boolean;
+  discovery_slot?: number;
+  is_empty?: boolean;
+  slot_type?: 'builtin' | 'discovery_1' | 'discovery_2' | 'custom' | string;
   name: string;
   method_badge: string;
   order_mode?: 'priority' | 'largest_freq';
   min_samples: number;
   max_cap?: number | null;
   steps: ChainStep[];
+}
+
+export interface FormulaConsensusItem {
+  chain_id: string;
+  slot_type: 'builtin_1' | 'discovery_1' | 'discovery_2' | string;
+  short_label: string;
+  name: string;
+  predicted_dir: 'UP' | 'DOWN';
+  confidence_pct: number;
+  up_count: number;
+  down_count: number;
+  final_count: number;
+  max_twin_date?: string | null;
+}
+
+export interface FormulaConsensusPayload {
+  ok?: boolean;
+  profile_id?: string;
+  query_ms: number;
+  timeframe: TimeframeMode;
+  target_date: string;
+  strict_walk_forward: boolean;
+  consensus_dir: 'UP' | 'DOWN';
+  agree_count: number;
+  total_evaluated: number;
+  up_votes: number;
+  down_votes: number;
+  is_unanimous: boolean;
+  has_discovery: boolean;
+  badge_text: string;
+  formulas: FormulaConsensusItem[];
 }
 
 export interface AutoStepTrace {
@@ -416,6 +464,7 @@ export interface AutoRunResponse {
   steps: AutoStepTrace[];
   final_rows: RowSummary[];
   kalshi_targets?: KalshiTargetsPayload;
+  formula_consensus?: FormulaConsensusPayload | null;
 }
 
 export interface WeeklyDayItem {
@@ -556,7 +605,58 @@ export interface WeeklyScheduleResponse {
 
 export interface OptimizedChainCandidate {
   rank: number;
+  timeframe?: TimeframeMode;
   steps_count: number;
+  lead_col_key?: string;
+  lead_col_name?: string;
+  lead_excel_letter?: string;
+  lead_family_key?: string;
+  lead_family_label?: string;
+  w1_key?: string;
+  w2_key?: string;
+  w3_key?: string;
+  w4_key?: string;
+  w1_label?: string;
+  w2_label?: string;
+  w3_label?: string;
+  w4_label?: string;
+  w1_win_rate?: number;
+  w1_wins?: number;
+  w1_days?: number;
+  w1_pnl_usd?: number;
+  w2_win_rate?: number;
+  w2_wins?: number;
+  w2_days?: number;
+  w2_pnl_usd?: number;
+  w3_win_rate?: number;
+  w3_wins?: number;
+  w3_days?: number;
+  w3_pnl_usd?: number;
+  w4_win_rate?: number;
+  w4_wins?: number;
+  w4_days?: number;
+  w4_pnl_usd?: number;
+  win_rate_3m_13w?: number;
+  wins_3m_13w?: number;
+  days_3m_13w?: number;
+  win_rate_6m?: number;
+  wins_6m?: number;
+  days_6m?: number;
+  pnl_6m_usd?: number;
+  win_rate_1y?: number;
+  wins_1y?: number;
+  days_1y?: number;
+  pnl_1y_usd?: number;
+  win_rate_2y?: number | null;
+  wins_2y?: number | null;
+  days_2y?: number | null;
+  pnl_2y_usd?: number | null;
+  tp1_hit_pct?: number;
+  tp1_hits?: number;
+  tp1_hit_pct_6m?: number;
+  win_day_tp1_hit_pct?: number;
+  avg_confidence_pct?: number;
+  avg_confidence_6m_pct?: number;
   short_window_label?: string;
   long_window_label?: string;
   win_rate_1m: number;
@@ -579,6 +679,9 @@ export interface OptimizerResponse {
   ok: boolean;
   profile_id: string;
   timeframe?: TimeframeMode;
+  target_window?: string;
+  window_keys?: string[];
+  window_labels?: string[];
   query_ms: number;
   evaluated_candidates: number;
   min_samples: number;

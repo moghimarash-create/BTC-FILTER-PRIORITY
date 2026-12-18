@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { CalendarCheck2, FastForward, RotateCcw, Search, Star, Target } from 'lucide-react';
 import { AutoRunResponse, DatasetAudit, KalshiScalingMode, TimeframeMode } from '../types';
 import { recomputeKalshiEmpiricalView } from '../utils/kalshiEngine';
+import { FormulaConsensusBadge } from './FormulaConsensusBadge';
 import { formatPrice } from './TableBadges';
 
 interface Props {
@@ -10,6 +11,8 @@ interface Props {
   targetDate: string;
   onChangeTargetDate: (nextDate: string) => void;
   liveAuto: AutoRunResponse | null;
+  activeChainId?: string | null;
+  onSelectChainId?: (chainId: string) => void;
   customBasePrice?: number | null;
   onChangeCustomBasePrice?: (next: number | null) => void;
   scalingMode?: KalshiScalingMode;
@@ -31,6 +34,8 @@ export const StickyTargetNavBar: React.FC<Props> = ({
   targetDate,
   onChangeTargetDate,
   liveAuto,
+  activeChainId,
+  onSelectChainId,
   customBasePrice = null,
   onChangeCustomBasePrice,
   scalingMode = 'pct',
@@ -446,6 +451,15 @@ export const StickyTargetNavBar: React.FC<Props> = ({
                 ? `WIN ✓ (${liveAuto.actual_dir})`
                 : `LOSS ✗ (${liveAuto.actual_dir})`}
             </span>
+
+            {liveAuto.formula_consensus && (
+              <FormulaConsensusBadge
+                consensus={liveAuto.formula_consensus}
+                activeChainId={activeChainId}
+                onSelectChainId={onSelectChainId}
+                variant="dark"
+              />
+            )}
           </div>
 
           <span className="text-[10px] text-slate-400 font-sans">

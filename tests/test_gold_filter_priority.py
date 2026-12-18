@@ -1665,5 +1665,390 @@ def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
         assert b_fri["updated_kalshi_targets"]["base_price_source"] == "kalshi_implied_spot"
 
 
+def test_locked_builtin_chains_cannot_be_overwritten_or_deleted(tmp_path: Path) -> None:
+    """
+    Level 4.2: Built-in base formulas (`locked_builtin: True`) in both daily and weekly timeframes
+    must reject any overwrite or deletion attempt with HTTP 400 while allowing read/activation,
+    and `/api/priority-chains` must expose empirical `column_defaults`.
+    """
+    app = create_app(data_dir=tmp_path / "locked_builtins")
+    with TestClient(app) as c:
+        for tf in ("daily", "weekly"):
+            before = c.get("/api/priority-chains", params={"timeframe": tf}).json()
+            assert "column_defaults" in before
+            col_defs = before["column_defaults"]
+            # Numeric column gets empirical range mode & positive tolerance; categorical gets exact mode
+            assert col_defs["Channel_D_Score"]["mode"] == "range"
+            assert col_defs["Channel_D_Score"]["tolerance"] > 0
+            assert col_defs["BCD_Phase"]["mode"] == "exact"
+            assert col_defs["BCD_Phase"]["tolerance"] == 0.0
+            assert col_defs["GEO-FIG"]["mode"] == "exact"
+
+            by_id = {ch["id"]: ch for ch in before["chains"]}
+            locked_ids = [ch["id"] for ch in before["chains"] if ch.get("locked_builtin") is True]
+            assert len(locked_ids) >= 3
+
+            for bid in locked_ids:
+                orig_steps = by_id[bid]["steps"]
+
+                # 1. Attempt to overwrite steps of locked built-in -> MUST return 400
+                ow_res = c.post(
+                    "/api/priority-chains",
+                    json={
+                        "timeframe": tf,
+                        "chain_id": bid,
+                        "name": "Hacked Builtin",
+                        "steps": [
+                            {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0, "enabled": True}
+                        ],
+                    },
+                )
+                assert ow_res.status_code == 400
+
+                # 2. Attempt to delete locked built-in -> MUST return 400
+                del_res = c.post(
+                    "/api/chains",
+                    json={
+                        "timeframe": tf,
+                        "delete_chain_id": bid,
+                    },
+                )
+                assert del_res.status_code == 400
+
+                # 3. Merely activating the locked built-in without mutating it -> MUST succeed (200)
+                act_res = c.post(
+                    "/api/priority-chains",
+                    json={"timeframe": tf, "chain_id": bid},
+                )
+                assert act_res.status_code == 200
+                assert act_res.json()["active_chain_id"] == bid
+
+                # Confirm built-in steps are byte-for-byte unchanged
+                after = c.get("/api/priority-chains", params={"timeframe": tf}).json()
+                after_by_id = {ch["id"]: ch for ch in after["chains"]}
+                assert after_by_id[bid]["steps"] == orig_steps
+
+
+def test_discovery_slots_1_and_2_independent_persistence_and_clear(tmp_path: Path) -> None:
+    """
+    Level 4.2: Permanent `discovery_1` and `discovery_2` slots in both `daily` and `weekly`
+    save independently without mutating built-ins or each other, persist in `priority_chains.json`,
+    and reset cleanly to empty placeholders when cleared.
+    """
+    from backend.storage import StorageManager
+
+    data_dir = tmp_path / "discovery_slots"
+    app = create_app(data_dir=data_dir)
+    with TestClient(app) as c:
+        w_init = c.get("/api/priority-chains", params={"timeframe": "weekly"}).json()
+        d_init = c.get("/api/priority-chains", params={"timeframe": "daily"}).json()
+
+        w_map = {ch["id"]: ch for ch in w_init["chains"]}
+        d_map = {ch["id"]: ch for ch in d_init["chains"]}
+
+        assert w_map["weekly_discovery_1"]["is_empty"] is True
+        assert w_map["weekly_discovery_2"]["is_empty"] is True
+        assert d_map["daily_discovery_1"]["is_empty"] is True
+        assert d_map["daily_discovery_2"]["is_empty"] is True
+
+        steps_w1 = [
+            {"col_key": "Astro_Power_Pct", "mode": "range", "tolerance": 8.0, "enabled": True, "label": None},
+            {"col_key": "Spread_Regime", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": None},
+        ]
+        steps_w2 = [
+            {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": None},
+            {"col_key": "Fast5_Net", "mode": "range", "tolerance": 4.0, "enabled": True, "label": None},
+        ]
+        steps_d1 = [
+            {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": None},
+            {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": None},
+        ]
+
+        # Populate weekly_discovery_1
+        r_w1 = c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "weekly",
+                "chain_id": "weekly_discovery_1",
+                "min_samples": 4,
+                "steps": steps_w1,
+            },
+        )
+        assert r_w1.status_code == 200
+        j_w1 = r_w1.json()
+        assert j_w1["active_chain_id"] == "weekly_discovery_1"
+        w_after_1 = {ch["id"]: ch for ch in j_w1["chains"]}
+        assert w_after_1["weekly_discovery_1"]["is_empty"] is False
+        assert "فرمول کشف ۱" in w_after_1["weekly_discovery_1"]["name"]
+        assert "Astro_Power_Pct" in w_after_1["weekly_discovery_1"]["name"]
+        assert w_after_1["weekly_discovery_2"]["is_empty"] is True
+
+        # Populate weekly_discovery_2 without touching weekly_discovery_1
+        r_w2 = c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "weekly",
+                "chain_id": "weekly_discovery_2",
+                "min_samples": 5,
+                "steps": steps_w2,
+            },
+        )
+        assert r_w2.status_code == 200
+        w_after_2 = {ch["id"]: ch for ch in r_w2.json()["chains"]}
+        assert w_after_2["weekly_discovery_1"]["steps"] == steps_w1
+        assert w_after_2["weekly_discovery_2"]["steps"] == steps_w2
+        assert w_after_2["weekly_discovery_2"]["is_empty"] is False
+
+        # Populate daily_discovery_1 independently
+        r_d1 = c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "daily",
+                "chain_id": "daily_discovery_1",
+                "min_samples": 5,
+                "steps": steps_d1,
+            },
+        )
+        assert r_d1.status_code == 200
+        d_after_1 = {ch["id"]: ch for ch in r_d1.json()["chains"]}
+        assert d_after_1["daily_discovery_1"]["is_empty"] is False
+        assert d_after_1["daily_discovery_2"]["is_empty"] is True
+
+        # Verify disk persistence across a brand-new StorageManager reload
+        reloaded_storage = StorageManager(data_dir=data_dir)
+        persisted_weekly = {
+            ch["id"]: ch for ch in reloaded_storage.load_chains_state(timeframe="weekly")["chains"]
+        }
+        persisted_daily = {
+            ch["id"]: ch for ch in reloaded_storage.load_chains_state(timeframe="daily")["chains"]
+        }
+        assert persisted_weekly["weekly_discovery_1"]["steps"] == steps_w1
+        assert persisted_weekly["weekly_discovery_2"]["steps"] == steps_w2
+        assert persisted_daily["daily_discovery_1"]["steps"] == steps_d1
+        assert persisted_weekly["gold-weekly-raw-default"]["steps"] == w_map["gold-weekly-raw-default"]["steps"]
+
+        # Clear weekly_discovery_1 -> slot remains in list as empty placeholder while weekly_discovery_2 stays intact
+        clr = c.post(
+            "/api/priority-chains",
+            json={"timeframe": "weekly", "delete_chain_id": "weekly_discovery_1"},
+        )
+        assert clr.status_code == 200
+        w_cleared = {ch["id"]: ch for ch in clr.json()["chains"]}
+        assert w_cleared["weekly_discovery_1"]["is_empty"] is True
+        assert w_cleared["weekly_discovery_1"]["steps"] == []
+        assert w_cleared["weekly_discovery_2"]["is_empty"] is False
+        assert w_cleared["weekly_discovery_2"]["steps"] == steps_w2
+
+
+def test_weekly_optimizer_4_exact_windows_tp1_hit_and_anti_overfit_tiebreak(
+    client: TestClient,
+) -> None:
+    """
+    Level 4.3: Verify weekly optimizer evaluates exact 13, 26, 52, and 104 settled weeks
+    (strictly leak-free `Week_End_Date < Target`), computes accurate `tp1_hit_pct`,
+    `avg_confidence_pct`, and `lead_family_label`,
+    and breaks ties on 13W/26W strictly by `52W -> 104W -> TP1% -> 1Y PnL -> Avg Conf%`.
+    """
+    from backend.smart_narrowing import weekly_candidate_sort_key
+
+    # 1. Verify exact anti-overfit tie-break ordering unit contract (ascending sort key: better < worse)
+    base_cand = {
+        "w1_win_rate": 92.31,
+        "w2_win_rate": 88.46,
+        "w3_win_rate": 75.0,
+        "w4_win_rate": 65.0,
+        "tp1_hit_pct": 60.0,
+        "pnl_1y_usd": 500.0,
+        "avg_confidence_pct": 70.0,
+        "steps_count": 4,
+    }
+    higher_52w = {**base_cand, "w3_win_rate": 78.85}
+    higher_104w = {**base_cand, "w4_win_rate": 69.23}
+    higher_tp1 = {**base_cand, "tp1_hit_pct": 68.0}
+    higher_pnl = {**base_cand, "pnl_1y_usd": 900.0}
+    higher_conf = {**base_cand, "avg_confidence_pct": 84.0}
+
+    assert weekly_candidate_sort_key(higher_52w) < weekly_candidate_sort_key(higher_104w)
+    assert weekly_candidate_sort_key(higher_104w) < weekly_candidate_sort_key(higher_tp1)
+    assert weekly_candidate_sort_key(higher_tp1) < weekly_candidate_sort_key(higher_pnl)
+    assert weekly_candidate_sort_key(higher_pnl) < weekly_candidate_sort_key(higher_conf)
+    assert weekly_candidate_sort_key(higher_conf) < weekly_candidate_sort_key(base_cand)
+
+    # 2. Run weekly optimizer with composite anti-overfit ranking
+    res = client.post(
+        "/api/optimizer/optimize",
+        json={
+            "timeframe": "weekly",
+            "min_samples": 4,
+            "max_steps": 4,
+            "target_window": "composite",
+        },
+    )
+    assert res.status_code == 200
+    assert b"NaN" not in res.content
+    assert b"Infinity" not in res.content
+    payload = res.json()
+    cands = payload["chains"]
+    assert len(cands) >= 4
+
+    distinct_families = set()
+    for cand in cands:
+        assert cand["w1_days"] == 13
+        assert cand["w2_days"] == 26
+        assert cand["w3_days"] == 52
+        assert cand["w4_days"] == 104
+        assert cand["days_3m_13w"] == 13
+        assert cand["days_6m"] == 26
+        assert cand["days_1y"] == 52
+        assert cand["days_2y"] == 104
+        assert 0 <= cand["w1_wins"] <= 13
+        assert 0 <= cand["w2_wins"] <= 26
+        assert 0 <= cand["w3_wins"] <= 52
+        assert 0 <= cand["w4_wins"] <= 104
+        assert 0.0 <= cand["tp1_hit_pct"] <= 100.0
+        assert 50.0 <= cand["avg_confidence_pct"] <= 100.0
+        assert cand["lead_family_key"]
+        assert cand["lead_family_label"]
+        distinct_families.add(cand["lead_family_key"])
+
+    # Diverse lead column families should be represented in the candidate pool
+    assert len(distinct_families) >= 2
+
+    # Confirm candidates are sorted in ascending order of negated weekly_candidate_sort_key
+    keys = [weekly_candidate_sort_key(c) for c in cands]
+    assert keys == sorted(keys)
+
+    # Cross-verify Top #1 candidate's 26W and 52W win counts & TP1 Hit% against explicit Walk-Forward schedule
+    top1 = cands[0]
+    sched_26w = client.post(
+        "/api/weekly/schedule",
+        json={
+            "timeframe": "weekly",
+            "window": "6m",
+            "min_samples": 4,
+            "include_pending_52": False,
+            "steps": top1["steps"],
+        },
+    ).json()
+    assert sched_26w["summary"]["settled_days"] == 26
+    assert sched_26w["summary"]["settled_wins"] == top1["wins_6m"]
+    assert sched_26w["summary"]["overall_tp1_hit_pct"] == pytest.approx(
+        top1.get("tp1_hit_pct_6m", top1["tp1_hit_pct"]), abs=0.2
+    )
+
+    # 3. Also verify daily optimizer returns all 4 exact daily windows + TP1% + Avg Confidence%
+    res_d = client.post(
+        "/api/optimizer/optimize",
+        json={
+            "timeframe": "daily",
+            "min_samples": 5,
+            "max_steps": 4,
+            "target_window": "composite",
+        },
+    )
+    assert res_d.status_code == 200
+    assert b"NaN" not in res_d.content
+    d_top = res_d.json()["chains"][0]
+    assert d_top["w1_days"] >= 18
+    assert d_top["w2_days"] > d_top["w1_days"]
+    assert d_top["w3_days"] > d_top["w2_days"]
+    assert d_top["w4_days"] > d_top["w3_days"]
+    assert 0.0 <= d_top["tp1_hit_pct"] <= 100.0
+    assert 50.0 <= d_top["avg_confidence_pct"] <= 100.0
+
+
+def test_formula_consensus_leak_free_and_safe_json(tmp_path: Path) -> None:
+    """
+    Level 4.4: Verify live Formula Consensus across Base 1 + Discovery 1 + Discovery 2
+    enforces strict Walk-Forward `Date < Target` (`max_twin_date < target_date`),
+    accurately reports unanimous (`3 از 3 ★`) vs split (`2 از 3 ⚠️`) consensus,
+    and emits zero NaN/Inf.
+    """
+    app = create_app(data_dir=tmp_path / "consensus_check")
+    with TestClient(app) as c:
+        # 1. Initially only Base 1 is populated (discovery_1 and discovery_2 are empty) -> total_evaluated == 1
+        r1 = c.get(
+            "/api/priority-chains/consensus",
+            params={"timeframe": "weekly", "target_date": "2026-12-18"},
+        )
+        assert r1.status_code == 200
+        assert b"NaN" not in r1.content
+        fc1 = r1.json()
+        assert fc1["total_evaluated"] == 1
+        assert fc1["is_unanimous"] is True
+        assert fc1["strict_walk_forward"] is True
+        assert fc1["formulas"][0]["max_twin_date"] < "2026-12-18"
+        base_dir = fc1["consensus_dir"]
+
+        # 2. Populate weekly_discovery_1 and weekly_discovery_2 and test 3-formula consensus
+        c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "weekly",
+                "chain_id": "weekly_discovery_1",
+                "min_samples": 4,
+                "steps": [
+                    {"col_key": "Astro_Power_Pct", "mode": "range", "tolerance": 8.0, "enabled": True},
+                    {"col_key": "Spread_Regime", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                ],
+            },
+        )
+        c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "weekly",
+                "chain_id": "weekly_discovery_2",
+                "min_samples": 4,
+                "steps": [
+                    {"col_key": "Channel_C_Score", "mode": "range", "tolerance": 15.0, "enabled": True},
+                    {"col_key": "Sun_Pol", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                ],
+            },
+        )
+
+        # Check via both /api/chains/consensus and /api/auto/run
+        r3 = c.get(
+            "/api/chains/consensus",
+            params={"timeframe": "weekly", "target_date": "2026-12-18"},
+        )
+        assert r3.status_code == 200
+        assert b"NaN" not in r3.content
+        assert b"Infinity" not in r3.content
+        fc3 = r3.json()
+        assert fc3["total_evaluated"] == 3
+        assert fc3["has_discovery"] is True
+        assert len(fc3["formulas"]) == 3
+        assert [it["short_label"] for it in fc3["formulas"]] == ["پایه ۱", "کشف ۱", "کشف ۲"]
+        assert fc3["strict_walk_forward"] is True
+        for it in fc3["formulas"]:
+            assert it["predicted_dir"] in ("UP", "DOWN")
+            assert it["max_twin_date"] < "2026-12-18"
+
+        if fc3["agree_count"] == 3:
+            assert fc3["is_unanimous"] is True
+            assert "★" in fc3["badge_text"]
+        else:
+            assert fc3["is_unanimous"] is False
+            assert "⚠️" in fc3["badge_text"]
+        assert base_dir in ("UP", "DOWN")
+
+        # Confirm /api/auto/run embeds the exact same formula_consensus payload on historical dates too
+        auto_hist = c.post(
+            "/api/auto/run",
+            json={
+                "timeframe": "weekly",
+                "target_date": "2026-11-27",
+                "min_samples": 4,
+            },
+        )
+        assert auto_hist.status_code == 200
+        assert b"NaN" not in auto_hist.content
+        fc_hist = auto_hist.json()["formula_consensus"]
+        assert fc_hist["total_evaluated"] == 3
+        assert fc_hist["strict_walk_forward"] is True
+        for it in fc_hist["formulas"]:
+            assert it["max_twin_date"] < "2026-11-27"
+
+
 
 

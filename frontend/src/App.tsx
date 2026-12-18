@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import { api } from './api';
 import { AutoRunTab } from './components/AutoRunTab';
+import { CollapsibleProvider } from './components/CollapsibleBox';
 import { HeaderBar } from './components/HeaderBar';
 import { ManualDayTab } from './components/ManualDayTab';
 import { PriorityFormulaPanel } from './components/PriorityFormulaPanel';
@@ -13,6 +14,7 @@ import {
   ActiveTab,
   AutoRunResponse,
   ChainStep,
+  ColumnDefaultTolerance,
   ColumnSchemaItem,
   DatasetAudit,
   DatasetProfile,
@@ -23,6 +25,12 @@ import {
   TimeframeMode,
   WeeklyScheduleResponse,
 } from './types';
+
+interface WorkingChainDraft {
+  chainId: string;
+  steps: ChainStep[];
+  order_mode: 'priority' | 'largest_freq';
+}
 
 export const App: React.FC = () => {
   const [timeframe, setTimeframe] = useState<TimeframeMode>('daily');
@@ -52,10 +60,16 @@ export const App: React.FC = () => {
   const [page, setPage] = useState<number>(1);
   const [manualData, setManualData] = useState<ManualDayResponse | null>(null);
 
-  // Priority Chains & Live Scorecard / Auto / Weekly states
+  // Priority Chains, Empirical Column Defaults & Live Working Draft states
   const [chainsByTf, setChainsByTf] = useState<Record<TimeframeMode, PriorityChain[]>>({
     daily: [],
     weekly: [],
+  });
+  const [colDefaultsByTf, setColDefaultsByTf] = useState<
+    Record<TimeframeMode, Record<string, ColumnDefaultTolerance>>
+  >({
+    daily: {},
+    weekly: {},
   });
   const [activeChainIdByTf, setActiveChainIdByTf] = useState<Record<TimeframeMode, string>>({
     daily: 'gold-weekly-90plus',
@@ -63,6 +77,7 @@ export const App: React.FC = () => {
   });
   const [chains, setChains] = useState<PriorityChain[]>([]);
   const [activeChainId, setActiveChainId] = useState<string>('gold-weekly-90plus');
+  const [workingDraft, setWorkingDraft] = useState<WorkingChainDraft | null>(null);
   const [minSamples, setMinSamples] = useState<number>(5);
   const [autoData, setAutoData] = useState<AutoRunResponse | null>(null);
 
@@ -111,6 +126,12 @@ export const App: React.FC = () => {
           tfActiveId = chainRes.active_chain_id;
           setChainsByTf((prev) => ({ ...prev, [nextTf]: tfChains }));
           setActiveChainIdByTf((prev) => ({ ...prev, [nextTf]: tfActiveId }));
+          if (chainRes.column_defaults) {
+            setColDefaultsByTf((prev) => ({
+              ...prev,
+              [nextTf]: chainRes.column_defaults || {},
+            }));
+          }
         }
         const tfActiveChain = tfChains.find((c) => c.id === tfActiveId) || tfChains[0] || null;
         const nextTarget =
@@ -122,6 +143,7 @@ export const App: React.FC = () => {
               '2026-12-18'
             : audit?.last_settled_date || audit?.max_date || '2026-12-16');
 
+        setWorkingDraft(null);
         setTimeframe(nextTf);
         setChains(tfChains);
         setActiveChainId(tfActiveId);
@@ -167,12 +189,17 @@ export const App: React.FC = () => {
         daily: dailyChainRes.chains,
         weekly: weeklyChainRes.chains,
       });
+      setColDefaultsByTf({
+        daily: dailyChainRes.column_defaults || {},
+        weekly: weeklyChainRes.column_defaults || {},
+      });
       setActiveChainIdByTf({
         daily: dailyChainRes.active_chain_id,
         weekly: weeklyChainRes.active_chain_id,
       });
       setChains(dailyChainRes.chains);
       setActiveChainId(dailyChainRes.active_chain_id);
+      setWorkingDraft(null);
       setMinSamples(dailyChainRes.active_chain?.min_samples ?? 5);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در راه‌اندازی اولیه', true);
@@ -185,6 +212,40 @@ export const App: React.FC = () => {
 
   const activeChain = chains.find((c) => c.id === activeChainId) || chains[0] || null;
 
+  // Fallback starter steps when user selects an empty discovery slot before saving into it
+  const starterBuiltinSteps = useMemo(() => {
+    const base = chains.find((c) => c.locked_builtin) || chains[0];
+    return base?.steps || [];
+  }, [chains]);
+
+  const effectiveSteps = useMemo<ChainStep[]>(() => {
+    if (!activeChain) return [];
+    if (workingDraft && workingDraft.chainId === activeChain.id) {
+      return workingDraft.steps;
+    }
+    if (activeChain.is_empty && (!activeChain.steps || activeChain.steps.length === 0)) {
+      return starterBuiltinSteps;
+    }
+    return activeChain.steps || [];
+  }, [activeChain, workingDraft, starterBuiltinSteps]);
+
+  const effectiveOrderMode = useMemo<'priority' | 'largest_freq'>(() => {
+    if (workingDraft && activeChain && workingDraft.chainId === activeChain.id) {
+      return workingDraft.order_mode;
+    }
+    return activeChain?.order_mode || 'priority';
+  }, [activeChain, workingDraft]);
+
+  const effectiveActiveChain = useMemo<PriorityChain | null>(() => {
+    if (!activeChain) return null;
+    return {
+      ...activeChain,
+      steps: effectiveSteps,
+      order_mode: effectiveOrderMode,
+      min_samples: minSamples,
+    };
+  }, [activeChain, effectiveSteps, effectiveOrderMode, minSamples]);
+
   // Always keep Live Auto-Narrowing fresh for the Sticky Target Bar AND Auto Tab (~1ms query)
   const refreshAuto = useCallback(async () => {
     if (!activeProfileId || !activeChain) return;
@@ -196,15 +257,24 @@ export const App: React.FC = () => {
         include_today: false,
         min_samples: minSamples,
         max_cap: activeChain.max_cap ?? null,
-        order_mode: activeChain.order_mode || 'priority',
+        order_mode: effectiveOrderMode,
         method_badge: activeChain.method_badge,
-        steps: activeChain.steps,
+        steps: effectiveSteps,
       });
       setAutoData(res);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در اجرای خودکار هدف', true);
     }
-  }, [activeProfileId, timeframe, targetDate, minSamples, activeChain, notify]);
+  }, [
+    activeProfileId,
+    timeframe,
+    targetDate,
+    minSamples,
+    activeChain,
+    effectiveOrderMode,
+    effectiveSteps,
+    notify,
+  ]);
 
   useEffect(() => {
     refreshAuto();
@@ -220,9 +290,9 @@ export const App: React.FC = () => {
         window: weeklyWindow,
         min_samples: minSamples,
         max_cap: activeChain.max_cap ?? null,
-        order_mode: activeChain.order_mode || 'priority',
+        order_mode: effectiveOrderMode,
         include_pending_52: includePending52,
-        steps: activeChain.steps,
+        steps: effectiveSteps,
         scaling_mode: kalshiScalingMode,
       });
       setWeeklyData(res);
@@ -235,6 +305,8 @@ export const App: React.FC = () => {
     weeklyWindow,
     minSamples,
     activeChain,
+    effectiveOrderMode,
+    effectiveSteps,
     includePending52,
     kalshiScalingMode,
     notify,
@@ -375,24 +447,79 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSaveChain = async (payload: {
-    chain_id?: string;
-    name?: string;
-    method_badge?: string;
-    order_mode?: 'priority' | 'largest_freq';
-    min_samples?: number;
-    max_cap?: number | null;
-    steps?: ChainStep[];
-    reset_defaults?: boolean;
-    delete_chain_id?: string;
-  }) => {
-    const res = await api.savePriorityChain({ ...payload, timeframe });
-    setChainsByTf((prev) => ({ ...prev, [timeframe]: res.chains }));
-    setActiveChainIdByTf((prev) => ({ ...prev, [timeframe]: res.active_chain_id }));
-    setChains(res.chains);
-    setActiveChainId(res.active_chain_id);
-    setMinSamples(res.active_chain?.min_samples ?? (timeframe === 'weekly' ? 4 : 5));
-  };
+  const handleSaveChain = useCallback(
+    async (payload: {
+      chain_id?: string;
+      name?: string;
+      method_badge?: string;
+      order_mode?: 'priority' | 'largest_freq';
+      min_samples?: number;
+      max_cap?: number | null;
+      steps?: ChainStep[];
+      reset_defaults?: boolean;
+      delete_chain_id?: string;
+    }) => {
+      try {
+        const res = await api.savePriorityChain({ ...payload, timeframe });
+        setWorkingDraft(null);
+        setChainsByTf((prev) => ({ ...prev, [timeframe]: res.chains }));
+        setActiveChainIdByTf((prev) => ({ ...prev, [timeframe]: res.active_chain_id }));
+        if (res.column_defaults) {
+          setColDefaultsByTf((prev) => ({
+            ...prev,
+            [timeframe]: res.column_defaults || prev[timeframe],
+          }));
+        }
+        setChains(res.chains);
+        setActiveChainId(res.active_chain_id);
+        setMinSamples(res.active_chain?.min_samples ?? (timeframe === 'weekly' ? 4 : 5));
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : 'خطا در ذخیره فرمول اولویت', true);
+        throw err;
+      }
+    },
+    [timeframe, notify]
+  );
+
+  const handleUpdateWorkingChain = useCallback(
+    async (patch: {
+      steps?: ChainStep[];
+      min_samples?: number;
+      order_mode?: 'priority' | 'largest_freq';
+    }) => {
+      if (!activeChain) return;
+      const nextSteps = patch.steps ?? effectiveSteps;
+      const nextOrderMode = patch.order_mode ?? effectiveOrderMode;
+      const nextMinSamples = patch.min_samples ?? minSamples;
+
+      if (patch.min_samples !== undefined) {
+        setMinSamples(patch.min_samples);
+      }
+
+      // Locked built-in formulas (and empty discovery placeholders prior to explicit slot save)
+      // update live in memory without mutating protected built-ins on disk
+      if (activeChain.locked_builtin || activeChain.is_empty) {
+        setWorkingDraft({
+          chainId: activeChain.id,
+          steps: nextSteps,
+          order_mode: nextOrderMode,
+        });
+        return;
+      }
+
+      // Populated discovery slots & custom formulas persist directly to /app/data/priority_chains.json
+      await handleSaveChain({
+        chain_id: activeChain.id,
+        name: activeChain.name,
+        method_badge: activeChain.method_badge,
+        order_mode: nextOrderMode,
+        min_samples: nextMinSamples,
+        max_cap: activeChain.max_cap ?? null,
+        steps: nextSteps,
+      });
+    },
+    [activeChain, effectiveSteps, effectiveOrderMode, minSamples, handleSaveChain]
+  );
 
   const handleDownloadXlsx = async () => {
     setIsDownloading(true);
@@ -418,216 +545,236 @@ export const App: React.FC = () => {
   };
 
   const activeProfile = profiles.find((p) => p.id === activeProfileId) || null;
+  const isLockedDraftModified = Boolean(
+    activeChain?.locked_builtin && workingDraft && workingDraft.chainId === activeChain.id
+  );
 
   return (
-    <div dir="rtl" className="min-h-[100dvh] flex flex-col bg-[#F8FAFC] text-slate-900">
-      {toast && (
-        <div
-          className={`fixed bottom-4 left-4 z-50 max-w-md px-3.5 py-2.5 rounded-lg border shadow-lg text-xs font-bold flex items-center justify-between gap-3 ${
-            toast.isError
-              ? 'bg-rose-50 border-rose-300 text-rose-800'
-              : 'bg-white border-sky-300 text-slate-800'
-          }`}
-        >
-          <span>{toast.msg}</span>
-          <button
-            type="button"
-            onClick={() => setToast(null)}
-            className="text-slate-400 hover:text-slate-700"
+    <CollapsibleProvider>
+      <div dir="rtl" className="min-h-[100dvh] flex flex-col bg-[#F8FAFC] text-slate-900">
+        {toast && (
+          <div
+            className={`fixed bottom-4 left-4 z-50 max-w-md px-3.5 py-2.5 rounded-lg border shadow-lg text-xs font-bold flex items-center justify-between gap-3 ${
+              toast.isError
+                ? 'bg-rose-50 border-rose-300 text-rose-800'
+                : 'bg-white border-sky-300 text-slate-800'
+            }`}
           >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+            <span>{toast.msg}</span>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              className="text-slate-400 hover:text-slate-700"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
-      <HeaderBar
-        timeframe={timeframe}
-        onChangeTimeframe={(tf) => handleSwitchTimeframe(tf)}
-        activeTab={activeTab}
-        onChangeTab={setActiveTab}
-        includeToday={includeToday}
-        onToggleIncludeToday={() => {
-          setPage(1);
-          setIncludeToday((v) => !v);
-        }}
-        onSync={handleSync}
-        isSyncing={isSyncing}
-        onUploadFile={handleUploadFile}
-        isUploading={isUploading}
-        onOpenSettings={() => setSettingsOpen(true)}
-        activeProfile={activeProfile}
-        audit={audit}
-        activeChain={activeChain}
-      />
-
-      <main className="flex-1 max-w-[1640px] mx-auto w-full px-4 py-3 flex flex-col gap-3">
-        {/* 1. Win/Loss Scorecard + Ordered Priority Column Chain Panel */}
-        <PriorityFormulaPanel
+        <HeaderBar
           timeframe={timeframe}
-          allColumns={allColumns}
-          chains={chains}
-          activeChain={activeChain}
-          scorecardWindow={weeklyWindow}
-          onChangeScorecardWindow={setWeeklyWindow}
-          scorecardData={weeklyData}
-          minSamples={minSamples}
-          onChangeMinSamples={setMinSamples}
-          onSaveChain={handleSaveChain}
-          onCopyChainToManualFilters={handleCopyChainToManualFilters}
-          onOpenWeeklyTab={() => setActiveTab('weekly')}
-          onNotify={notify}
-        />
-
-        {/* 2. Sticky Target Day & Week Navigation + Live Signal & TP2 17:00 Strip */}
-        <StickyTargetNavBar
-          timeframe={timeframe}
+          onChangeTimeframe={(tf) => handleSwitchTimeframe(tf)}
+          activeTab={activeTab}
+          onChangeTab={setActiveTab}
+          includeToday={includeToday}
+          onToggleIncludeToday={() => {
+            setPage(1);
+            setIncludeToday((v) => !v);
+          }}
+          onSync={handleSync}
+          isSyncing={isSyncing}
+          onUploadFile={handleUploadFile}
+          isUploading={isUploading}
+          onOpenSettings={() => setSettingsOpen(true)}
+          activeProfile={activeProfile}
           audit={audit}
-          targetDate={targetDate}
-          onChangeTargetDate={handleSelectTargetDate}
-          liveAuto={autoData}
-          customBasePrice={customBasePrice}
-          onChangeCustomBasePrice={setCustomBasePrice}
-          scalingMode={kalshiScalingMode}
-          strikeStep={kalshiStrikeStep}
+          activeChain={effectiveActiveChain}
         />
 
-        {/* 3. Active Mode Content */}
-        {activeTab === 'manual' && (
-          <ManualDayTab
-            profileId={activeProfileId}
-            timeframe={timeframe}
-            onSwitchTimeframe={handleSwitchTimeframe}
-            allColumns={allColumns}
-            targetDate={targetDate}
-            onChangeTargetDate={handleSelectTargetDate}
-            dayFilter={dayFilter}
-            onChangeDayFilter={setDayFilter}
-            includeToday={includeToday}
-            dateSearch={dateSearch}
-            onChangeDateSearch={setDateSearch}
-            filters={manualFilters}
-            onChangeFilters={setManualFilters}
-            extraCols={extraCols}
-            onChangeExtraCols={setExtraCols}
-            fullColumns={fullColumns}
-            onSetFullColumns={setFullColumns}
-            page={page}
-            onChangePage={setPage}
-            data={manualData}
-            onCopyPriorityChainToManual={handleCopyChainToManualFilters}
-            onDownloadXlsx={handleDownloadXlsx}
-            isDownloading={isDownloading}
-            onNotify={(m) => notify(m)}
-            customBasePrice={customBasePrice}
-            onChangeCustomBasePrice={setCustomBasePrice}
-            scalingMode={kalshiScalingMode}
-            onChangeScalingMode={setKalshiScalingMode}
-            strikeStep={kalshiStrikeStep}
-            onChangeStrikeStep={setKalshiStrikeStep}
-          />
-        )}
-
-        {activeTab === 'auto' && (
-          <AutoRunTab
-            timeframe={timeframe}
-            onSwitchTimeframe={handleSwitchTimeframe}
-            targetDate={targetDate}
-            onChangeTargetDate={handleSelectTargetDate}
-            data={autoData}
-            onCopyToManualFilters={handleCopyChainToManualFilters}
-            customBasePrice={customBasePrice}
-            onChangeCustomBasePrice={setCustomBasePrice}
-            scalingMode={kalshiScalingMode}
-            onChangeScalingMode={setKalshiScalingMode}
-            strikeStep={kalshiStrikeStep}
-            onChangeStrikeStep={setKalshiStrikeStep}
-          />
-        )}
-
-        {activeTab === 'weekly' && (
-          <WeeklyScheduleTab
-            profileId={activeProfileId}
-            timeframe={timeframe}
-            onSwitchTimeframe={handleSwitchTimeframe}
-            windowRange={weeklyWindow}
-            onChangeWindowRange={setWeeklyWindow}
-            includePending52={includePending52}
-            onTogglePending52={() => setIncludePending52((v) => !v)}
-            minSamples={minSamples}
-            activeChain={activeChain}
-            data={weeklyData}
-            onJumpToManualWithDay={(d) => {
-              handleSelectTargetDate(d);
-              setActiveTab('manual');
-            }}
-            scalingMode={kalshiScalingMode}
-            onChangeScalingMode={setKalshiScalingMode}
-            strikeStep={kalshiStrikeStep}
-            onChangeStrikeStep={setKalshiStrikeStep}
-          />
-        )}
-
-        {activeTab === 'optimizer' && (
-          <PriorityOptimizerTab
-            profileId={activeProfileId}
+        <main className="flex-1 max-w-[1640px] mx-auto w-full px-4 py-3 flex flex-col gap-3">
+          {/* 1. Win/Loss Scorecard + Ordered Priority Column Chain Panel */}
+          <PriorityFormulaPanel
             timeframe={timeframe}
             allColumns={allColumns}
-            activeChain={activeChain}
+            columnDefaults={colDefaultsByTf[timeframe]}
             chains={chains}
+            activeChain={activeChain}
+            workingSteps={effectiveSteps}
+            workingOrderMode={effectiveOrderMode}
+            isLockedDraftModified={isLockedDraftModified}
+            onRevertLockedDraft={() => {
+              setWorkingDraft(null);
+              setMinSamples(activeChain?.min_samples ?? (timeframe === 'weekly' ? 4 : 5));
+            }}
+            formulaConsensus={autoData?.formula_consensus}
+            scorecardWindow={weeklyWindow}
+            onChangeScorecardWindow={setWeeklyWindow}
+            scorecardData={weeklyData}
+            minSamples={minSamples}
+            onChangeMinSamples={setMinSamples}
+            onUpdateWorkingChain={handleUpdateWorkingChain}
             onSaveChain={handleSaveChain}
+            onCopyChainToManualFilters={handleCopyChainToManualFilters}
+            onOpenWeeklyTab={() => setActiveTab('weekly')}
             onNotify={notify}
           />
-        )}
-      </main>
 
-      <ProfileSettingsModal
-        isOpen={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        profiles={profiles}
-        activeProfileId={activeProfileId}
-        hasServiceAccountEnv={hasServiceAccountEnv}
-        onSwitchProfile={async (id) => {
-          const res = await api.activateProfile(id);
-          setProfiles(res.profiles);
-          setActiveProfileId(res.active_profile_id);
-          setManualFilters([]);
-          setCustomBasePrice(null);
-          if (res.active_audit) {
-            setAudit(res.active_audit);
-            if (timeframe === 'weekly' && (res.active_audit.weekly_rows ?? 0) === 0) {
-              await handleSwitchTimeframe(
-                'daily',
-                res.active_audit.last_settled_date || res.active_audit.max_date
-              );
-            } else if (timeframe === 'weekly') {
-              setTargetDate(
-                res.active_audit.weekly_first_pending_date ||
-                  res.active_audit.weekly_last_settled_date ||
-                  res.active_audit.weekly_max_date ||
-                  '2026-12-18'
-              );
-            } else {
-              setTargetDate(res.active_audit.last_settled_date || res.active_audit.max_date);
+          {/* 2. Sticky Target Day & Week Navigation + Live Signal, Consensus & TP2 17:00 Strip */}
+          <StickyTargetNavBar
+            timeframe={timeframe}
+            audit={audit}
+            targetDate={targetDate}
+            onChangeTargetDate={handleSelectTargetDate}
+            liveAuto={autoData}
+            activeChainId={activeChain?.id}
+            onSelectChainId={(cid) => {
+              handleSaveChain({ chain_id: cid }).catch(() => {});
+            }}
+            customBasePrice={customBasePrice}
+            onChangeCustomBasePrice={setCustomBasePrice}
+            scalingMode={kalshiScalingMode}
+            strikeStep={kalshiStrikeStep}
+          />
+
+          {/* 3. Active Mode Content */}
+          {activeTab === 'manual' && (
+            <ManualDayTab
+              profileId={activeProfileId}
+              timeframe={timeframe}
+              onSwitchTimeframe={handleSwitchTimeframe}
+              allColumns={allColumns}
+              targetDate={targetDate}
+              onChangeTargetDate={handleSelectTargetDate}
+              dayFilter={dayFilter}
+              onChangeDayFilter={setDayFilter}
+              includeToday={includeToday}
+              dateSearch={dateSearch}
+              onChangeDateSearch={setDateSearch}
+              filters={manualFilters}
+              onChangeFilters={setManualFilters}
+              extraCols={extraCols}
+              onChangeExtraCols={setExtraCols}
+              fullColumns={fullColumns}
+              onSetFullColumns={setFullColumns}
+              page={page}
+              onChangePage={setPage}
+              data={manualData}
+              onCopyPriorityChainToManual={handleCopyChainToManualFilters}
+              onDownloadXlsx={handleDownloadXlsx}
+              isDownloading={isDownloading}
+              onNotify={(m) => notify(m)}
+              customBasePrice={customBasePrice}
+              onChangeCustomBasePrice={setCustomBasePrice}
+              scalingMode={kalshiScalingMode}
+              onChangeScalingMode={setKalshiScalingMode}
+              strikeStep={kalshiStrikeStep}
+              onChangeStrikeStep={setKalshiStrikeStep}
+            />
+          )}
+
+          {activeTab === 'auto' && (
+            <AutoRunTab
+              timeframe={timeframe}
+              onSwitchTimeframe={handleSwitchTimeframe}
+              targetDate={targetDate}
+              onChangeTargetDate={handleSelectTargetDate}
+              data={autoData}
+              onCopyToManualFilters={handleCopyChainToManualFilters}
+              customBasePrice={customBasePrice}
+              onChangeCustomBasePrice={setCustomBasePrice}
+              scalingMode={kalshiScalingMode}
+              onChangeScalingMode={setKalshiScalingMode}
+              strikeStep={kalshiStrikeStep}
+              onChangeStrikeStep={setKalshiStrikeStep}
+            />
+          )}
+
+          {activeTab === 'weekly' && (
+            <WeeklyScheduleTab
+              profileId={activeProfileId}
+              timeframe={timeframe}
+              onSwitchTimeframe={handleSwitchTimeframe}
+              windowRange={weeklyWindow}
+              onChangeWindowRange={setWeeklyWindow}
+              includePending52={includePending52}
+              onTogglePending52={() => setIncludePending52((v) => !v)}
+              minSamples={minSamples}
+              activeChain={effectiveActiveChain}
+              data={weeklyData}
+              onJumpToManualWithDay={(d) => {
+                handleSelectTargetDate(d);
+                setActiveTab('manual');
+              }}
+              scalingMode={kalshiScalingMode}
+              onChangeScalingMode={setKalshiScalingMode}
+              strikeStep={kalshiStrikeStep}
+              onChangeStrikeStep={setKalshiStrikeStep}
+            />
+          )}
+
+          {activeTab === 'optimizer' && (
+            <PriorityOptimizerTab
+              profileId={activeProfileId}
+              timeframe={timeframe}
+              allColumns={allColumns}
+              activeChain={activeChain}
+              chains={chains}
+              onSaveChain={handleSaveChain}
+              onNotify={notify}
+            />
+          )}
+        </main>
+
+        <ProfileSettingsModal
+          isOpen={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
+          profiles={profiles}
+          activeProfileId={activeProfileId}
+          hasServiceAccountEnv={hasServiceAccountEnv}
+          onSwitchProfile={async (id) => {
+            const res = await api.activateProfile(id);
+            setWorkingDraft(null);
+            setProfiles(res.profiles);
+            setActiveProfileId(res.active_profile_id);
+            setManualFilters([]);
+            setCustomBasePrice(null);
+            if (res.active_audit) {
+              setAudit(res.active_audit);
+              if (timeframe === 'weekly' && (res.active_audit.weekly_rows ?? 0) === 0) {
+                await handleSwitchTimeframe(
+                  'daily',
+                  res.active_audit.last_settled_date || res.active_audit.max_date
+                );
+              } else if (timeframe === 'weekly') {
+                setTargetDate(
+                  res.active_audit.weekly_first_pending_date ||
+                    res.active_audit.weekly_last_settled_date ||
+                    res.active_audit.weekly_max_date ||
+                    '2026-12-18'
+                );
+              } else {
+                setTargetDate(res.active_audit.last_settled_date || res.active_audit.max_date);
+              }
             }
-          }
-        }}
-        onCreateProfile={async (p) => {
-          const res = await api.createProfile(p);
-          setProfiles(res.profiles);
-          setActiveProfileId(res.active_profile_id);
-          setCustomBasePrice(null);
-          await loadInitial();
-          if (res.sync_error) notify(res.sync_error, true);
-          else notify(`پروفایل ${res.profile.name} اضافه شد.`);
-        }}
-        onDeleteProfile={async (id) => {
-          const res = await api.deleteProfile(id);
-          setProfiles(res.profiles);
-          setActiveProfileId(res.active_profile_id);
-          setCustomBasePrice(null);
-          await loadInitial();
-        }}
-      />
-    </div>
+          }}
+          onCreateProfile={async (p) => {
+            const res = await api.createProfile(p);
+            setProfiles(res.profiles);
+            setActiveProfileId(res.active_profile_id);
+            setCustomBasePrice(null);
+            await loadInitial();
+            if (res.sync_error) notify(res.sync_error, true);
+            else notify(`پروفایل ${res.profile.name} اضافه شد.`);
+          }}
+          onDeleteProfile={async (id) => {
+            const res = await api.deleteProfile(id);
+            setProfiles(res.profiles);
+            setActiveProfileId(res.active_profile_id);
+            setCustomBasePrice(null);
+            await loadInitial();
+          }}
+        />
+      </div>
+    </CollapsibleProvider>
   );
 };

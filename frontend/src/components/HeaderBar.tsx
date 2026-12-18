@@ -2,6 +2,8 @@ import React, { useRef } from 'react';
 import {
   CalendarDays,
   CalendarRange,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
   FileSpreadsheet,
   Filter,
@@ -12,6 +14,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { ActiveTab, DatasetAudit, DatasetProfile, PriorityChain, TimeframeMode } from '../types';
+import { useCollapsibleGlobal } from './CollapsibleBox';
 
 interface Props {
   timeframe: TimeframeMode;
@@ -55,6 +58,7 @@ export const HeaderBar: React.FC<Props> = ({
   activeChain,
 }) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const { allExpanded, toggleAllBoxes } = useCollapsibleGlobal();
   const isWeekly = timeframe === 'weekly';
 
   const tabClass = (tab: ActiveTab) =>
@@ -266,6 +270,28 @@ export const HeaderBar: React.FC<Props> = ({
           >
             <FolderUp className="h-3.5 w-3.5 text-amber-600" />
             <span className="hidden lg:inline">{isUploading ? '...' : 'آپلود اکسل'}</span>
+          </button>
+
+          {/* Global Expand / Collapse All Section Boxes Toggle */}
+          <button
+            id="btn-toggle-all-boxes"
+            data-testid="btn-toggle-all-boxes"
+            type="button"
+            onClick={toggleAllBoxes}
+            title="باز یا بسته کردن کشویی تمام باکس‌های صفحه (ذخیره در مرورگر)"
+            className="h-8 px-2.5 rounded-md text-xs font-bold border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-800 flex items-center gap-1 transition whitespace-nowrap"
+          >
+            {allExpanded ? (
+              <>
+                <span>بستن باکس‌ها ▴</span>
+                <ChevronUp className="h-3.5 w-3.5 text-slate-600" />
+              </>
+            ) : (
+              <>
+                <span>باز کردن همه باکس‌ها ▾</span>
+                <ChevronDown className="h-3.5 w-3.5 text-slate-600" />
+              </>
+            )}
           </button>
 
           {/* Dataset Profile Switcher & Audit Pill */}
