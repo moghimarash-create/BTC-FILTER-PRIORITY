@@ -92,7 +92,15 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
 
   const isWeekly = timeframe === 'weekly';
   const steps = workingSteps;
-  const summary = scorecardData?.summary;
+  const matchedScorecardData =
+    scorecardData && (!scorecardData.timeframe || scorecardData.timeframe === timeframe)
+      ? scorecardData
+      : null;
+  const matchedConsensus =
+    formulaConsensus && (!formulaConsensus.timeframe || formulaConsensus.timeframe === timeframe)
+      ? formulaConsensus
+      : null;
+  const summary = matchedScorecardData?.summary;
 
   const colMap = useMemo(() => {
     const m: Record<string, ColumnSchemaItem> = {};
@@ -254,25 +262,48 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
 
   const windowOptions: ReadonlyArray<readonly [string, string]> = isWeekly
     ? [
-        ['3m', '۳ ماه اخیر (~۱۳ هفته)'],
-        ['6m', '۶ ماه اخیر (~۲۶ هفته)'],
-        ['1y', '۱ سال اخیر (~۵۲ هفته)'],
-        ['2y', '۲ سال اخیر (~۱۰۴ هفته)'],
+        ['3m', '۱۳ هفته (13W)'],
+        ['6m', '۲۶ هفته (26W)'],
+        ['1y', '۵۲ هفته (52W)'],
+        ['2y', '۱۰۴ هفته (104W)'],
       ]
     : [
-        ['1m', '۱ ماه اخیر (~۳۰ روز)'],
-        ['3m', '۳ ماه اخیر (~۹۱ روز)'],
-        ['6m', '۶ ماه اخیر (~۱۸۲ روز)'],
-        ['1y', '۱ سال اخیر (~۳۶۵ روز)'],
+        ['1m', '۳۰ روز (30D)'],
+        ['3m', '۹۱ روز (91D)'],
+        ['6m', '۱۸۲ روز (182D)'],
+        ['1y', '۳۶۵ روز (365D)'],
       ];
 
   const pendingCount = summary?.pending_days ?? (isWeekly ? 42 : 292);
+  const consensusWinScorecard =
+    matchedConsensus?.windows_scorecards?.[scorecardWindow] || matchedConsensus?.scorecard || null;
+  const consensusBreakdown = summary?.consensus_breakdown || null;
+  const kActiveFormulas =
+    consensusWinScorecard?.k_active ??
+    consensusBreakdown?.k_active ??
+    matchedConsensus?.total_evaluated ??
+    1;
+  const tierFull3of3 = consensusWinScorecard?.full_3of3 ?? consensusBreakdown?.full_3of3 ?? null;
+  const tierMaj2of3 = consensusWinScorecard?.majority_2of3 ?? consensusBreakdown?.majority_2of3 ?? null;
+  const tierUnanimousK =
+    consensusWinScorecard?.unanimous_kofk ?? consensusBreakdown?.unanimous_kofk ?? null;
+  const tierSplitMaj =
+    consensusWinScorecard?.split_majority ?? consensusBreakdown?.split_majority ?? null;
+  const unitName = isWeekly ? 'هفته' : 'روز';
 
   const kpiCollapsedPills = summary ? (
     <>
+      <span className="rounded bg-slate-900 text-amber-300 px-2 py-0.5 font-mono font-extrabold ltr-num">
+        K={kActiveFormulas} (1/{kActiveFormulas})
+      </span>
       <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-2 py-0.5 font-mono font-extrabold ltr-num">
         Win: {summary.overall_win_rate_pct.toFixed(1)}%
       </span>
+      {kActiveFormulas === 3 && tierFull3of3 && (
+        <span className="rounded bg-emerald-600 text-white px-2 py-0.5 font-mono font-extrabold ltr-num">
+          3/3★: {tierFull3of3.win_rate_pct.toFixed(1)}% ({tierFull3of3.wins}/{tierFull3of3.days})
+        </span>
+      )}
       <span className="rounded bg-emerald-50 border border-emerald-300 text-emerald-900 px-2 py-0.5 font-mono font-bold ltr-num">
         {summary.settled_wins}W / {summary.settled_losses}L
       </span>
@@ -328,8 +359,8 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
             <Sparkles className="h-4 w-4 text-amber-500" />
             <h2 className="text-xs sm:text-sm font-extrabold text-slate-900">
               {isWeekly
-                ? 'کارنامه برد و باخت هفتگی (جمع خام ۷۷۳ هفته ↔ KXBTCD 17:00 ET) و زنجیره اولویت هفتگی'
-                : 'کارنامه برد و باخت بدون نشت داده و زنجیره اولویت ستون‌ها (100% Excel Bounds)'}
+                ? `کارنامه یکپارچه برآیند توافق هفتگی (${kActiveFormulas} فرمول مرجع فعال · جمع خام ↔ KXBTCD 17:00 ET)`
+                : `کارنامه یکپارچه برآیند توافق روزانه (${kActiveFormulas} فرمول مرجع فعال · هم‌وزن 1/${kActiveFormulas} بدون سوییچ)`}
             </h2>
           </div>
 
@@ -361,16 +392,16 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
             <ShieldCheck className="h-3.5 w-3.5 text-sky-600" />
             <span>
               {isWeekly
-                ? 'Walk-Forward (Week_End < Target) · پوشش ۱۰۰٪ هفته‌ها'
-                : 'Walk-Forward (< Target) · پوشش ۱۰۰٪ روزها'}
+                ? 'Walk-Forward (Week_End < T) · پوشش ۱۰۰٪ هفته‌ها'
+                : 'Walk-Forward (Date < T) · پوشش ۱۰۰٪ روزها'}
             </span>
           </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {formulaConsensus && (
+          {matchedConsensus && (
             <FormulaConsensusBadge
-              consensus={formulaConsensus}
+              consensus={matchedConsensus}
               activeChainId={activeChain?.id}
               onSelectChainId={(cid) => onSaveChain({ chain_id: cid })}
               variant="light"
@@ -392,21 +423,25 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Box 1: Collapsible 4 KPI Scorecard Cards */}
+      {/* Box 1: Collapsible 4 KPI Scorecard Cards + Explicit 3/3 vs 2/3 Walk-Forward Breakdown */}
       <CollapsibleBox
         storageKey="top_kpi_cards"
-        title={isWeekly ? '۴ کارت خلاصه کارنامه برد/باخت و اصابت تارگت هفتگی' : '۴ کارت خلاصه کارنامه برد/باخت و اصابت تارگت روزانه'}
+        title={
+          isWeekly
+            ? `کارنامه Walk-Forward برآیند توافق هفتگی (${consensusWinScorecard?.window_code || scorecardWindow.toUpperCase()} · تفکیک ۳ از ۳ ★ و ۲ از ۳)`
+            : `کارنامه Walk-Forward برآیند توافق روزانه (${consensusWinScorecard?.window_code || scorecardWindow.toUpperCase()} · تفکیک ۳ از ۳ ★ و ۲ از ۳)`
+        }
         icon={<BarChart3 className="h-3.5 w-3.5 text-emerald-700" />}
         summaryPills={kpiCollapsedPills}
         className="rounded-lg border border-slate-200 bg-white overflow-hidden"
         headerClassName="px-3 py-1.5 bg-slate-50/80 hover:bg-slate-100/70 transition-colors"
-        bodyClassName="p-2.5 border-t border-slate-200/70"
+        bodyClassName="p-2.5 border-t border-slate-200/70 space-y-2.5"
       >
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
           <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-2 flex items-center justify-between">
             <div>
               <div className="text-[11px] font-bold text-emerald-900">
-                {isWeekly ? 'هفته‌های برد (WIN)' : 'برد (WIN)'}
+                {isWeekly ? 'هفته‌های برد توافق (WIN)' : 'برد توافق (WIN)'}
               </div>
               <div className="text-[10px] text-emerald-800/80 font-mono mt-0.5" dir="ltr">
                 UP: {summary?.up_signals?.wins ?? 0}W · DN: {summary?.down_signals?.wins ?? 0}W
@@ -425,14 +460,14 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
               data-testid="scorecard-kpi-wins"
               className="font-mono text-xl sm:text-2xl font-extrabold text-emerald-800 tabular-nums"
             >
-              {(summary?.settled_wins ?? 0).toLocaleString()}
+              {(consensusWinScorecard?.settled_wins ?? summary?.settled_wins ?? 0).toLocaleString()}
             </div>
           </div>
 
           <div className="rounded-lg border border-rose-200 bg-rose-50/70 px-3.5 py-2 flex items-center justify-between">
             <div>
               <div className="text-[11px] font-bold text-rose-900">
-                {isWeekly ? 'هفته‌های باخت (LOSS)' : 'باخت (LOSS)'}
+                {isWeekly ? 'هفته‌های باخت توافق (LOSS)' : 'باخت توافق (LOSS)'}
               </div>
               <div className="text-[10px] text-rose-800/80 font-mono mt-0.5" dir="ltr">
                 UP: {summary?.up_signals?.losses ?? 0}L · DN: {summary?.down_signals?.losses ?? 0}L
@@ -442,7 +477,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
               data-testid="scorecard-kpi-losses"
               className="font-mono text-xl sm:text-2xl font-extrabold text-rose-800 tabular-nums"
             >
-              {(summary?.settled_losses ?? 0).toLocaleString()}
+              {(consensusWinScorecard?.settled_losses ?? summary?.settled_losses ?? 0).toLocaleString()}
             </div>
           </div>
 
@@ -452,9 +487,19 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
             title="کلیک برای مشاهده تفکیک کامل هفته‌به‌هفته و اصابت تارگت‌های ۱۷:۰۰"
           >
             <div>
-              <div className="text-[11px] font-bold text-amber-950">درصد برد (Win Rate %)</div>
+              <div className="text-[11px] font-bold text-amber-950">
+                درصد برد کل توافق ({consensusWinScorecard?.window_code || 'بازه'})
+              </div>
               <div className="text-[10px] text-amber-900/90 mt-0.5 font-semibold">
-                {isWeekly ? (
+                {consensusWinScorecard ? (
+                  <>
+                    مجموع تسویه‌شده بازه:{' '}
+                    <b className="font-mono ltr-num">
+                      {consensusWinScorecard.settled_days} {unitName}
+                    </b>{' '}
+                    (پوشش ۱۰۰٪)
+                  </>
+                ) : isWeekly ? (
                   <>
                     هفته‌های تسویه‌شده بازه:{' '}
                     <b className="font-mono">{summary?.settled_days ?? 0} هفته</b>
@@ -465,12 +510,6 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                     <b className="font-mono">
                       {summary?.weeks_80_plus ?? 0}/{summary?.settled_weeks_count ?? 0}
                     </b>
-                    {summary?.weeks_90_plus !== undefined && (
-                      <span>
-                        {' '}
-                        (≥۹۰٪: <b className="font-mono">{summary.weeks_90_plus}</b>)
-                      </span>
-                    )}
                   </>
                 )}
               </div>
@@ -489,7 +528,11 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
               dir="ltr"
               className="font-mono text-xl sm:text-2xl font-extrabold text-amber-950 tabular-nums"
             >
-              {summary ? `${summary.overall_win_rate_pct.toFixed(1)}%` : '—'}
+              {consensusWinScorecard
+                ? `${consensusWinScorecard.overall_win_rate_pct.toFixed(1)}%`
+                : summary
+                ? `${summary.overall_win_rate_pct.toFixed(1)}%`
+                : '—'}
             </div>
           </div>
 
@@ -513,14 +556,125 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
               data-testid="scorecard-kpi-pnl"
               dir="ltr"
               className={`font-mono text-lg sm:text-xl font-extrabold tabular-nums ${
-                (summary?.total_pnl_usd ?? 0) >= 0 ? 'text-teal-800' : 'text-rose-700'
+                (consensusWinScorecard?.total_pnl_usd ?? summary?.total_pnl_usd ?? 0) >= 0
+                  ? 'text-teal-800'
+                  : 'text-rose-700'
               }`}
             >
-              {(summary?.total_pnl_usd ?? 0) >= 0 ? '+' : '-'}$
-              {Math.abs(summary?.total_pnl_usd ?? 0).toLocaleString('en-US', {
+              {(consensusWinScorecard?.total_pnl_usd ?? summary?.total_pnl_usd ?? 0) >= 0 ? '+' : '-'}$
+              {Math.abs(
+                consensusWinScorecard?.total_pnl_usd ?? summary?.total_pnl_usd ?? 0
+              ).toLocaleString('en-US', {
                 minimumFractionDigits: 1,
                 maximumFractionDigits: 1,
               })}
+            </div>
+          </div>
+        </div>
+
+        {/* Dedicated Walk-Forward 3/3 vs 2/3 Consensus Tier Breakdown Strip */}
+        <div
+          data-testid="consensus-walkforward-scorecard"
+          className="rounded-xl border border-slate-200 bg-slate-50/90 px-3 py-2 grid grid-cols-1 md:grid-cols-2 gap-2 text-xs"
+        >
+          <div
+            data-testid="consensus-tier-3of3-card"
+            className="rounded-lg border border-emerald-300 bg-emerald-50/80 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+          >
+            <div>
+              <div className="font-extrabold text-emerald-950 flex items-center gap-1.5">
+                <span className="rounded bg-emerald-600 text-white px-1.5 py-0.5 text-[10px] font-extrabold">
+                  ★ توافق کامل ۳ از ۳ (سایز ۱۰۰٪)
+                </span>
+                {kActiveFormulas < 3 && (
+                  <span className="rounded bg-slate-800 text-amber-300 px-1.5 py-0.5 text-[10px] font-mono ltr-num">
+                    فعلاً {kActiveFormulas} از {kActiveFormulas} فعال
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] text-emerald-900/90 mt-1">
+                {kActiveFormulas === 3 && tierFull3of3 ? (
+                  <>
+                    تعداد {unitName}های توافق کامل:{' '}
+                    <b className="font-mono ltr-num">{tierFull3of3.days}</b> {unitName} (
+                    <span className="font-mono ltr-num">{tierFull3of3.wins}W</span> /{' '}
+                    <span className="font-mono ltr-num">{tierFull3of3.losses}L</span>
+                    {tierFull3of3.share_pct !== undefined && (
+                      <> · سهم <span className="font-mono ltr-num">{tierFull3of3.share_pct.toFixed(0)}%</span></>
+                    )}
+                    )
+                  </>
+                ) : tierUnanimousK ? (
+                  <>
+                    توافق یکپارچه فعلی ({tierUnanimousK.label}):{' '}
+                    <b className="font-mono ltr-num">{tierUnanimousK.days}</b> {unitName} (
+                    <span className="font-mono ltr-num">{tierUnanimousK.wins}W / {tierUnanimousK.losses}L</span>) — برای فعال‌سازی رأی‌گیری ۳ از ۳، اسلات‌های کشف ۱ و ۲ را از تب ۴ پر کنید
+                  </>
+                ) : (
+                  '—'
+                )}
+              </div>
+            </div>
+            <div
+              data-testid="consensus-3of3-winrate"
+              dir="ltr"
+              className="font-mono text-lg sm:text-xl font-extrabold text-emerald-800 tabular-nums"
+            >
+              {kActiveFormulas === 3 && tierFull3of3
+                ? tierFull3of3.days > 0
+                  ? `${tierFull3of3.win_rate_pct.toFixed(1)}%`
+                  : '0.0%'
+                : tierUnanimousK && tierUnanimousK.days > 0
+                ? `${tierUnanimousK.win_rate_pct.toFixed(1)}%`
+                : '—'}
+            </div>
+          </div>
+
+          <div
+            data-testid="consensus-tier-2of3-card"
+            className="rounded-lg border border-amber-300 bg-amber-50/75 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+          >
+            <div>
+              <div className="font-extrabold text-amber-950 flex items-center gap-1.5">
+                <span className="rounded bg-amber-400 text-slate-950 px-1.5 py-0.5 text-[10px] font-extrabold">
+                  ⚠️ اکثریت ۲ از ۳ (سایز ۵۰٪ · قفل پیش‌فرض)
+                </span>
+              </div>
+              <div className="text-[11px] text-amber-900/90 mt-1">
+                {kActiveFormulas === 3 && tierMaj2of3 ? (
+                  <>
+                    تعداد {unitName}های اکثریت ۲ از ۳:{' '}
+                    <b className="font-mono ltr-num">{tierMaj2of3.days}</b> {unitName} (
+                    <span className="font-mono ltr-num">{tierMaj2of3.wins}W</span> /{' '}
+                    <span className="font-mono ltr-num">{tierMaj2of3.losses}L</span>
+                    {tierMaj2of3.share_pct !== undefined && (
+                      <> · سهم <span className="font-mono ltr-num">{tierMaj2of3.share_pct.toFixed(0)}%</span></>
+                    )}
+                    )
+                  </>
+                ) : kActiveFormulas === 2 && tierSplitMaj ? (
+                  <>
+                    تعداد {unitName}های اختلاف ۱ به ۱ (برنده درصد اطمینان بالاتر):{' '}
+                    <b className="font-mono ltr-num">{tierSplitMaj.days}</b> {unitName} (
+                    <span className="font-mono ltr-num">{tierSplitMaj.wins}W / {tierSplitMaj.losses}L</span>)
+                  </>
+                ) : (
+                  <>در حالت تک‌فرمولی (۱ از ۱ = پایه ۱) روز اختلافی وجود ندارد (<b className="font-mono ltr-num">0</b> {unitName})</>
+                )}
+              </div>
+            </div>
+            <div
+              data-testid="consensus-2of3-winrate"
+              dir="ltr"
+              className="font-mono text-lg sm:text-xl font-extrabold text-amber-900 tabular-nums"
+            >
+              {kActiveFormulas === 3 && tierMaj2of3
+                ? tierMaj2of3.days > 0
+                  ? `${tierMaj2of3.win_rate_pct.toFixed(1)}%`
+                  : '0.0%'
+                : kActiveFormulas === 2 && tierSplitMaj && tierSplitMaj.days > 0
+                ? `${tierSplitMaj.win_rate_pct.toFixed(1)}%`
+                : '—'}
             </div>
           </div>
         </div>

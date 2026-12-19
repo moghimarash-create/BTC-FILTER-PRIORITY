@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import bisect
 import datetime
+import json
 import math
 import threading
 import time
@@ -684,6 +685,7 @@ class SmartNarrowingEngine:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._cache: Dict[Tuple[str, str], Tuple[int, _IndexedDataset]] = {}
+        self._consensus_scorecard_cache: Dict[Tuple[str, str, int, str], Dict[str, Any]] = {}
 
     def _get_indexed(
         self,
@@ -709,6 +711,9 @@ class SmartNarrowingEngine:
             for k in list(self._cache.keys()):
                 if k[0] == profile_id:
                     self._cache.pop(k, None)
+            for ck in list(self._consensus_scorecard_cache.keys()):
+                if ck[0] == profile_id:
+                    self._consensus_scorecard_cache.pop(ck, None)
 
     def get_settled_closes_map(self, profile_id: str, parquet_path: Path) -> Dict[str, float]:
         """Return `{date_str: close_price}` for all valid settled daily & weekly rows in O(N) memory scan."""
@@ -775,38 +780,24 @@ class SmartNarrowingEngine:
                 }
         return out
 
-    def compute_formula_consensus(
+    def _resolve_active_reference_chains(
         self,
-        profile_id: str,
-        parquet_path: Path,
         chains_for_tf: Sequence[Dict[str, Any]],
-        target_date: Optional[str] = None,
-        timeframe: str = "daily",
-    ) -> Dict[str, Any]:
+        tf: str,
+    ) -> List[Dict[str, Any]]:
         """
-        Evaluate leak-free Walk-Forward (`Date < Target` / `Week_End_Date < Target`) signals across
-        the active reference formulas:
-          1. Base Formula 1 (`فرمول پایه ۱`)
-          2. Discovery Slot 1 (`🧪 فرمول کشف ۱`, when populated)
-          3. Discovery Slot 2 (`🧪 فرمول کشف ۲`, when populated)
+        Resolve the K (1 <= K <= 3) active reference formulas for the timeframe:
+          1. Base Formula 1 (`فرمول پایه ۱` — always active)
+          2. Discovery Slot 1 (`🧪 فرمول کشف ۱` — active when non-empty)
+          3. Discovery Slot 2 (`🧪 فرمول کشف ۲` — active when non-empty)
         """
-        t0 = time.perf_counter()
-        tf = _clean_timeframe(timeframe)
-        idx_ds = self._get_indexed(profile_id, parquet_path, timeframe=tf)
-        if idx_ds.total_daily == 0:
-            raise ValueError("دیتابیس خالی است.")
-
-        t_date = idx_ds.resolve_nearest_date(target_date)
-        t_pos = idx_ds.date_to_pos[t_date]
-        strict_pool = idx_ds.walk_forward_pool_mask(t_date, include_today=False)
-
         base_id = DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"] if tf == "weekly" else DEFAULT_PRIORITY_CHAINS[0]["id"]
         disc1_id = "weekly_discovery_1" if tf == "weekly" else "daily_discovery_1"
         disc2_id = "weekly_discovery_2" if tf == "weekly" else "daily_discovery_2"
 
-        by_id = {str(ch.get("id") or ""): ch for ch in chains_for_tf}
+        by_id = {str(ch.get("id") or ""): ch for ch in (chains_for_tf or [])}
         base_chain = by_id.get(base_id) or next(
-            (ch for ch in chains_for_tf if ch.get("locked_builtin")),
+            (ch for ch in (chains_for_tf or []) if ch.get("locked_builtin")),
             (DEFAULT_WEEKLY_PRIORITY_CHAINS[0] if tf == "weekly" else DEFAULT_PRIORITY_CHAINS[0]),
         )
 
@@ -819,38 +810,76 @@ class SmartNarrowingEngine:
             if ch_obj and not ch_obj.get("is_empty", False) and (ch_obj.get("steps") or []):
                 ref_specs.append((slot_type, short_lbl, ch_obj))
 
+        resolved_refs: List[Dict[str, Any]] = []
+        for slot_type, short_lbl, ch_obj in ref_specs:
+            raw_steps = list(ch_obj.get("steps") or [])
+            resolved_refs.append(
+                {
+                    "chain_id": str(ch_obj.get("id") or ""),
+                    "slot_type": slot_type,
+                    "short_label": short_lbl,
+                    "name": str(ch_obj.get("name") or short_lbl),
+                    "method_badge": str(ch_obj.get("method_badge") or "BTC-MULTI-1Y"),
+                    "safe_min": max(1, int(ch_obj.get("min_samples") or (4 if tf == "weekly" else 5))),
+                    "max_cap": ch_obj.get("max_cap"),
+                    "order_mode": str(ch_obj.get("order_mode") or "priority"),
+                    "raw_steps": raw_steps,
+                    "resolved_steps": self._resolve_chain_steps(raw_steps),
+                }
+            )
+        return resolved_refs
+
+    def _evaluate_consensus_for_pos(
+        self,
+        idx_ds: _IndexedDataset,
+        target_pos: int,
+        strict_pool: int,
+        resolved_refs: Sequence[Dict[str, Any]],
+        record_trace: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Evaluate K (1..3) active reference formulas on `target_pos` with strict Walk-Forward `strict_pool`:
+          - K=3: simple majority vote (3/3 or 2/3, 100% coverage, 0 dropped).
+          - K=2: unanimous 2/2, or on 1-1 split pick higher directional confidence % (tie -> Base 1).
+          - K=1: Base 1 (1/1).
+          - Directional probability = exact 1/K equal-weight average of each formula's empirical directional probability.
+        """
         formulas_out: List[Dict[str, Any]] = []
+        formula_evals: List[Dict[str, Any]] = []
+        raw_confs: List[float] = []
+        up_probs: List[float] = []
         up_votes = 0
         down_votes = 0
+        union_pool_mask = 0
 
-        for slot_type, short_lbl, ch_obj in ref_specs:
-            resolved = self._resolve_chain_steps(ch_obj.get("steps") or [])
-            safe_min = max(1, int(ch_obj.get("min_samples") or (4 if tf == "weekly" else 5)))
-            max_cap = ch_obj.get("max_cap")
-            ord_mode = str(ch_obj.get("order_mode") or "priority")
-
+        for ref in resolved_refs:
             ev = self._evaluate_day_narrowing(
                 idx_ds=idx_ds,
-                target_pos=t_pos,
+                target_pos=target_pos,
                 initial_pool_mask=strict_pool,
-                resolved_chain=resolved,
-                safe_min=safe_min,
-                max_cap=max_cap,
-                order_mode=ord_mode,
-                record_trace=False,
+                resolved_chain=ref["resolved_steps"],
+                safe_min=ref["safe_min"],
+                max_cap=ref["max_cap"],
+                order_mode=ref["order_mode"],
+                record_trace=record_trace,
             )
             p_mask = ev["pool_mask"]
+            union_pool_mask |= p_mask
             up_c = ev["up_count"]
             dn_c = ev["down_count"]
             fin_n = ev["final_count"]
             p_dir = ev["predicted_dir"]
-            conf_pct = round(max(up_c, dn_c) / fin_n * 100.0, 1) if fin_n > 0 else 50.0
 
-            # Extract highest twin date in p_mask to guarantee strict Date < Target auditability
-            # Exclude fallback only when t_pos is very first historical row (strict_pool == 0)
+            p_up = (up_c / fin_n) if fin_n > 0 else 0.5
+            up_probs.append(p_up)
+            raw_conf_pct = ((p_up if p_dir == "UP" else (1.0 - p_up)) * 100.0) if fin_n > 0 else 50.0
+            raw_confs.append(raw_conf_pct)
+            conf_pct = round(raw_conf_pct, 1)
+
             max_twin_dt: Optional[str] = None
-            if strict_pool != 0 and p_mask != 0:
-                msb = p_mask.bit_length() - 1
+            leak_free_mask = p_mask & strict_pool
+            if strict_pool != 0 and leak_free_mask != 0:
+                msb = leak_free_mask.bit_length() - 1
                 if 0 <= msb < len(idx_ds.settled_dates):
                     max_twin_dt = idx_ds.settled_dates[msb]
 
@@ -859,18 +888,26 @@ class SmartNarrowingEngine:
             else:
                 down_votes += 1
 
-            formulas_out.append(
+            f_public = {
+                "chain_id": ref["chain_id"],
+                "slot_type": ref["slot_type"],
+                "short_label": ref["short_label"],
+                "name": ref["name"],
+                "predicted_dir": p_dir,
+                "confidence_pct": conf_pct,
+                "up_count": up_c,
+                "down_count": dn_c,
+                "final_count": fin_n,
+                "max_twin_date": max_twin_dt,
+            }
+            formulas_out.append(f_public)
+            formula_evals.append(
                 {
-                    "chain_id": str(ch_obj.get("id") or ""),
-                    "slot_type": slot_type,
-                    "short_label": short_lbl,
-                    "name": str(ch_obj.get("name") or short_lbl),
-                    "predicted_dir": p_dir,
-                    "confidence_pct": conf_pct,
-                    "up_count": up_c,
-                    "down_count": dn_c,
-                    "final_count": fin_n,
-                    "max_twin_date": max_twin_dt,
+                    **f_public,
+                    "pool_mask": p_mask,
+                    "raw_conf_pct": raw_conf_pct,
+                    "p_up": p_up,
+                    "ev": ev,
                 }
             )
 
@@ -878,36 +915,356 @@ class SmartNarrowingEngine:
         if up_votes > down_votes:
             consensus_dir = "UP"
             agree_cnt = up_votes
+            vote_rule = "majority" if total_eval > 1 else "single_base"
         elif down_votes > up_votes:
             consensus_dir = "DOWN"
             agree_cnt = down_votes
+            vote_rule = "majority" if total_eval > 1 else "single_base"
         else:
-            # 1 vs 1 split when only 1 discovery slot is populated: anchor direction to higher confidence or Base 1
-            best_f = max(formulas_out, key=lambda x: x["confidence_pct"]) if formulas_out else None
-            consensus_dir = best_f["predicted_dir"] if best_f else "UP"
+            # K=2 1-vs-1 split: higher directional confidence %, breaking exact ties in favor of Base 1 (index 0)
+            if len(raw_confs) >= 2 and raw_confs[1] > raw_confs[0] + 1e-9:
+                best_idx = 1
+                vote_rule = "k2_higher_confidence"
+            elif len(raw_confs) >= 2 and raw_confs[0] > raw_confs[1] + 1e-9:
+                best_idx = 0
+                vote_rule = "k2_higher_confidence"
+            else:
+                best_idx = 0
+                vote_rule = "k2_tie_base1"
+            consensus_dir = formulas_out[best_idx]["predicted_dir"] if formulas_out else "UP"
             agree_cnt = 1
 
+        eq_up_prob = (sum(up_probs) / total_eval) if total_eval > 0 else 0.5
+        eq_dir_prob = eq_up_prob if consensus_dir == "UP" else (1.0 - eq_up_prob)
+        consensus_prob_pct = round(eq_dir_prob * 100.0, 2)
+
         is_unanimous = agree_cnt == total_eval
+        is_full_3of3 = total_eval == 3 and agree_cnt == 3
         badge_text = (
             f"توافق {agree_cnt} از {total_eval}: {consensus_dir} ★"
             if is_unanimous
             else f"توافق {agree_cnt} از {total_eval}: {consensus_dir} ⚠️"
         )
 
-        return {
-            "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "timeframe": tf,
-            "target_date": t_date,
-            "strict_walk_forward": True,
+        winning_slots = [f["slot_type"] for f in formulas_out if f["predicted_dir"] == consensus_dir]
+        consensus_meta = {
+            "k_active": total_eval,
+            "agree_count": agree_cnt,
+            "total_evaluated": total_eval,
+            "up_votes": up_votes,
+            "down_votes": down_votes,
             "consensus_dir": consensus_dir,
+            "consensus_prob_pct": consensus_prob_pct,
+            "equal_weight_up_prob_pct": round(eq_up_prob * 100.0, 2),
+            "equal_weight_down_prob_pct": round((1.0 - eq_up_prob) * 100.0, 2),
+            "is_unanimous": is_unanimous,
+            "is_full_3of3": is_full_3of3,
+            "vote_rule": vote_rule,
+            "badge_text": badge_text,
+            "winning_slots": winning_slots,
+            "per_formula": [
+                {
+                    "slot_type": f["slot_type"],
+                    "short_label": f["short_label"],
+                    "predicted_dir": f["predicted_dir"],
+                    "aligned_with_consensus": f["predicted_dir"] == consensus_dir,
+                    "confidence_pct": f["confidence_pct"],
+                    "up_count": f["up_count"],
+                    "down_count": f["down_count"],
+                    "final_count": f["final_count"],
+                    "weight_share_pct": round(100.0 / total_eval, 2) if total_eval > 0 else 100.0,
+                }
+                for f in formulas_out
+            ],
+        }
+
+        return {
+            "consensus_dir": consensus_dir,
+            "consensus_prob_pct": consensus_prob_pct,
             "agree_count": agree_cnt,
             "total_evaluated": total_eval,
             "up_votes": up_votes,
             "down_votes": down_votes,
             "is_unanimous": is_unanimous,
-            "has_discovery": total_eval >= 2,
+            "is_full_3of3": is_full_3of3,
+            "vote_rule": vote_rule,
             "badge_text": badge_text,
             "formulas": formulas_out,
+            "formula_evals": formula_evals,
+            "union_pool_mask": union_pool_mask,
+            "consensus_meta": consensus_meta,
+        }
+
+    @staticmethod
+    def _normalize_consensus_window(window: Optional[str], tf: str) -> str:
+        raw = str(window or "").strip().lower()
+        alias_map = {
+            "30d": "1m",
+            "91d": "3m",
+            "182d": "6m",
+            "365d": "1y",
+            "730d": "2y",
+            "5w": "1m",
+            "13w": "3m",
+            "26w": "6m",
+            "52w": "1y",
+            "104w": "2y",
+        }
+        norm = alias_map.get(raw, raw)
+        if tf == "weekly":
+            if norm in ("3m", "6m", "1y", "2y", "1m", "all"):
+                return norm
+            return "3m"
+        if norm in ("1m", "3m", "6m", "1y", "2y", "all"):
+            return norm
+        return "1m"
+
+    def _compute_consensus_windows_scorecards(
+        self,
+        profile_id: str,
+        parquet_mtime_ns: int,
+        idx_ds: _IndexedDataset,
+        resolved_refs: Sequence[Dict[str, Any]],
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        Compute leak-free Walk-Forward (`Date < T` / `Week_End_Date < T`) scorecards for the K-formula
+        consensus signal across all standard evaluation horizons (`30D/91D/182D/365D` daily; `13W/26W/52W/104W` weekly),
+        explicitly separating `3 از 3` full consensus vs `2 از 3` majority (and `K/K` vs split).
+        """
+        tf = idx_ds.timeframe
+        refs_sig = json.dumps(
+            [
+                (
+                    r["chain_id"],
+                    r["safe_min"],
+                    r["max_cap"],
+                    r["order_mode"],
+                    r["raw_steps"],
+                )
+                for r in resolved_refs
+            ],
+            sort_keys=True,
+        )
+        cache_key = (profile_id, tf, parquet_mtime_ns, refs_sig)
+        with self._lock:
+            cached = self._consensus_scorecard_cache.get(cache_key)
+            if cached is not None:
+                return cached
+
+        num_s = idx_ds.num_settled
+        k_active = len(resolved_refs)
+        if tf == "weekly":
+            win_specs = [
+                ("1m", "5W", "۵ هفته تسویه‌شده (5W)", 5),
+                ("3m", "13W", "۱۳ هفته تسویه‌شده (13W)", 13),
+                ("6m", "26W", "۲۶ هفته تسویه‌شده (26W)", 26),
+                ("1y", "52W", "۵۲ هفته تسویه‌شده (52W)", 52),
+                ("2y", "104W", "۱۰۴ هفته تسویه‌شده (104W)", 104),
+            ]
+        else:
+            win_specs = [
+                ("1m", "30D", "۳۰ روز تسویه‌شده (30D)", 30),
+                ("3m", "91D", "۹۱ روز تسویه‌شده (91D)", 91),
+                ("6m", "182D", "۱۸۲ روز تسویه‌شده (182D)", 182),
+                ("1y", "365D", "۳۶۵ روز تسویه‌شده (365D)", 365),
+                ("2y", "730D", "۷۳۰ روز تسویه‌شده (730D)", 730),
+            ]
+
+        if num_s == 0:
+            empty_out: Dict[str, Dict[str, Any]] = {}
+            for w_key, w_code, w_lbl, _ in win_specs:
+                empty_out[w_key] = {
+                    "window": w_key,
+                    "window_code": w_code,
+                    "window_label": w_lbl,
+                    "timeframe": tf,
+                    "k_active": k_active,
+                    "strict_walk_forward": True,
+                    "start_date": None,
+                    "end_date": None,
+                    "settled_days": 0,
+                    "settled_wins": 0,
+                    "settled_losses": 0,
+                    "dropped_days": 0,
+                    "coverage_pct": 100.0,
+                    "overall_win_rate_pct": 0.0,
+                    "total_pnl_usd": 0.0,
+                    "full_3of3": {"days": 0, "wins": 0, "losses": 0, "win_rate_pct": 0.0, "share_pct": 0.0, "pnl_usd": 0.0},
+                    "majority_2of3": {"days": 0, "wins": 0, "losses": 0, "win_rate_pct": 0.0, "share_pct": 0.0, "pnl_usd": 0.0},
+                    "unanimous_kofk": {"k": k_active, "label": f"{k_active} از {k_active}", "days": 0, "wins": 0, "losses": 0, "win_rate_pct": 0.0, "share_pct": 0.0, "pnl_usd": 0.0},
+                    "split_majority": {"label": "۲ از ۳" if k_active == 3 else ("۱ از ۲" if k_active == 2 else "—"), "days": 0, "wins": 0, "losses": 0, "win_rate_pct": 0.0, "share_pct": 0.0, "pnl_usd": 0.0},
+                }
+            return empty_out
+
+        max_span = max(cnt for _, _, _, cnt in win_specs)
+        earliest_sb = max(1, num_s - max_span) if num_s > 1 else 0
+
+        # Evaluate each settled bit strictly Walk-Forward: pool = (1 << sb) - 1 (strictly Date < settled_dates[sb])
+        per_sb_records: List[Tuple[int, bool, int, bool, float]] = []
+        for sb in range(earliest_sb, num_s):
+            pos = idx_ds.settled_positions[sb]
+            strict_pool = (1 << sb) - 1
+            c_ev = self._evaluate_consensus_for_pos(
+                idx_ds=idx_ds,
+                target_pos=pos,
+                strict_pool=strict_pool,
+                resolved_refs=resolved_refs,
+                record_trace=False,
+            )
+            pred_d = c_ev["consensus_dir"]
+            act_d = idx_ds.actual_dirs[pos]
+            is_win = pred_d == act_d
+            pchg = float(idx_ds.settled_price_changes[sb] or 0.0)
+            day_pnl = pchg if pred_d == "UP" else -pchg
+            per_sb_records.append((sb, is_win, c_ev["agree_count"], c_ev["is_unanimous"], day_pnl))
+
+        out_map: Dict[str, Dict[str, Any]] = {}
+        for w_key, w_code, w_lbl, w_cnt in win_specs:
+            win_start_sb = max(earliest_sb, num_s - w_cnt)
+            sub = [rec for rec in per_sb_records if rec[0] >= win_start_sb]
+            n_tot = len(sub)
+            n_wins = sum(1 for _, w_flag, _, _, _ in sub if w_flag)
+            n_losses = n_tot - n_wins
+            tot_pnl = sum(pnl for _, _, _, _, pnl in sub)
+
+            unan_sub = [rec for rec in sub if rec[3]]
+            split_sub = [rec for rec in sub if not rec[3]]
+            unan_days = len(unan_sub)
+            unan_wins = sum(1 for _, w_flag, _, _, _ in unan_sub if w_flag)
+            unan_pnl = sum(pnl for _, _, _, _, pnl in unan_sub)
+
+            split_days = len(split_sub)
+            split_wins = sum(1 for _, w_flag, _, _, _ in split_sub if w_flag)
+            split_pnl = sum(pnl for _, _, _, _, pnl in split_sub)
+
+            if k_active == 3:
+                c3_days, c3_wins, c3_pnl = unan_days, unan_wins, unan_pnl
+                c2_days, c2_wins, c2_pnl = split_days, split_wins, split_pnl
+            else:
+                c3_days, c3_wins, c3_pnl = 0, 0, 0.0
+                c2_days, c2_wins, c2_pnl = 0, 0, 0.0
+
+            out_map[w_key] = {
+                "window": w_key,
+                "window_code": w_code,
+                "window_label": w_lbl,
+                "timeframe": tf,
+                "k_active": k_active,
+                "strict_walk_forward": True,
+                "start_date": idx_ds.settled_dates[sub[0][0]] if sub else None,
+                "end_date": idx_ds.settled_dates[sub[-1][0]] if sub else None,
+                "settled_days": n_tot,
+                "settled_wins": n_wins,
+                "settled_losses": n_losses,
+                "dropped_days": 0,
+                "coverage_pct": 100.0,
+                "overall_win_rate_pct": round(n_wins / n_tot * 100.0, 2) if n_tot > 0 else 0.0,
+                "total_pnl_usd": round(tot_pnl, 2),
+                "full_3of3": {
+                    "days": c3_days,
+                    "wins": c3_wins,
+                    "losses": c3_days - c3_wins,
+                    "win_rate_pct": round(c3_wins / c3_days * 100.0, 2) if c3_days > 0 else 0.0,
+                    "share_pct": round(c3_days / n_tot * 100.0, 1) if n_tot > 0 else 0.0,
+                    "pnl_usd": round(c3_pnl, 2),
+                },
+                "majority_2of3": {
+                    "days": c2_days,
+                    "wins": c2_wins,
+                    "losses": c2_days - c2_wins,
+                    "win_rate_pct": round(c2_wins / c2_days * 100.0, 2) if c2_days > 0 else 0.0,
+                    "share_pct": round(c2_days / n_tot * 100.0, 1) if n_tot > 0 else 0.0,
+                    "pnl_usd": round(c2_pnl, 2),
+                },
+                "unanimous_kofk": {
+                    "k": k_active,
+                    "label": f"{k_active} از {k_active}",
+                    "days": unan_days,
+                    "wins": unan_wins,
+                    "losses": unan_days - unan_wins,
+                    "win_rate_pct": round(unan_wins / unan_days * 100.0, 2) if unan_days > 0 else 0.0,
+                    "share_pct": round(unan_days / n_tot * 100.0, 1) if n_tot > 0 else 0.0,
+                    "pnl_usd": round(unan_pnl, 2),
+                },
+                "split_majority": {
+                    "label": "۲ از ۳" if k_active == 3 else ("۱ از ۲" if k_active == 2 else "—"),
+                    "days": split_days,
+                    "wins": split_wins,
+                    "losses": split_days - split_wins,
+                    "win_rate_pct": round(split_wins / split_days * 100.0, 2) if split_days > 0 else 0.0,
+                    "share_pct": round(split_days / n_tot * 100.0, 1) if n_tot > 0 else 0.0,
+                    "pnl_usd": round(split_pnl, 2),
+                },
+            }
+
+        with self._lock:
+            self._consensus_scorecard_cache[cache_key] = out_map
+        return out_map
+
+    def compute_formula_consensus(
+        self,
+        profile_id: str,
+        parquet_path: Path,
+        chains_for_tf: Sequence[Dict[str, Any]],
+        target_date: Optional[str] = None,
+        timeframe: str = "daily",
+        window: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Evaluate leak-free Walk-Forward (`Date < Target` / `Week_End_Date < Target`) signals across
+        the K active reference formulas (Base 1 + non-empty Discovery 1 + non-empty Discovery 2),
+        including multi-window Walk-Forward consensus scorecards (`30D/91D/182D/365D` & `13W..104W`).
+        """
+        t0 = time.perf_counter()
+        tf = _clean_timeframe(timeframe)
+        mtime_ns = parquet_path.stat().st_mtime_ns
+        idx_ds = self._get_indexed(profile_id, parquet_path, timeframe=tf)
+        if idx_ds.total_daily == 0:
+            raise ValueError("دیتابیس خالی است.")
+
+        t_date = idx_ds.resolve_nearest_date(target_date)
+        t_pos = idx_ds.date_to_pos[t_date]
+        strict_pool = idx_ds.walk_forward_pool_mask(t_date, include_today=False)
+
+        resolved_refs = self._resolve_active_reference_chains(chains_for_tf, tf)
+        c_ev = self._evaluate_consensus_for_pos(
+            idx_ds=idx_ds,
+            target_pos=t_pos,
+            strict_pool=strict_pool,
+            resolved_refs=resolved_refs,
+            record_trace=False,
+        )
+
+        eff_win = self._normalize_consensus_window(window, tf)
+        windows_scorecards = self._compute_consensus_windows_scorecards(
+            profile_id=profile_id,
+            parquet_mtime_ns=mtime_ns,
+            idx_ds=idx_ds,
+            resolved_refs=resolved_refs,
+        )
+        default_win_key = "3m" if tf == "weekly" else "1m"
+        active_scorecard = windows_scorecards.get(eff_win) or windows_scorecards.get(default_win_key)
+
+        return {
+            "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "timeframe": tf,
+            "target_date": t_date,
+            "strict_walk_forward": True,
+            "consensus_dir": c_ev["consensus_dir"],
+            "consensus_prob_pct": c_ev["consensus_prob_pct"],
+            "agree_count": c_ev["agree_count"],
+            "total_evaluated": c_ev["total_evaluated"],
+            "up_votes": c_ev["up_votes"],
+            "down_votes": c_ev["down_votes"],
+            "is_unanimous": c_ev["is_unanimous"],
+            "is_full_3of3": c_ev["is_full_3of3"],
+            "vote_rule": c_ev["vote_rule"],
+            "has_discovery": c_ev["total_evaluated"] >= 2,
+            "badge_text": c_ev["badge_text"],
+            "formulas": c_ev["formulas"],
+            "window": eff_win,
+            "scorecard": active_scorecard,
+            "windows_scorecards": windows_scorecards,
         }
 
     @staticmethod
@@ -1319,12 +1676,19 @@ class SmartNarrowingEngine:
         include_ladder: bool = True,
         include_twins: bool = True,
         live_implied_spot: Optional[float] = None,
+        formula_evals: Optional[Sequence[Dict[str, Any]]] = None,
+        consensus_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Pure 100% empirical database target & Kalshi 17:00 ET strike fair-value engine.
         - Strictly enforces Walk-Forward `Date < Target` and valid settled price/return fields (zero leakage).
         - Zero linear regression, zero normal distribution assumptions — 100% empirical Excel row quantiles & counts.
         - Unbiased total denominator `N = N_UP + N_DOWN` for all strike probabilities (`0..100¢`).
+        - When `formula_evals` (K active reference formulas) is supplied:
+          * Every strike probability is the exact `1/K` equal-weight average across the K active formulas
+            so a large-N formula never swallows a small-N formula.
+          * Barbell targets `TP1`, `TP2`, `TP3` (and `Min_Twin`, `Best_Twin`) are extracted strictly from
+            the formulas whose directional vote matches the winning `predicted_dir` (consensus direction).
         - Locked default `scaling_mode = "pct"` (`P0 * (1 + Return_Pct_i / 100)`) and BTC strike step (`$250` daily / `$500` weekly).
         """
         t_date = idx_ds.dates[target_pos]
@@ -1369,11 +1733,6 @@ class SmartNarrowingEngine:
         )
 
         if idx_ds.timeframe == "weekly":
-            # Weekly P0 Rule:
-            # Weekly Return_Pct measures Monday Week_Open_Price -> Sunday Close.
-            # For settled weeks AND in-progress PENDING weeks with known Week_Open_Price,
-            # P0 MUST default to Week_Open_Price (NEVER mid-week spot!).
-            # Only unstarted future PENDING weeks without Week_Open_Price fall back to live spot / latest settled close.
             if has_actual_open:
                 default_base_price = round(float(actual_open), 2)
                 default_base_source = "week_open"
@@ -1387,9 +1746,6 @@ class SmartNarrowingEngine:
                 default_base_price = 0.0
                 default_base_source = "latest_settled_close"
         else:
-            # Daily P0 Rule:
-            # If on an active PENDING daily target and the Excel sheet is 2+ trading days stale,
-            # auto-anchor P0 to live Kalshi implied spot so 1-day Return_Pct isn't applied to a 2-day-old close.
             if has_actual_open:
                 default_base_price = round(float(actual_open), 2)
                 default_base_source = "actual_open"
@@ -1434,9 +1790,40 @@ class SmartNarrowingEngine:
 
         # Strictly enforce Walk-Forward Date < Target & valid settled price/return mask
         wf_strict_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=False)
-        safe_mask = pool_mask & wf_strict_mask & idx_ds.valid_settled_mask
 
-        # Extract all surviving leak-free settled twin bits
+        active_formula_entries: List[Dict[str, Any]] = []
+        if formula_evals:
+            for f_ev in formula_evals:
+                f_safe = int(f_ev.get("pool_mask") or 0) & wf_strict_mask & idx_ds.valid_settled_mask
+                f_bits: List[int] = []
+                m_f = f_safe
+                while m_f:
+                    lsb = m_f & -m_f
+                    f_bits.append(lsb.bit_length() - 1)
+                    m_f ^= lsb
+                if f_bits:
+                    active_formula_entries.append(
+                        {
+                            "slot_type": str(f_ev.get("slot_type") or "builtin_1"),
+                            "short_label": str(f_ev.get("short_label") or "پایه ۱"),
+                            "predicted_dir": str(f_ev.get("predicted_dir") or "UP"),
+                            "safe_mask": f_safe,
+                            "bits_asc": f_bits,
+                            "n_twins": len(f_bits),
+                        }
+                    )
+
+        k_eff = len(active_formula_entries)
+        use_weighted_consensus = bool(formula_evals) and k_eff >= 1
+
+        if use_weighted_consensus:
+            safe_mask = 0
+            for fe in active_formula_entries:
+                safe_mask |= fe["safe_mask"]
+        else:
+            safe_mask = pool_mask & wf_strict_mask & idx_ds.valid_settled_mask
+
+        # Extract all surviving leak-free settled twin bits (unique ascending dates)
         s_bits_asc: List[int] = []
         m_iter = safe_mask
         sum_chg_safe = 0.0
@@ -1465,19 +1852,46 @@ class SmartNarrowingEngine:
         adverse_count = total_twins - aligned_count
         is_settled_day = actual_dir in ("UP", "DOWN") and actual_close is not None and actual_close > 0
 
-        def _extract_quantile_target(
-            sorted_items: List[Dict[str, Any]],
-            q: float,
-            move_is_down: bool,
-        ) -> Optional[Dict[str, Any]]:
+        # Precompute exact 1/K equal-weight per unique historical twin bit `sb`
+        sb_weight_map: Dict[int, float] = {}
+        sb_labels_map: Dict[int, List[str]] = {}
+        sb_slots_map: Dict[int, List[str]] = {}
+        sb_win_slots_map: Dict[int, List[str]] = {}
+        if use_weighted_consensus:
+            for sb in s_bits_asc:
+                w_acc = 0.0
+                lbls: List[str] = []
+                slots: List[str] = []
+                w_slots: List[str] = []
+                for fe in active_formula_entries:
+                    if (fe["safe_mask"] >> sb) & 1:
+                        w_acc += 1.0 / (k_eff * fe["n_twins"])
+                        lbls.append(fe["short_label"])
+                        slots.append(fe["slot_type"])
+                        if fe["predicted_dir"] == eff_dir:
+                            w_slots.append(fe["slot_type"])
+                sb_weight_map[sb] = w_acc
+                sb_labels_map[sb] = lbls
+                sb_slots_map[sb] = slots
+                sb_win_slots_map[sb] = w_slots
+
+        def _quantile_mag_from_sorted(sorted_items: List[Dict[str, Any]], q: float) -> Optional[float]:
             m_len = len(sorted_items)
-            if m_len == 0 or base_price <= 0:
+            if m_len == 0:
                 return None
             pos_f = q * (m_len - 1)
             lo_i = int(math.floor(pos_f))
             hi_i = int(math.ceil(pos_f))
             frac = pos_f - lo_i
-            mag_q = sorted_items[lo_i]["mag"] + frac * (sorted_items[hi_i]["mag"] - sorted_items[lo_i]["mag"])
+            return sorted_items[lo_i]["mag"] + frac * (sorted_items[hi_i]["mag"] - sorted_items[lo_i]["mag"])
+
+        def _format_target_from_mag(
+            mag_q: Optional[float],
+            ref_pool_items: List[Dict[str, Any]],
+            move_is_down: bool,
+        ) -> Optional[Dict[str, Any]]:
+            if mag_q is None or not ref_pool_items or base_price <= 0:
+                return None
             raw_delta = -mag_q if move_is_down else mag_q
             raw_price = base_price + raw_delta
             raw_pct = (raw_delta / base_price * 100.0) if base_price > 0 else 0.0
@@ -1486,10 +1900,9 @@ class SmartNarrowingEngine:
             t_delta = round(raw_delta, price_dec)
             t_pct = round(raw_pct, 3)
 
-            # Closest real Excel reference row inside sorted_items
-            best_ref = sorted_items[0]
+            best_ref = ref_pool_items[0]
             best_dist = abs(best_ref["proj_close"] - raw_price)
-            for cand in sorted_items[1:]:
+            for cand in ref_pool_items[1:]:
                 d_cand = abs(cand["proj_close"] - raw_price)
                 if d_cand < best_dist - 1e-12 or (abs(d_cand - best_dist) <= 1e-12 and cand["date"] > best_ref["date"]):
                     best_dist = d_cand
@@ -1514,10 +1927,19 @@ class SmartNarrowingEngine:
                 "hit": hit_val,
             }
 
+        def _extract_quantile_target(
+            sorted_items: List[Dict[str, Any]],
+            q: float,
+            move_is_down: bool,
+        ) -> Optional[Dict[str, Any]]:
+            mag_q = _quantile_mag_from_sorted(sorted_items, q)
+            return _format_target_from_mag(mag_q, sorted_items, move_is_down)
+
         def _build_mode_payload(mode_key: str) -> Dict[str, Any]:
             aligned_items: List[Dict[str, Any]] = []
             adverse_items: List[Dict[str, Any]] = []
             all_proj_closes: List[float] = []
+            item_by_sb: Dict[int, Dict[str, Any]] = {}
 
             for sb in s_bits_asc:
                 d_str = idx_ds.settled_dates[sb]
@@ -1537,6 +1959,7 @@ class SmartNarrowingEngine:
 
                 all_proj_closes.append(p_close)
                 item = {
+                    "sb": sb,
                     "date": d_str,
                     "actual_dir": t_dir,
                     "open_price": op_v,
@@ -1548,27 +1971,66 @@ class SmartNarrowingEngine:
                     "mag": 0.0,
                 }
                 if t_dir == eff_dir:
-                    # Directional magnitude in signal direction: +delta for UP, -delta (abs drop) for DOWN
                     item["mag"] = (-p_delta) if eff_dir == "DOWN" else p_delta
                     aligned_items.append(item)
                 else:
-                    # Adverse move magnitude against signal direction
                     item["mag"] = (-p_delta) if eff_dir == "UP" else p_delta
                     adverse_items.append(item)
+                item_by_sb[sb] = item
 
             aligned_items.sort(key=lambda x: (x["mag"], x["date"]))
             adverse_items.sort(key=lambda x: (x["mag"], x["date"]))
-
             is_down_sig = eff_dir == "DOWN"
-            tp1 = _extract_quantile_target(aligned_items, 0.25, is_down_sig)
-            tp2 = _extract_quantile_target(aligned_items, 0.50, is_down_sig)
-            tp3 = _extract_quantile_target(aligned_items, 0.75, is_down_sig)
-            min_twin = _extract_quantile_target(aligned_items, 0.00, is_down_sig)
-            best_twin = _extract_quantile_target(aligned_items, 1.00, is_down_sig)
+
+            if use_weighted_consensus and k_eff > 1:
+                winning_entries = [fe for fe in active_formula_entries if fe["predicted_dir"] == eff_dir]
+                if not winning_entries:
+                    winning_entries = list(active_formula_entries)
+
+                per_win_aligned: List[List[Dict[str, Any]]] = []
+                win_union_aligned_map: Dict[int, Dict[str, Any]] = {}
+                for fe in winning_entries:
+                    fe_al = [
+                        item_by_sb[sb]
+                        for sb in fe["bits_asc"]
+                        if sb in item_by_sb and item_by_sb[sb]["actual_dir"] == eff_dir
+                    ]
+                    fe_al.sort(key=lambda x: (x["mag"], x["date"]))
+                    if fe_al:
+                        per_win_aligned.append(fe_al)
+                        for it in fe_al:
+                            win_union_aligned_map[it["sb"]] = it
+
+                win_ref_pool = sorted(win_union_aligned_map.values(), key=lambda x: (x["mag"], x["date"]))
+
+                def _extract_winning_consensus_quantile(q: float) -> Optional[Dict[str, Any]]:
+                    if not per_win_aligned:
+                        return _extract_quantile_target(aligned_items, q, is_down_sig)
+                    mags = [
+                        m_val
+                        for fe_al in per_win_aligned
+                        for m_val in [_quantile_mag_from_sorted(fe_al, q)]
+                        if m_val is not None
+                    ]
+                    if not mags:
+                        return None
+                    avg_mag = sum(mags) / len(mags)
+                    return _format_target_from_mag(avg_mag, win_ref_pool, is_down_sig)
+
+                tp1 = _extract_winning_consensus_quantile(0.25)
+                tp2 = _extract_winning_consensus_quantile(0.50)
+                tp3 = _extract_winning_consensus_quantile(0.75)
+                min_twin = _extract_winning_consensus_quantile(0.00)
+                best_twin = _extract_winning_consensus_quantile(1.00)
+            else:
+                tp1 = _extract_quantile_target(aligned_items, 0.25, is_down_sig)
+                tp2 = _extract_quantile_target(aligned_items, 0.50, is_down_sig)
+                tp3 = _extract_quantile_target(aligned_items, 0.75, is_down_sig)
+                min_twin = _extract_quantile_target(aligned_items, 0.00, is_down_sig)
+                best_twin = _extract_quantile_target(aligned_items, 1.00, is_down_sig)
 
             adverse_bound: Optional[Dict[str, Any]] = None
             if len(adverse_items) > 0:
-                # Adverse moves are DOWN when signal is UP, and UP when signal is DOWN
                 adv_q = _extract_quantile_target(adverse_items, 0.50, move_is_down=(eff_dir == "UP"))
                 if adv_q is not None:
                     adverse_bound = {
@@ -1578,7 +2040,6 @@ class SmartNarrowingEngine:
                         "label": "میانه همزادهای خلاف‌جهت (Adverse P50)",
                     }
             elif min_twin is not None:
-                # 100% pure subset (N_adverse == 0): report smallest aligned move as conservative floor
                 adverse_bound = {
                     **min_twin,
                     "adverse_count": 0,
@@ -1587,6 +2048,13 @@ class SmartNarrowingEngine:
                 }
 
             k_center = round(math.floor(base_price / clean_step + 0.5) * clean_step, 4) if base_price > 0 else 0.0
+
+            per_formula_proj_closes: List[List[float]] = []
+            if use_weighted_consensus and k_eff > 1:
+                for fe in active_formula_entries:
+                    per_formula_proj_closes.append(
+                        [item_by_sb[sb]["proj_close"] for sb in fe["bits_asc"] if sb in item_by_sb]
+                    )
 
             def _eval_strike(k_raw: float) -> Dict[str, Any]:
                 k_val = round(float(k_raw), 4)
@@ -1620,9 +2088,23 @@ class SmartNarrowingEngine:
                 ab_cnt = sum(1 for c in all_proj_closes if c >= k_val)
                 bl_cnt = n_tot - ab_cnt
                 br_cnt = sum(1 for c in all_proj_closes if k_val <= c < k_up_bound)
-                p_ab = round(ab_cnt / n_tot * 100.0, 2)
-                p_bl = round(100.0 - p_ab, 2)
-                p_br = round(br_cnt / n_tot * 100.0, 2)
+
+                if use_weighted_consensus and k_eff > 1 and per_formula_proj_closes:
+                    eq_ab_ratio = (
+                        sum((sum(1 for c in f_closes if c >= k_val) / len(f_closes)) for f_closes in per_formula_proj_closes if f_closes)
+                        / len(per_formula_proj_closes)
+                    )
+                    eq_br_ratio = (
+                        sum((sum(1 for c in f_closes if k_val <= c < k_up_bound) / len(f_closes)) for f_closes in per_formula_proj_closes if f_closes)
+                        / len(per_formula_proj_closes)
+                    )
+                    p_ab = round(eq_ab_ratio * 100.0, 2)
+                    p_bl = round(100.0 - p_ab, 2)
+                    p_br = round(eq_br_ratio * 100.0, 2)
+                else:
+                    p_ab = round(ab_cnt / n_tot * 100.0, 2)
+                    p_bl = round(100.0 - p_ab, 2)
+                    p_br = round(br_cnt / n_tot * 100.0, 2)
 
                 tags: List[str] = []
                 if abs(k_val - k_center) < 1e-6:
@@ -1704,26 +2186,31 @@ class SmartNarrowingEngine:
 
         twins_list: List[Dict[str, Any]] = []
         if include_twins:
+            default_w = (1.0 / total_twins) if total_twins > 0 else 0.0
             for sb in reversed(s_bits_asc):
                 ret_v = idx_ds.settled_returns[sb]
                 chg_v = idx_ds.settled_price_changes[sb]
                 p_cl_pct = round(base_price * (1.0 + ret_v / 100.0), price_dec) if base_price > 0 else 0.0
                 p_cl_usd = round(base_price + chg_v, price_dec) if base_price > 0 else 0.0
-                twins_list.append(
-                    {
-                        "date": idx_ds.settled_dates[sb],
-                        "actual_dir": "UP" if ((idx_ds.up_mask >> sb) & 1) else "DOWN",
-                        "open_price": round(float(idx_ds.settled_opens[sb] or 0.0), 2),
-                        "close_price": round(float(idx_ds.settled_closes[sb] or 0.0), 2),
-                        "price_change": round(chg_v, 2),
-                        "return_pct": round(ret_v, 4),
-                        "projected_close": p_cl_usd if clean_mode == "dollar" else p_cl_pct,
-                        "projected_close_pct": p_cl_pct,
-                        "projected_close_dollar": p_cl_usd,
-                    }
-                )
+                tw_entry: Dict[str, Any] = {
+                    "date": idx_ds.settled_dates[sb],
+                    "actual_dir": "UP" if ((idx_ds.up_mask >> sb) & 1) else "DOWN",
+                    "open_price": round(float(idx_ds.settled_opens[sb] or 0.0), 2),
+                    "close_price": round(float(idx_ds.settled_closes[sb] or 0.0), 2),
+                    "price_change": round(chg_v, 2),
+                    "return_pct": round(ret_v, 4),
+                    "projected_close": p_cl_usd if clean_mode == "dollar" else p_cl_pct,
+                    "projected_close_pct": p_cl_pct,
+                    "projected_close_dollar": p_cl_usd,
+                    "weight": sb_weight_map.get(sb, default_w) if use_weighted_consensus else default_w,
+                }
+                if use_weighted_consensus:
+                    tw_entry["matched_formulas"] = sb_labels_map.get(sb, [])
+                    tw_entry["formula_slots"] = sb_slots_map.get(sb, [])
+                    tw_entry["winning_slots"] = sb_win_slots_map.get(sb, [])
+                twins_list.append(tw_entry)
 
-        return {
+        out_targets: Dict[str, Any] = {
             "timeframe": idx_ds.timeframe,
             "target_date": t_date,
             "week_start_date": idx_ds.week_start_dates[target_pos],
@@ -1749,6 +2236,9 @@ class SmartNarrowingEngine:
             "down_twins": down_twins,
             "aligned_count": aligned_count,
             "adverse_count": adverse_count,
+            "equal_weight_consensus": use_weighted_consensus,
+            "k_active_formulas": k_eff if use_weighted_consensus else 1,
+            "consensus_meta": consensus_meta,
             "k_center": active_payload["k_center"],
             "tp1": active_payload["tp1"],
             "tp2": active_payload["tp2"],
@@ -1761,6 +2251,7 @@ class SmartNarrowingEngine:
             "modes": modes_dict,
             "twins": twins_list,
         }
+        return out_targets
 
     # ---- 1. Single-Day / Single-Week Auto Narrowing (Powers Tab 2 & Sticky Live Target Badge) ----
     def run_auto_for_target(
@@ -1783,6 +2274,7 @@ class SmartNarrowingEngine:
         timeframe: str = "daily",
         live_implied_spot: Optional[float] = None,
         reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
+        use_consensus: bool = False,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         tf = _clean_timeframe(timeframe)
@@ -1808,11 +2300,44 @@ class SmartNarrowingEngine:
             record_trace=True,
         )
 
-        pool_mask = ev["pool_mask"]
-        up_c, dn_c, avg_up, avg_dn, sum_chg, matched_positions = self._decode_pool_stats(idx_ds, pool_mask)
-        final_n = up_c + dn_c
-        pred_dir = ev["predicted_dir"]
-        win_rate = round(max(up_c, dn_c) / final_n * 100.0, 2) if final_n > 0 else 50.0
+        cons_ev: Optional[Dict[str, Any]] = None
+        if use_consensus and reference_chains is not None:
+            resolved_refs = self._resolve_active_reference_chains(reference_chains, tf)
+            cons_ev = self._evaluate_consensus_for_pos(
+                idx_ds=idx_ds,
+                target_pos=t_pos,
+                strict_pool=init_pool,
+                resolved_refs=resolved_refs,
+                record_trace=True,
+            )
+
+        if cons_ev is not None:
+            pool_mask = cons_ev["union_pool_mask"]
+            up_c, dn_c, avg_up, avg_dn, sum_chg, matched_positions = self._decode_pool_stats(idx_ds, pool_mask)
+            final_n = up_c + dn_c
+            pred_dir = cons_ev["consensus_dir"]
+            win_rate = cons_ev["consensus_prob_pct"]
+            base_ev = cons_ev["formula_evals"][0]["ev"] if cons_ev["formula_evals"] else ev
+            steps_trace = base_ev["steps_trace"] if cons_ev["total_evaluated"] == 1 else ev["steps_trace"]
+            tie_broken_by = (
+                base_ev["tie_broken_by"]
+                if cons_ev["total_evaluated"] == 1
+                else f"consensus_{cons_ev['agree_count']}of{cons_ev['total_evaluated']}_{cons_ev['vote_rule']}"
+            )
+            eff_badge = (
+                resolved_refs[0]["method_badge"]
+                if cons_ev["total_evaluated"] == 1
+                else f"CONSENSUS-{cons_ev['agree_count']}OF{cons_ev['total_evaluated']}"
+            )
+        else:
+            pool_mask = ev["pool_mask"]
+            up_c, dn_c, avg_up, avg_dn, sum_chg, matched_positions = self._decode_pool_stats(idx_ds, pool_mask)
+            final_n = up_c + dn_c
+            pred_dir = ev["predicted_dir"]
+            win_rate = round(max(up_c, dn_c) / final_n * 100.0, 2) if final_n > 0 else 50.0
+            steps_trace = ev["steps_trace"]
+            tie_broken_by = ev["tie_broken_by"]
+            eff_badge = method_badge
 
         actual_dir = idx_ds.actual_dirs[t_pos]
         if actual_dir == "PENDING":
@@ -1834,12 +2359,20 @@ class SmartNarrowingEngine:
             include_ladder=True,
             include_twins=True,
             live_implied_spot=live_implied_spot,
+            formula_evals=cons_ev["formula_evals"] if cons_ev is not None else None,
+            consensus_meta=cons_ev["consensus_meta"] if cons_ev is not None else None,
         )
         p0_val = kalshi_targets["base_price"]
         p_dec = 2 if p0_val >= 50.0 else 4
         use_dollar = kalshi_targets["scaling_mode"] == "dollar"
 
         chain_col_keys = [sp.col_key for sp, _, _ in resolved_chain]
+        if cons_ev is not None:
+            for ref in resolved_refs:
+                for sp_r, _, _ in ref["resolved_steps"]:
+                    if sp_r.col_key not in chain_col_keys:
+                        chain_col_keys.append(sp_r.col_key)
+
         final_rows = []
         for pos in matched_positions[:200]:
             r_sum = idx_ds.format_row_summary(pos, compact=True, extra_keys=chain_col_keys)
@@ -1872,10 +2405,11 @@ class SmartNarrowingEngine:
             "min_samples": safe_min,
             "max_cap": max_cap,
             "order_mode": order_mode,
-            "method_badge": method_badge,
+            "method_badge": eff_badge,
+            "use_consensus": cons_ev is not None,
             "target_row": idx_ds.format_row_summary(t_pos, compact=False),
             "predicted_dir": pred_dir,
-            "tie_broken_by": ev["tie_broken_by"],
+            "tie_broken_by": tie_broken_by,
             "actual_dir": actual_dir,
             "outcome": outcome,
             "up_count": up_c,
@@ -1885,7 +2419,7 @@ class SmartNarrowingEngine:
             "avg_up": avg_up,
             "avg_down": avg_dn,
             "avg_price_change": round(sum_chg / final_n, 2) if final_n > 0 else 0.0,
-            "steps": ev["steps_trace"],
+            "steps": steps_trace,
             "final_rows": final_rows,
             "kalshi_targets": kalshi_targets,
             "formula_consensus": consensus,
@@ -2392,6 +2926,8 @@ class SmartNarrowingEngine:
         end_date: Optional[str] = None,
         scaling_mode: str = "pct",
         timeframe: str = "daily",
+        reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
+        use_consensus: bool = False,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         tf = _clean_timeframe(timeframe)
@@ -2425,6 +2961,12 @@ class SmartNarrowingEngine:
         end_iso = (end_date or "").strip()
         resolved_chain = self._resolve_chain_steps(chain_steps)
         safe_min = max(1, int(min_samples))
+        resolved_refs = (
+            self._resolve_active_reference_chains(reference_chains, tf)
+            if (use_consensus and reference_chains is not None)
+            else None
+        )
+        k_active = len(resolved_refs) if resolved_refs is not None else 1
 
         eval_positions: List[int] = []
         for pos in idx_ds.settled_positions:
@@ -2447,6 +2989,16 @@ class SmartNarrowingEngine:
         pending_up = 0
         pending_dn = 0
 
+        # Consensus tier counters (3/3 vs 2/3, and K/K unanimous vs split)
+        unan_days = 0
+        unan_wins = 0
+        unan_pending = 0
+        unan_pnl = 0.0
+        split_days = 0
+        split_wins = 0
+        split_pending = 0
+        split_pnl = 0.0
+
         # Leak-free Walk-Forward Historical Target Hit-Rate counters
         tp1_hits = 0
         tp2_hits = 0
@@ -2458,35 +3010,87 @@ class SmartNarrowingEngine:
         for pos in eval_positions:
             d_iso = idx_ds.dates[pos]
             init_pool = idx_ds.walk_forward_pool_mask(d_iso, include_today=False)
-            ev = self._evaluate_day_narrowing(
-                idx_ds=idx_ds,
-                target_pos=pos,
-                initial_pool_mask=init_pool,
-                resolved_chain=resolved_chain,
-                safe_min=safe_min,
-                max_cap=max_cap,
-                order_mode=order_mode,
-                record_trace=False,
-            )
 
-            up_c = ev["up_count"]
-            dn_c = ev["down_count"]
-            final_n = ev["final_count"]
-            pred_dir = ev["predicted_dir"]
-            conf_pct = round(max(up_c, dn_c) / final_n * 100.0, 1) if final_n > 0 else 50.0
+            if resolved_refs is not None:
+                c_ev = self._evaluate_consensus_for_pos(
+                    idx_ds=idx_ds,
+                    target_pos=pos,
+                    strict_pool=init_pool,
+                    resolved_refs=resolved_refs,
+                    record_trace=False,
+                )
+                base_ev = c_ev["formula_evals"][0]["ev"]
+                p_mask_union = c_ev["union_pool_mask"]
+                up_c = (p_mask_union & idx_ds.up_mask).bit_count()
+                final_n = p_mask_union.bit_count()
+                dn_c = final_n - up_c
+                pred_dir = c_ev["consensus_dir"]
+                conf_pct = round(c_ev["consensus_prob_pct"], 1)
+                agree_cnt = c_ev["agree_count"]
+                tot_eval = c_ev["total_evaluated"]
+                is_unan = c_ev["is_unanimous"]
+                cons_badge = c_ev["badge_text"]
+                tie_broken_by = (
+                    base_ev["tie_broken_by"]
+                    if tot_eval == 1
+                    else f"consensus_{agree_cnt}of{tot_eval}_{c_ev['vote_rule']}"
+                )
+                applied_steps_cnt = base_ev["applied_steps"]
+                skipped_steps_cnt = base_ev["skipped_steps"]
+                applied_preview_str = (
+                    " ➔ ".join(base_ev["applied_summary"][:5])
+                    if tot_eval == 1
+                    else " | ".join(f"{f['short_label']}:{f['predicted_dir']}({f['confidence_pct']}%)" for f in c_ev["formulas"])
+                )
+                kt = self._compute_kalshi_empirical_targets(
+                    idx_ds=idx_ds,
+                    target_pos=pos,
+                    pool_mask=p_mask_union,
+                    predicted_dir=pred_dir,
+                    scaling_mode=scaling_mode,
+                    include_ladder=False,
+                    include_twins=False,
+                    formula_evals=c_ev["formula_evals"],
+                    consensus_meta=c_ev["consensus_meta"],
+                )
+            else:
+                ev = self._evaluate_day_narrowing(
+                    idx_ds=idx_ds,
+                    target_pos=pos,
+                    initial_pool_mask=init_pool,
+                    resolved_chain=resolved_chain,
+                    safe_min=safe_min,
+                    max_cap=max_cap,
+                    order_mode=order_mode,
+                    record_trace=False,
+                )
+                up_c = ev["up_count"]
+                dn_c = ev["down_count"]
+                final_n = ev["final_count"]
+                pred_dir = ev["predicted_dir"]
+                conf_pct = round(max(up_c, dn_c) / final_n * 100.0, 1) if final_n > 0 else 50.0
+                agree_cnt = 1
+                tot_eval = 1
+                is_unan = True
+                cons_badge = f"توافق ۱ از ۱: {pred_dir} ★"
+                tie_broken_by = ev["tie_broken_by"]
+                applied_steps_cnt = ev["applied_steps"]
+                skipped_steps_cnt = ev["skipped_steps"]
+                applied_preview_str = " ➔ ".join(ev["applied_summary"][:5])
+                kt = self._compute_kalshi_empirical_targets(
+                    idx_ds=idx_ds,
+                    target_pos=pos,
+                    pool_mask=ev["pool_mask"],
+                    predicted_dir=pred_dir,
+                    scaling_mode=scaling_mode,
+                    include_ladder=False,
+                    include_twins=False,
+                )
+
             act_dir = idx_ds.actual_dirs[pos]
             pchg = float(idx_ds.num_by_col[91][pos] or 0.0)
             day_pnl = 0.0
 
-            kt = self._compute_kalshi_empirical_targets(
-                idx_ds=idx_ds,
-                target_pos=pos,
-                pool_mask=ev["pool_mask"],
-                predicted_dir=pred_dir,
-                scaling_mode=scaling_mode,
-                include_ladder=False,
-                include_twins=False,
-            )
             tp1_obj = kt["tp1"]
             tp2_obj = kt["tp2"]
             tp3_obj = kt["tp3"]
@@ -2513,6 +3117,17 @@ class SmartNarrowingEngine:
                         down_losses += 1
                 day_pnl = pchg if pred_dir == "UP" else -pchg
                 total_pnl += day_pnl
+
+                if is_unan:
+                    unan_days += 1
+                    if is_win:
+                        unan_wins += 1
+                    unan_pnl += day_pnl
+                else:
+                    split_days += 1
+                    if is_win:
+                        split_wins += 1
+                    split_pnl += day_pnl
 
                 tp1_hit_flag = bool(tp1_obj["hit"]) if (tp1_obj and tp1_obj["hit"] is not None) else False
                 tp2_hit_flag = bool(tp2_obj["hit"]) if (tp2_obj and tp2_obj["hit"] is not None) else False
@@ -2554,6 +3169,10 @@ class SmartNarrowingEngine:
                     pending_up += 1
                 else:
                     pending_dn += 1
+                if is_unan:
+                    unan_pending += 1
+                else:
+                    split_pending += 1
 
             if tf == "weekly":
                 mon_iso = idx_ds.week_start_dates[pos] or _iso_week_monday(d_iso)[0]
@@ -2617,16 +3236,20 @@ class SmartNarrowingEngine:
                     "price_change": round(pchg, 2) if act_dir in ("UP", "DOWN") else None,
                     "actual_dir": act_dir,
                     "predicted_dir": pred_dir,
-                    "tie_broken_by": ev["tie_broken_by"],
+                    "tie_broken_by": tie_broken_by,
                     "outcome": outcome,
                     "pnl_usd": round(day_pnl, 2) if act_dir in ("UP", "DOWN") else None,
                     "final_count": final_n,
                     "up_count": up_c,
                     "down_count": dn_c,
                     "confidence_pct": conf_pct,
-                    "applied_steps": ev["applied_steps"],
-                    "skipped_steps": ev["skipped_steps"],
-                    "applied_preview": " ➔ ".join(ev["applied_summary"][:5]),
+                    "consensus_agree_count": agree_cnt,
+                    "consensus_total_evaluated": tot_eval,
+                    "consensus_is_unanimous": is_unan,
+                    "consensus_badge": cons_badge,
+                    "applied_steps": applied_steps_cnt,
+                    "skipped_steps": skipped_steps_cnt,
+                    "applied_preview": applied_preview_str,
                     "geo_fig": idx_ds.str_by_col[19][pos],
                     "bcd_phase": idx_ds.str_by_col[50][pos],
                     "tp1_price": tp1_obj["price"] if tp1_obj else None,
@@ -2678,11 +3301,61 @@ class SmartNarrowingEngine:
         win_tp2_pct = round(win_day_tp2_hits / settled_wins * 100.0, 1) if settled_wins > 0 else 0.0
         win_tp3_pct = round(win_day_tp3_hits / settled_wins * 100.0, 1) if settled_wins > 0 else 0.0
 
+        c3_days = unan_days if k_active == 3 else 0
+        c3_wins = unan_wins if k_active == 3 else 0
+        c3_pending = unan_pending if k_active == 3 else 0
+        c3_pnl = unan_pnl if k_active == 3 else 0.0
+        c2_days = split_days if k_active == 3 else 0
+        c2_wins = split_wins if k_active == 3 else 0
+        c2_pending = split_pending if k_active == 3 else 0
+        c2_pnl = split_pnl if k_active == 3 else 0.0
+
+        consensus_breakdown = {
+            "k_active": k_active,
+            "use_consensus": resolved_refs is not None,
+            "full_3of3": {
+                "days": c3_days,
+                "wins": c3_wins,
+                "losses": c3_days - c3_wins,
+                "win_rate_pct": round(c3_wins / c3_days * 100.0, 2) if c3_days > 0 else 0.0,
+                "pending_days": c3_pending,
+                "pnl_usd": round(c3_pnl, 2),
+            },
+            "majority_2of3": {
+                "days": c2_days,
+                "wins": c2_wins,
+                "losses": c2_days - c2_wins,
+                "win_rate_pct": round(c2_wins / c2_days * 100.0, 2) if c2_days > 0 else 0.0,
+                "pending_days": c2_pending,
+                "pnl_usd": round(c2_pnl, 2),
+            },
+            "unanimous_kofk": {
+                "k": k_active,
+                "label": f"{k_active} از {k_active}",
+                "days": unan_days,
+                "wins": unan_wins,
+                "losses": unan_days - unan_wins,
+                "win_rate_pct": round(unan_wins / unan_days * 100.0, 2) if unan_days > 0 else 0.0,
+                "pending_days": unan_pending,
+                "pnl_usd": round(unan_pnl, 2),
+            },
+            "split_majority": {
+                "label": "۲ از ۳" if k_active == 3 else ("۱ از ۲" if k_active == 2 else "—"),
+                "days": split_days,
+                "wins": split_wins,
+                "losses": split_days - split_wins,
+                "win_rate_pct": round(split_wins / split_days * 100.0, 2) if split_days > 0 else 0.0,
+                "pending_days": split_pending,
+                "pnl_usd": round(split_pnl, 2),
+            },
+        }
+
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "timeframe": tf,
             "window": window,
             "order_mode": order_mode,
+            "use_consensus": resolved_refs is not None,
             "scaling_mode": "dollar" if str(scaling_mode).strip().lower() == "dollar" else "pct",
             "min_samples": safe_min,
             "coverage_pct": 100.0,
@@ -2691,6 +3364,8 @@ class SmartNarrowingEngine:
             "last_settled_date": last_settled_date,
             "summary": {
                 "timeframe": tf,
+                "use_consensus": resolved_refs is not None,
+                "k_active_formulas": k_active,
                 "settled_days": settled_total,
                 "settled_wins": settled_wins,
                 "settled_losses": settled_losses,
@@ -2745,6 +3420,7 @@ class SmartNarrowingEngine:
                     "win_day_tp2_hit_pct": win_tp2_pct,
                     "win_day_tp3_hit_pct": win_tp3_pct,
                 },
+                "consensus_breakdown": consensus_breakdown,
             },
             "monthly_breakdown": monthly_list,
             "weeks": weeks_list,

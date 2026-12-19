@@ -2630,3 +2630,760 @@ def test_phase5_btc_locked_builtins_7d_optimizer_windows_and_rebranding(tmp_path
             "XAUUSD",
         ):
             assert forbidden not in bundle_js, f"Forbidden legacy Gold token found in compiled JS: {forbidden}"
+
+
+# ==============================================================================
+# UNIFIED 1/K CONSENSUS SIGNAL & SIMPLE 1-ORDER ATM HOLD-TO-17:00 TESTS
+# ==============================================================================
+
+
+def test_unified_consensus_engine_k1_k2_k3_and_voting_rules(tmp_path: Path) -> None:
+    """
+    Verify unified consensus signal without switches across K=1, K=2, and K=3 active reference formulas:
+      - K=1 (empty discovery slots) -> automatic 1/1 = Base 1.
+      - K=2 -> 2/2 unanimous or 1-vs-1 resolved by higher directional confidence % (and exact tie -> Base 1).
+      - K=3 -> simple majority 3/3 or 2/3 with 100% day/week coverage and 0 dropped days/weeks.
+    """
+    from typing import Any
+
+    app = create_app(data_dir=tmp_path / "consensus_k123_data")
+    se = app.state.smart_engine
+    storage = app.state.storage
+    active_id = storage.load_profiles_state()["active_profile_id"]
+    pq_path = storage.parquet_path(active_id)
+
+    with TestClient(app) as c:
+        # ---- 1. Default K=1 (Discovery 1 & 2 empty -> 1 از 1 = Base 1) ----
+        auto_k1 = c.post("/api/auto/run", json={"timeframe": "daily", "target_date": "2026-12-13"}).json()
+        assert auto_k1["ok"] is True
+        assert auto_k1["use_consensus"] is True
+        fc1 = auto_k1["formula_consensus"]
+        assert fc1["total_evaluated"] == 1
+        assert fc1["agree_count"] == 1
+        assert fc1["is_unanimous"] is True
+        assert fc1["is_full_3of3"] is False
+        assert fc1["vote_rule"] == "single_base"
+        assert auto_k1["predicted_dir"] == fc1["consensus_dir"]
+
+        # ---- 2. Populate Discovery 1 -> K=2 (verify 2/2 unanimous & 1-vs-1 higher-confidence + exact-tie -> Base 1) ----
+        save_d1 = c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "daily",
+                "chain_id": "daily_discovery_1",
+                "name": "کشف ۱ تست روزانه",
+                "min_samples": 7,
+                "order_mode": "priority",
+                "steps": [
+                    {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                    {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                ],
+            },
+        )
+        assert save_d1.status_code == 200
+
+        auto_k2 = c.post("/api/auto/run", json={"timeframe": "daily", "target_date": "2026-12-13"}).json()
+        fc2 = auto_k2["formula_consensus"]
+        assert fc2["total_evaluated"] == 2
+        assert auto_k2["predicted_dir"] == fc2["consensus_dir"]
+
+        # Verify exact 1/2 equal-weight probability & K=2 1-vs-1 tie-break rules across a 91D schedule
+        sch_k2 = c.post("/api/weekly/schedule", json={"timeframe": "daily", "window": "3m"}).json()
+        assert sch_k2["ok"] is True
+        assert sch_k2["use_consensus"] is True
+        assert sch_k2["summary"]["k_active_formulas"] == 2
+        assert sch_k2["summary"]["dropped_days"] == 0
+        assert sch_k2["summary"]["coverage_pct"] == 100.0
+        cb2 = sch_k2["summary"]["consensus_breakdown"]
+        assert cb2["unanimous_kofk"]["days"] + cb2["split_majority"]["days"] == sch_k2["summary"]["settled_days"]
+
+        # Explicitly verify K=2 exact-confidence tie breaks in favor of Base 1 (`k2_tie_base1`)
+        idx_daily = se._get_indexed(active_id, pq_path, timeframe="daily")
+        target_pos = idx_daily.date_to_pos["2026-12-13"]
+        strict_pool = idx_daily.walk_forward_pool_mask("2026-12-13", include_today=False)
+        # Construct 2 synthetic resolved refs where ref 0 (Base 1) and ref 1 (Discovery 1) have identical confidence if split,
+        # or test `_evaluate_consensus_for_pos` directly with two real formulas across dates to verify `k2_higher_confidence`
+        chains_k2 = storage.load_chains_state(timeframe="daily")["chains"]
+        refs_k2 = se._resolve_active_reference_chains(chains_k2, "daily")
+        assert len(refs_k2) == 2
+        saw_split_k2 = False
+        for sb in range(idx_daily.num_settled - 120, idx_daily.num_settled):
+            pos_i = idx_daily.settled_positions[sb]
+            ev_k2 = se._evaluate_consensus_for_pos(
+                idx_ds=idx_daily,
+                target_pos=pos_i,
+                strict_pool=(1 << sb) - 1,
+                resolved_refs=refs_k2,
+                record_trace=False,
+            )
+            f0, f1 = ev_k2["formula_evals"][0], ev_k2["formula_evals"][1]
+            if f0["predicted_dir"] != f1["predicted_dir"]:
+                saw_split_k2 = True
+                assert ev_k2["agree_count"] == 1
+                if abs(f0["raw_conf_pct"] - f1["raw_conf_pct"]) <= 1e-9:
+                    assert ev_k2["vote_rule"] == "k2_tie_base1"
+                    assert ev_k2["consensus_dir"] == f0["predicted_dir"]
+                elif f1["raw_conf_pct"] > f0["raw_conf_pct"]:
+                    assert ev_k2["vote_rule"] == "k2_higher_confidence"
+                    assert ev_k2["consensus_dir"] == f1["predicted_dir"]
+                else:
+                    assert ev_k2["vote_rule"] == "k2_higher_confidence"
+                    assert ev_k2["consensus_dir"] == f0["predicted_dir"]
+        assert saw_split_k2 is True
+
+        # ---- 3. Populate Discovery 2 -> K=3 (verify 3/3 & 2/3 simple majority, 0 dropped days) ----
+        save_d2 = c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "daily",
+                "chain_id": "daily_discovery_2",
+                "name": "کشف ۲ تست روزانه",
+                "min_samples": 6,
+                "order_mode": "priority",
+                "steps": [
+                    {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                    {"col_key": "Fast5_All", "mode": "range", "tolerance": 2.0, "enabled": True},
+                ],
+            },
+        )
+        assert save_d2.status_code == 200
+
+        auto_k3 = c.post("/api/auto/run", json={"timeframe": "daily", "target_date": "2026-12-13"}).json()
+        fc3 = auto_k3["formula_consensus"]
+        assert fc3["total_evaluated"] == 3
+        assert fc3["agree_count"] in (2, 3)
+        assert fc3["vote_rule"] == "majority"
+        expected_dir_k3 = "UP" if fc3["up_votes"] > fc3["down_votes"] else "DOWN"
+        assert fc3["consensus_dir"] == expected_dir_k3
+        assert auto_k3["predicted_dir"] == expected_dir_k3
+        assert auto_k3["kalshi_targets"]["consensus_meta"]["k_active"] == 3
+        assert auto_k3["kalshi_targets"]["consensus_meta"]["agree_count"] == fc3["agree_count"]
+
+        sch_k3 = c.post("/api/weekly/schedule", json={"timeframe": "daily", "window": "3m"}).json()
+        assert sch_k3["ok"] is True
+        assert sch_k3["summary"]["k_active_formulas"] == 3
+        assert sch_k3["summary"]["dropped_days"] == 0
+        assert sch_k3["summary"]["coverage_pct"] == 100.0
+        cb3 = sch_k3["summary"]["consensus_breakdown"]
+        assert cb3["full_3of3"]["days"] > 0
+        assert cb3["majority_2of3"]["days"] > 0
+        assert cb3["full_3of3"]["days"] + cb3["majority_2of3"]["days"] == sch_k3["summary"]["settled_days"]
+        assert cb3["full_3of3"]["wins"] + cb3["majority_2of3"]["wins"] == sch_k3["summary"]["settled_wins"]
+
+
+def test_equal_weight_1_over_k_probabilities_and_winning_tp_extraction(tmp_path: Path) -> None:
+    """
+    Verify item 1-C mathematically:
+      1) Strike fair probability is the exact equal-weight `1/K` average across the K active formulas
+         so a large-N formula (`N=50`) NEVER swallows a small-N formula (`N=5`).
+      2) Barbell targets `TP1`, `TP2`, `TP3` are extracted strictly from formulas aligned with the winning
+         `consensus_dir` (never polluted by a dissenting 1/3 formula).
+    """
+    from backend.kalshi_client import evaluate_strike_on_twins
+
+    app = create_app(data_dir=tmp_path / "eq_weight_1k_data")
+    se = app.state.smart_engine
+    storage = app.state.storage
+    active_id = storage.load_profiles_state()["active_profile_id"]
+    pq_path = storage.parquet_path(active_id)
+    idx_daily = se._get_indexed(active_id, pq_path, timeframe="daily")
+
+    target_date = "2026-12-13"
+    target_pos = idx_daily.date_to_pos[target_date]
+    wf_mask = idx_daily.walk_forward_pool_mask(target_date, include_today=False) & idx_daily.valid_settled_mask
+
+    # Collect disjoint real settled UP bits and DOWN bits strictly before 2026-12-13
+    up_bits: list[int] = []
+    dn_bits: list[int] = []
+    m_iter = wf_mask
+    while m_iter and (len(up_bits) < 60 or len(dn_bits) < 30):
+        lsb = m_iter & -m_iter
+        sb = lsb.bit_length() - 1
+        if (idx_daily.up_mask >> sb) & 1:
+            if len(up_bits) < 60:
+                up_bits.append(sb)
+        else:
+            if len(dn_bits) < 30:
+                dn_bits.append(sb)
+        m_iter ^= lsb
+
+    assert len(up_bits) >= 55 and len(dn_bits) >= 25
+
+    def _bits_to_mask(bits: list[int]) -> int:
+        out = 0
+        for b in bits:
+            out |= 1 << b
+        return out
+
+    # Formula 1 (large sample N1 = 50): 30 UP + 20 DOWN -> P1(UP) = 30/50 = 0.60
+    f1_bits = up_bits[:30] + dn_bits[:20]
+    # Formula 2 (small sample N2 = 5): 5 UP + 0 DOWN -> P2(UP) = 5/5 = 1.00
+    f2_bits = up_bits[30:35]
+    # Formula 3 (dissenting DOWN vote, N3 = 10): 1 UP + 9 DOWN -> P3(UP) = 1/10 = 0.10, vote = DOWN
+    f3_bits = [up_bits[35]] + dn_bits[20:29]
+
+    formula_evals_2 = [
+        {"slot_type": "builtin_1", "short_label": "پایه ۱", "predicted_dir": "UP", "pool_mask": _bits_to_mask(f1_bits)},
+        {"slot_type": "discovery_1", "short_label": "کشف ۱", "predicted_dir": "UP", "pool_mask": _bits_to_mask(f2_bits)},
+    ]
+    kt_2 = se._compute_kalshi_empirical_targets(
+        idx_ds=idx_daily,
+        target_pos=target_pos,
+        pool_mask=_bits_to_mask(f1_bits) | _bits_to_mask(f2_bits),
+        predicted_dir="UP",
+        custom_base_price=50000.0,
+        scaling_mode="pct",
+        strike_step=250.0,
+        custom_strike=50000.0,
+        formula_evals=formula_evals_2,
+        consensus_meta={"k_active": 2, "agree_count": 2, "total_evaluated": 2, "consensus_dir": "UP"},
+    )
+    # At K == P0 ($50,000.00), projected_close >= P0 holds iff Return_Pct >= 0 (every UP twin wins, DOWN twin loses):
+    #   Equal-weight 1/2 probability MUST be 0.5 * (30/50) + 0.5 * (5/5) = 0.5 * 0.60 + 0.5 * 1.00 = 0.80 (80.0¢)
+    #   Pooled raw count would have been (30 + 5) / (50 + 5) = 35 / 55 = 0.63636... (63.64¢) -> MUST NOT happen!
+    custom_row_2 = next(r for r in kt_2["strike_ladder"] if abs(r["strike"] - 50000.0) < 1e-6)
+    assert abs(custom_row_2["prob_above"] - 80.0) < 1e-4
+    assert abs(custom_row_2["fair_yes_cents"] - 80.0) < 1e-4
+
+    # Also verify `evaluate_strike_on_twins` with `twin_weights` reproduces exact 0.80
+    twins_2 = kt_2["twins"]
+    proj_2 = [float(t["projected_close"]) for t in twins_2]
+    wts_2 = [float(t["weight"]) for t in twins_2]
+    assert abs(sum(wts_2) - 1.0) < 1e-9
+    _, _, yes_p_live, no_p_live = evaluate_strike_on_twins(
+        strike_type="greater_or_equal",
+        floor_strike=50000.0,
+        cap_strike=None,
+        projected_closes=proj_2,
+        twin_weights=wts_2,
+    )
+    assert abs(yes_p_live - 0.80) < 1e-6
+    assert abs(no_p_live - 0.20) < 1e-6
+
+    # Now add Formula 3 (DOWN dissenter) -> 2/3 UP majority:
+    #   - Strike probability at K = $50,000 must include all 3 formulas equally: (60% + 100% + 10%) / 3 = 170 / 3 = 56.67%
+    #   - Barbell targets TP1/TP2/TP3 MUST match the winning-only (`Formula 1` + `Formula 2`) UP targets identically!
+    formula_evals_3 = [
+        *formula_evals_2,
+        {"slot_type": "discovery_2", "short_label": "کشف ۲", "predicted_dir": "DOWN", "pool_mask": _bits_to_mask(f3_bits)},
+    ]
+    kt_3 = se._compute_kalshi_empirical_targets(
+        idx_ds=idx_daily,
+        target_pos=target_pos,
+        pool_mask=_bits_to_mask(f1_bits) | _bits_to_mask(f2_bits) | _bits_to_mask(f3_bits),
+        predicted_dir="UP",
+        custom_base_price=50000.0,
+        scaling_mode="pct",
+        strike_step=250.0,
+        custom_strike=50000.0,
+        formula_evals=formula_evals_3,
+        consensus_meta={"k_active": 3, "agree_count": 2, "total_evaluated": 3, "consensus_dir": "UP"},
+    )
+    custom_row_3 = next(r for r in kt_3["strike_ladder"] if abs(r["strike"] - 50000.0) < 1e-6)
+    assert abs(custom_row_3["prob_above"] - round(170.0 / 3.0, 2)) < 1e-2
+    # Winning formulas for UP are strictly [builtin_1, discovery_1] -> TP1, TP2, TP3 must equal kt_2's TP1, TP2, TP3!
+    all_win_slots = {sl for tw in kt_3["twins"] for sl in tw.get("winning_slots", [])}
+    assert all_win_slots == {"builtin_1", "discovery_1"}
+    assert "discovery_2" not in all_win_slots
+    assert kt_3["tp1"]["price"] == kt_2["tp1"]["price"]
+    assert kt_3["tp2"]["price"] == kt_2["tp2"]["price"]
+    assert kt_3["tp3"]["price"] == kt_2["tp3"]["price"]
+
+
+def test_walk_forward_consensus_scorecard_zero_leakage_all_windows(tmp_path: Path) -> None:
+    """
+    Verify `/api/priority-chains/consensus` Walk-Forward scorecards across `30D/91D/182D/365D` (daily)
+    and `13W/26W/52W/104W` (weekly) with explicit `full_3of3` vs `majority_2of3` breakdown and zero future leakage.
+    """
+    app = create_app(data_dir=tmp_path / "wf_scorecard_data")
+    with TestClient(app) as c:
+        # Populate daily_discovery_1 & daily_discovery_2 + weekly_discovery_1 & weekly_discovery_2
+        for cid, steps_d in [
+            (
+                "daily_discovery_1",
+                [
+                    {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                    {"col_key": "Interaction_Score", "mode": "range", "tolerance": 1.0, "enabled": True},
+                ],
+            ),
+            (
+                "daily_discovery_2",
+                [
+                    {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                    {"col_key": "Outer5_All", "mode": "range", "tolerance": 2.0, "enabled": True},
+                ],
+            ),
+        ]:
+            r_d = c.post(
+                "/api/priority-chains",
+                json={"timeframe": "daily", "chain_id": cid, "name": cid, "min_samples": 6, "steps": steps_d},
+            )
+            assert r_d.status_code == 200
+
+        for w_cid, steps_w in [
+            (
+                "weekly_discovery_1",
+                [
+                    {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                    {"col_key": "Channel_D_Cnt", "mode": "range", "tolerance": 3.0, "enabled": True},
+                ],
+            ),
+            (
+                "weekly_discovery_2",
+                [
+                    {"col_key": "Dom_Elem_1", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                    {"col_key": "Fast5_All", "mode": "range", "tolerance": 5.0, "enabled": True},
+                ],
+            ),
+        ]:
+            r_w = c.post(
+                "/api/priority-chains",
+                json={"timeframe": "weekly", "chain_id": w_cid, "name": w_cid, "min_samples": 5, "steps": steps_w},
+            )
+            assert r_w.status_code == 200
+
+        # Check Daily 30D / 91D / 182D / 365D scorecards
+        res_d = c.get(
+            "/api/priority-chains/consensus",
+            params={"timeframe": "daily", "target_date": "2026-12-13", "window": "91d"},
+        )
+        assert res_d.status_code == 200
+        assert b"NaN" not in res_d.content and b"Infinity" not in res_d.content
+        body_d = res_d.json()
+        assert body_d["strict_walk_forward"] is True
+        assert body_d["window"] == "3m"
+        assert body_d["total_evaluated"] == 3
+        for f_item in body_d["formulas"]:
+            assert f_item["max_twin_date"] < "2026-12-13"
+
+        expected_d_spans = {"1m": ("30D", 30), "3m": ("91D", 91), "6m": ("182D", 182), "1y": ("365D", 365)}
+        for wk, (wcode, wdays) in expected_d_spans.items():
+            sc = body_d["windows_scorecards"][wk]
+            assert sc["window_code"] == wcode
+            assert sc["settled_days"] == wdays
+            assert sc["dropped_days"] == 0
+            assert sc["coverage_pct"] == 100.0
+            assert sc["k_active"] == 3
+            assert sc["full_3of3"]["days"] + sc["majority_2of3"]["days"] == wdays
+            assert sc["full_3of3"]["wins"] + sc["majority_2of3"]["wins"] == sc["settled_wins"]
+
+        # Check Weekly 13W / 26W / 52W / 104W scorecards
+        res_w = c.get(
+            "/api/priority-chains/consensus",
+            params={"timeframe": "weekly", "target_date": "2026-12-13", "window": "52w"},
+        )
+        assert res_w.status_code == 200
+        assert b"NaN" not in res_w.content and b"Infinity" not in res_w.content
+        body_w = res_w.json()
+        assert body_w["strict_walk_forward"] is True
+        assert body_w["window"] == "1y"
+        assert body_w["total_evaluated"] == 3
+        for f_item in body_w["formulas"]:
+            assert f_item["max_twin_date"] < "2026-12-13"
+
+        expected_w_spans = {"3m": ("13W", 13), "6m": ("26W", 26), "1y": ("52W", 52), "2y": ("104W", 104)}
+        for wk, (wcode, wweeks) in expected_w_spans.items():
+            sc = body_w["windows_scorecards"][wk]
+            assert sc["window_code"] == wcode
+            assert sc["settled_days"] == wweeks
+            assert sc["dropped_days"] == 0
+            assert sc["coverage_pct"] == 100.0
+            assert sc["full_3of3"]["days"] + sc["majority_2of3"]["days"] == wweeks
+
+
+def test_atm_direct_1700_selector_2tier_sizing_and_price_cap(tmp_path: Path, monkeypatch: Any) -> None:
+    """
+    Verify Simple 1-Order ATM Hold-to-17:00 selector (`_select_atm_direct_order` & `/api/kalshi/markets`):
+      - UP consensus: BUY YES on closest strike `nominal_strike <= P0` (normalizing `.99` threshold strikes).
+      - DOWN consensus: BUY NO on closest strike `nominal_strike >= P0`.
+      - Enforces buy price cap `<= 75¢` and positive fee-adjusted `Net Edge > 0`.
+      - 2-tier fixed sizing: 100% of `max_order_usd` on unanimous (`3/3`, `2/2`, `1/1`, manual) vs 50% on `2/3` majority.
+      - `auto_tp_cents` is `None` (`hold_to_settlement = True`) by default on both ATM and Barbell recommendations.
+    """
+    from typing import Any
+    from backend.kalshi_client import (
+        KalshiTradingManager,
+        compute_fee_adjusted_edge_and_kelly,
+        compute_kalshi_taker_fee_dollars,
+        normalize_nominal_strike,
+    )
+
+    assert normalize_nominal_strike(47499.99) == 47500.0
+    assert normalize_nominal_strike(47750.0) == 47750.0
+
+    def _mk_market(ticker: str, floor_k: float, yes_bid: float, yes_ask: float, fair_yes_p: float) -> dict[str, Any]:
+        no_bid = round(100.0 - yes_ask, 2)
+        no_ask = round(100.0 - yes_bid, 2)
+        yes_m = compute_fee_adjusted_edge_and_kelly(fair_yes_p, yes_ask, contracts=1)
+        no_m = compute_fee_adjusted_edge_and_kelly(1.0 - fair_yes_p, no_ask, contracts=1)
+        return {
+            "ticker": ticker,
+            "event_ticker": "KXBTCD-26DEC1917",
+            "series_ticker": "KXBTCD",
+            "is_tradable": True,
+            "strike_type": "greater",
+            "floor_strike": floor_k,
+            "cap_strike": None,
+            "sort_strike": floor_k,
+            "nominal_strike": normalize_nominal_strike(floor_k),
+            "strike_display": f"> ${floor_k:,.2f}",
+            "yes_bid_cents": yes_bid,
+            "yes_ask_cents": yes_ask,
+            "no_bid_cents": no_bid,
+            "no_ask_cents": no_ask,
+            "fair_yes_prob": fair_yes_p,
+            "fair_no_prob": round(1.0 - fair_yes_p, 6),
+            "fair_yes_cents": round(fair_yes_p * 100.0, 2),
+            "fair_no_cents": round((1.0 - fair_yes_p) * 100.0, 2),
+            "yes_win_count": int(round(fair_yes_p * 20)),
+            "no_win_count": 20 - int(round(fair_yes_p * 20)),
+            "total_twins": 20,
+            "yes_metrics": yes_m,
+            "no_metrics": no_m,
+        }
+
+    # P0 = $47,620.00 -> strikes at 47,250 (YES ask 78¢ > 75¢ cap!), 47,500 (YES ask 54¢ <= 75¢, <= P0), 47,750 (> P0, NO ask 52¢)
+    sample_markets = [
+        _mk_market("KXBTCD-26DEC1917-T47249.99", 47249.99, yes_bid=76, yes_ask=78, fair_yes_p=0.92),
+        _mk_market("KXBTCD-26DEC1917-T47499.99", 47499.99, yes_bid=51, yes_ask=54, fair_yes_p=0.78),
+        _mk_market("KXBTCD-26DEC1917-T47749.99", 47749.99, yes_bid=45, yes_ask=48, fair_yes_p=0.20),
+        _mk_market("KXBTCD-26DEC1917-T47999.99", 47999.99, yes_bid=20, yes_ask=23, fair_yes_p=0.10),
+    ]
+
+    # 1) UP consensus (3/3 unanimous -> 100% of $25.00 max_order_usd): must pick 47,500 (closest <= 47,620 with ask <= 75¢)
+    atm_up_3of3 = KalshiTradingManager._select_atm_direct_order(
+        markets=sample_markets,
+        predicted_dir="UP",
+        base_price=47620.0,
+        bankroll_usd=500.0,
+        max_order_usd=25.0,
+        remaining_daily_exposure_usd=100.0,
+        consensus_meta={"agree_count": 3, "total_evaluated": 3, "is_unanimous": True, "is_full_3of3": True},
+        source_mode="auto",
+    )
+    assert atm_up_3of3["available"] is True
+    assert atm_up_3of3["side"] == "YES"
+    assert atm_up_3of3["ticker"] == "KXBTCD-26DEC1917-T47499.99"
+    assert atm_up_3of3["nominal_strike"] == 47500.0 <= 47620.0
+    assert atm_up_3of3["price_cents"] == 54 <= 75
+    assert atm_up_3of3["net_edge_cents"] > 0
+    assert atm_up_3of3["auto_tp_cents"] is None
+    assert atm_up_3of3["auto_tp_enabled"] is False
+    assert atm_up_3of3["hold_to_settlement"] is True
+    assert atm_up_3of3["sizing_tier"] == "full_100pct"
+    assert atm_up_3of3["locked_by_3of3"] is False
+    assert atm_up_3of3["total_cost_usd"] <= 25.0
+    next_c = atm_up_3of3["contracts"] + 1
+    assert next_c * 0.54 + compute_kalshi_taker_fee_dollars(next_c, 0.54) > 25.0
+
+    # 2) Same UP signal under 2/3 majority -> 50% budget ($12.50) + `locked_by_3of3 == True`
+    atm_up_2of3 = KalshiTradingManager._select_atm_direct_order(
+        markets=sample_markets,
+        predicted_dir="UP",
+        base_price=47620.0,
+        bankroll_usd=500.0,
+        max_order_usd=25.0,
+        remaining_daily_exposure_usd=100.0,
+        consensus_meta={"agree_count": 2, "total_evaluated": 3, "is_unanimous": False, "is_full_3of3": False},
+        source_mode="auto",
+    )
+    assert atm_up_2of3["available"] is True
+    assert atm_up_2of3["sizing_tier"] == "majority_50pct"
+    assert atm_up_2of3["tier_budget_usd"] == 12.5
+    assert atm_up_2of3["contracts"] == atm_up_2of3["contracts_50pct"] < atm_up_3of3["contracts_100pct"]
+    assert atm_up_2of3["total_cost_usd"] <= 12.5
+    assert atm_up_2of3["locked_by_3of3"] is True
+
+    # 3) DOWN consensus (`P0 = 47,620.00`): must pick BUY NO on closest strike >= P0 (`47,750.00`, NO ask = 55¢ <= 75¢, fair NO = 80¢)
+    atm_dn = KalshiTradingManager._select_atm_direct_order(
+        markets=sample_markets,
+        predicted_dir="DOWN",
+        base_price=47620.0,
+        bankroll_usd=500.0,
+        max_order_usd=25.0,
+        remaining_daily_exposure_usd=100.0,
+        consensus_meta={"agree_count": 3, "total_evaluated": 3, "is_unanimous": True, "is_full_3of3": True},
+        source_mode="auto",
+    )
+    assert atm_dn["available"] is True
+    assert atm_dn["side"] == "NO"
+    assert atm_dn["ticker"] == "KXBTCD-26DEC1917-T47749.99"
+    assert atm_dn["nominal_strike"] == 47750.0 >= 47620.0
+    assert atm_dn["price_cents"] == 55 <= 75
+    assert atm_dn["net_edge_cents"] > 0
+    assert atm_dn["auto_tp_cents"] is None
+
+    # 4) Verify `/api/kalshi/markets` exposes `atm_recommendation`, `consensus_meta`, and `auto_tp_cents == None` on Barbell
+    app = create_app(data_dir=tmp_path / "atm_endpoint_data")
+    km = app.state.kalshi_manager
+
+    def _mock_pub(
+        cache_key: str,
+        endpoint_path: str,
+        params: Any = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        if endpoint_path == "/markets":
+            return {
+                "markets": [
+                    {
+                        "ticker": "KXBTCD-26DEC1317-T47499.99",
+                        "event_ticker": "KXBTCD-26DEC1317",
+                        "status": "open",
+                        "strike_type": "greater",
+                        "floor_strike": 47499.99,
+                        "close_time": "2026-12-13T22:00:00Z",
+                        "yes_bid_dollars": "0.5200",
+                        "yes_ask_dollars": "0.5500",
+                        "no_bid_dollars": "0.4500",
+                        "no_ask_dollars": "0.4800",
+                        "volume_fp": "800.00",
+                    },
+                    {
+                        "ticker": "KXBTCD-26DEC1317-T47749.99",
+                        "event_ticker": "KXBTCD-26DEC1317",
+                        "status": "open",
+                        "strike_type": "greater",
+                        "floor_strike": 47749.99,
+                        "close_time": "2026-12-13T22:00:00Z",
+                        "yes_bid_dollars": "0.4200",
+                        "yes_ask_dollars": "0.4500",
+                        "no_bid_dollars": "0.5500",
+                        "no_ask_dollars": "0.5800",
+                        "volume_fp": "950.00",
+                    },
+                ]
+            }
+        if endpoint_path == "/events":
+            return {
+                "events": [
+                    {
+                        "event_ticker": "KXBTCD-26DEC1317",
+                        "series_ticker": "KXBTCD",
+                        "title": "Bitcoin price on Dec 13, 2026 at 5pm EST?",
+                        "strike_date": "2026-12-13T22:00:00Z",
+                    }
+                ]
+            }
+        return {}
+
+    monkeypatch.setattr(km, "_cached_public_get", _mock_pub)
+    with TestClient(app) as c:
+        mk_res = c.get("/api/kalshi/markets", params={"target_date": "2026-12-13", "source_mode": "auto"})
+        assert mk_res.status_code == 200
+        mk_body = mk_res.json()
+        assert mk_body["atm_recommendation"] is not None
+        assert mk_body["atm_recommendation"]["hold_to_settlement"] is True
+        assert mk_body["atm_recommendation"]["auto_tp_cents"] is None
+        assert mk_body["consensus_meta"]["k_active"] == 1
+        bb = mk_body["barbell_recommendation"]
+        if bb.get("safe_anchor"):
+            assert bb["safe_anchor"]["auto_tp_cents"] is None
+
+
+def test_kalshi_3of3_entry_lock_default_no_autotp_and_duplicate_position_guard(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """
+    Verify:
+      1) `require_3of3_lock=True` rejects `1/1`, `2/2`, and `2/3` (`HTTP 400`) and allows `3/3` (`HTTP 200`).
+      2) Default `auto_tp_cents=None` holds to `17:00 ET` settlement (`auto_tp_order=None`, single POST in live mode).
+      3) Duplicate Position Guard blocks accidental 2nd BUY order on the same `event_ticker` (even a different strike!)
+         in both `dry_run` and `live`, reflects on `/api/kalshi/markets`, and unlocks cleanly after order cancellation.
+      4) Compiled `frontend/dist` bundle includes all new unified consensus & ATM Direct 17:00 UI test IDs.
+    """
+    from typing import Any
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    app = create_app(data_dir=tmp_path / "guard_lock_data")
+    km = app.state.kalshi_manager
+    monkeypatch.setattr(
+        km,
+        "fetch_orderbook",
+        lambda ticker, force_refresh=False: {
+            "ticker": ticker,
+            "best_yes_bid_cents": 48.0,
+            "best_yes_ask_cents": 50.0,
+            "best_no_bid_cents": 50.0,
+            "best_no_ask_cents": 52.0,
+            "yes_bids": [{"price_cents": 48.0, "count": 50.0}],
+            "yes_asks": [{"price_cents": 50.0, "count": 50.0}],
+            "no_bids": [{"price_cents": 50.0, "count": 50.0}],
+            "no_asks": [{"price_cents": 52.0, "count": 50.0}],
+            "total_yes_bid_depth": 50.0,
+            "total_no_bid_depth": 50.0,
+        },
+    )
+
+    with TestClient(app) as c:
+        # ---- 1. 3/3 Entry Lock rejections on 1/1, 2/2, and 2/3 ----
+        for ag, tot in [(1, 1), (2, 2), (2, 3)]:
+            rej = c.post(
+                "/api/kalshi/order",
+                json={
+                    "mode": "dry_run",
+                    "ticker": "KXBTCD-26DEC2017-T47500",
+                    "side": "YES",
+                    "count": 5,
+                    "price_cents": 50,
+                    "require_3of3_lock": True,
+                    "consensus_agree_count": ag,
+                    "consensus_total_evaluated": tot,
+                },
+            )
+            assert rej.status_code == 400, f"Expected 400 for {ag}/{tot} when 3/3 lock is active"
+
+        # ---- 2. 3/3 Entry Lock passes on 3/3 with default `auto_tp_cents=None` (`Hold to Settlement`) ----
+        ok_3of3 = c.post(
+            "/api/kalshi/order",
+            json={
+                "mode": "dry_run",
+                "ticker": "KXBTCD-26DEC2017-T47500",
+                "side": "YES",
+                "count": 5,
+                "price_cents": 50,
+                "target_date": "2026-12-20",
+                "require_3of3_lock": True,
+                "consensus_agree_count": 3,
+                "consensus_total_evaluated": 3,
+            },
+        )
+        assert ok_3of3.status_code == 200, ok_3of3.text
+        b_ok = ok_3of3.json()
+        assert b_ok["auto_tp_order"] is None
+        assert b_ok["order"]["auto_tp_cents"] is None
+        assert b_ok["order"]["hold_to_settlement"] is True
+        assert b_ok["order"]["event_ticker"] == "KXBTCD-26DEC2017"
+        paper_oid = b_ok["order"]["order_id"]
+
+        # ---- 3. Duplicate Position Guard (Dry-Run): blocks 2nd order on same event_ticker (even different strike!) ----
+        dup_dry = c.post(
+            "/api/kalshi/order",
+            json={
+                "mode": "dry_run",
+                "ticker": "KXBTCD-26DEC2017-T47250",
+                "side": "YES",
+                "count": 4,
+                "price_cents": 50,
+                "target_date": "2026-12-20",
+            },
+        )
+        assert dup_dry.status_code == 400
+        assert "تکراری" in dup_dry.json()["detail"]
+
+        # Verify `check_existing_event_position` reports the open position
+        guard_state = km.check_existing_event_position("KXBTCD-26DEC2017", mode="dry_run")
+        assert guard_state["has_existing_position"] is True
+        assert guard_state["existing_count"] == 1
+
+        # Cancel the open Dry-Run order -> guard clears & re-entry succeeds!
+        del_dry = c.delete(f"/api/kalshi/order/{paper_oid}")
+        assert del_dry.status_code == 200
+        assert km.check_existing_event_position("KXBTCD-26DEC2017", mode="dry_run")["has_existing_position"] is False
+
+        reentry_dry = c.post(
+            "/api/kalshi/order",
+            json={
+                "mode": "dry_run",
+                "ticker": "KXBTCD-26DEC2017-T47250",
+                "side": "YES",
+                "count": 4,
+                "price_cents": 50,
+                "target_date": "2026-12-20",
+            },
+        )
+        assert reentry_dry.status_code == 200
+
+        # ---- 4. Live Mode: Single Atomic Hold-to-17:00 Order (0 Auto-TP POSTs) + Live Duplicate Guard ----
+        ed_priv = ed25519.Ed25519PrivateKey.generate()
+        ed_pem = ed_priv.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("utf-8")
+        c.post(
+            "/api/kalshi/config",
+            json={
+                "api_key_id": "ed25519-atm-guard-key",
+                "private_key_pem": ed_pem,
+                "env": "demo",
+                "max_order_usd": 50.0,
+                "max_daily_exposure_usd": 200.0,
+            },
+        )
+
+        live_post_calls: list[tuple[str, str]] = []
+
+        def _mock_live_req(
+            method: str,
+            endpoint_path: str,
+            params: Any = None,
+            json_body: Any = None,
+            authenticated: bool = False,
+            env_override: Any = None,
+        ) -> dict[str, Any]:
+            if authenticated:
+                live_post_calls.append((method, endpoint_path))
+                if method == "POST" and endpoint_path == "/portfolio/events/orders":
+                    return {
+                        "order_id": "live-atm-777",
+                        "client_order_id": json_body["client_order_id"],
+                        "fill_count": "5.00",
+                        "remaining_count": "0.00",
+                    }
+                if method == "DELETE" and endpoint_path.startswith("/portfolio/events/orders/"):
+                    return {"order_id": "live-atm-777", "reduced_by": "5.00"}
+            return {}
+
+        monkeypatch.setattr(km, "_request_kalshi", _mock_live_req)
+
+        live_1 = c.post(
+            "/api/kalshi/order",
+            json={
+                "mode": "live",
+                "ticker": "KXBTCD-26DEC2117-T47500",
+                "side": "YES",
+                "count": 5,
+                "price_cents": 50,
+                "confirm_live": True,
+                "require_3of3_lock": True,
+                "consensus_agree_count": 3,
+                "consensus_total_evaluated": 3,
+            },
+        )
+        assert live_1.status_code == 200, live_1.text
+        assert live_1.json()["auto_tp_order"] is None
+        # Hold-to-Settlement sends ONLY 1 atomic POST (zero resting Auto-TP sell orders!)
+        assert live_post_calls == [("POST", "/portfolio/events/orders")]
+
+        # 2nd Live BUY on same event_ticker `KXBTCD-26DEC2117` MUST be blocked by Duplicate Position Guard
+        live_dup = c.post(
+            "/api/kalshi/order",
+            json={
+                "mode": "live",
+                "ticker": "KXBTCD-26DEC2117-T47750",
+                "side": "YES",
+                "count": 5,
+                "price_cents": 45,
+                "confirm_live": True,
+            },
+        )
+        assert live_dup.status_code == 400
+        assert "تکراری" in live_dup.json()["detail"]
+        assert len(live_post_calls) == 1
+
+    # ---- 5. Verify compiled frontend/dist bundle includes the new Unified Consensus & ATM Direct 17:00 UI ----
+    frontend_dist = PROJECT_ROOT / "frontend" / "dist"
+    bundle_js = "\n".join(p.read_text(encoding="utf-8") for p in (frontend_dist / "assets").glob("*.js"))
+    for expected_testid in (
+        "consensus-walkforward-scorecard",
+        "consensus-tier-3of3-card",
+        "consensus-tier-2of3-card",
+        "kalshi-atm-direct-card",
+        "kalshi-lock-3of3-checkbox",
+        "kalshi-execute-atm-btn",
+        "kalshi-duplicate-position-guard",
+    ):
+        assert expected_testid in bundle_js, f"Expected UI testid missing from compiled frontend/dist: {expected_testid}"
+

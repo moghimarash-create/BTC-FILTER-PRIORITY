@@ -313,6 +313,74 @@ def compute_recommended_contracts(
     return {**unit_metrics, "recommended_contracts": 0, "recommended_cost_usd": 0.0}
 
 
+def compute_fixed_budget_contracts(
+    price_cents: Optional[float],
+    budget_usd: float,
+    hard_cap_usd: float,
+    is_maker: bool = False,
+) -> Tuple[int, float, float]:
+    """
+    Deterministic 2-tier fixed-budget integer contract sizing:
+    Returns `(contracts, fee_dollars, total_cost_usd)` maximizing integer `C >= 1`
+    such that `C * price_dollars + fee(C, price_dollars) <= min(budget_usd, hard_cap_usd)`.
+    """
+    if price_cents is None:
+        return 0, 0.0, 0.0
+    p_int = int(round(float(price_cents)))
+    if p_int < 1 or p_int > 99:
+        return 0, 0.0, 0.0
+    p_dollars = round(p_int / 100.0, 4)
+    eff_cap = max(0.0, min(float(budget_usd), float(hard_cap_usd)))
+    if eff_cap < p_dollars or p_dollars <= 0:
+        return 0, 0.0, 0.0
+
+    cand_c = int(math.floor(eff_cap / p_dollars))
+    while cand_c > 0:
+        fee_c = (
+            compute_kalshi_maker_fee_dollars(cand_c, p_dollars)
+            if is_maker
+            else compute_kalshi_taker_fee_dollars(cand_c, p_dollars)
+        )
+        total_outlay = round(cand_c * p_dollars + fee_c, 2)
+        if total_outlay <= eff_cap + 1e-9:
+            return cand_c, round(fee_c, 2), total_outlay
+        cand_c -= 1
+    return 0, 0.0, 0.0
+
+
+def normalize_nominal_strike(raw_strike: Optional[float]) -> float:
+    """
+    Normalize Kalshi `.99` threshold encoding (e.g. `46999.99` representing `$47,000 or above`)
+    to its clean nominal integer level (`47000.0`) for exact `<= P0` / `>= P0` ATM comparisons.
+    """
+    if raw_strike is None:
+        return 0.0
+    val = float(raw_strike)
+    if math.isnan(val) or math.isinf(val):
+        return 0.0
+    nearest_int = round(val)
+    if abs(val - nearest_int) <= 0.02:
+        return float(nearest_int)
+    return round(val, 2)
+
+
+def extract_event_ticker_from_market_ticker(market_or_event_ticker: str) -> str:
+    """
+    Extract canonical Kalshi `event_ticker` (e.g. `KXBTCD-26DEC1917`) from either
+    a market ticker (`KXBTCD-26DEC1917-T46999.99`) or an event ticker (`KXBTCD-26DEC1917`).
+    """
+    tkr = (market_or_event_ticker or "").strip().upper()
+    if not tkr:
+        return ""
+    m = re.match(r"^([A-Z0-9]+-\d{2}[A-Z]{3}\d{2}(?:\d{2})?)(?:-[A-Z0-9.]+)?$", tkr)
+    if m:
+        return m.group(1)
+    parts = tkr.split("-")
+    if len(parts) >= 3:
+        return "-".join(parts[:-1])
+    return tkr
+
+
 def build_v2_event_order_payload(
     ticker: str,
     action: str,  # 'buy' | 'sell'
@@ -529,11 +597,12 @@ def evaluate_strike_on_twins(
     floor_strike: Optional[float],
     cap_strike: Optional[float],
     projected_closes: List[float],
+    twin_weights: Optional[Sequence[float]] = None,
 ) -> Tuple[int, int, float, float]:
     """
-    Count exact empirical Excel twins winning YES and NO on a real Kalshi strike.
-    Kalshi Gold settlement rounds to 2 decimal places (`round(c, 2)`).
-    Unbiased denominator `N = len(projected_closes) = N_UP + N_DOWN`.
+    Count empirical Excel twins winning YES and NO on a real Kalshi strike.
+    When `twin_weights` is supplied (from K active reference formulas, each twin carrying `1 / (K * N_m)`),
+    `fair_yes_prob` and `fair_no_prob` equal the exact `1/K` equal-weight average across the K formulas.
     """
     n_total = len(projected_closes)
     if n_total == 0:
@@ -542,28 +611,38 @@ def evaluate_strike_on_twins(
     st = (strike_type or "greater").strip().lower()
     rounded = [round(float(c), 2) for c in projected_closes]
 
-    yes_wins = 0
-    if st == "greater" and floor_strike is not None:
-        fl = float(floor_strike)
-        yes_wins = sum(1 for c in rounded if c > fl)
-    elif st == "greater_or_equal" and floor_strike is not None:
-        fl = float(floor_strike)
-        yes_wins = sum(1 for c in rounded if c >= fl)
-    elif st == "less":
-        threshold = float(cap_strike if cap_strike is not None else (floor_strike or 0.0))
-        yes_wins = sum(1 for c in rounded if c < threshold)
-    elif st == "less_or_equal":
-        threshold = float(cap_strike if cap_strike is not None else (floor_strike or 0.0))
-        yes_wins = sum(1 for c in rounded if c <= threshold)
-    elif st == "between" and floor_strike is not None and cap_strike is not None:
-        fl = float(floor_strike)
-        cp = float(cap_strike)
-        yes_wins = sum(1 for c in rounded if fl <= c <= cp)
-    elif floor_strike is not None:
-        fl = float(floor_strike)
-        yes_wins = sum(1 for c in rounded if c > fl)
+    def _is_yes_win(c: float) -> bool:
+        if st == "greater" and floor_strike is not None:
+            return c > float(floor_strike)
+        if st == "greater_or_equal" and floor_strike is not None:
+            return c >= float(floor_strike)
+        if st == "less":
+            threshold = float(cap_strike if cap_strike is not None else (floor_strike or 0.0))
+            return c < threshold
+        if st == "less_or_equal":
+            threshold = float(cap_strike if cap_strike is not None else (floor_strike or 0.0))
+            return c <= threshold
+        if st == "between" and floor_strike is not None and cap_strike is not None:
+            return float(floor_strike) <= c <= float(cap_strike)
+        if floor_strike is not None:
+            return c > float(floor_strike)
+        return False
 
+    win_flags = [_is_yes_win(c) for c in rounded]
+    yes_wins = sum(1 for wf in win_flags if wf)
     no_wins = n_total - yes_wins
+
+    if twin_weights is not None and len(twin_weights) == n_total:
+        clean_w = [max(0.0, float(w)) for w in twin_weights]
+        w_sum = sum(clean_w)
+        if w_sum > 1e-12:
+            fair_yes_prob = max(
+                0.0,
+                min(1.0, sum(w for wf, w in zip(win_flags, clean_w) if wf) / w_sum),
+            )
+            fair_no_prob = max(0.0, min(1.0, 1.0 - fair_yes_prob))
+            return yes_wins, no_wins, fair_yes_prob, fair_no_prob
+
     fair_yes_prob = yes_wins / n_total
     fair_no_prob = 1.0 - fair_yes_prob
     return yes_wins, no_wins, fair_yes_prob, fair_no_prob
@@ -583,6 +662,9 @@ class KalshiTradingManager:
         self.cache_ttl_sec = cache_ttl_sec
         self._lock = threading.RLock()
         self._public_cache: Dict[str, Tuple[float, Any]] = {}
+        self._live_active_orders: Dict[str, Dict[str, Any]] = {}
+        self._last_live_positions: List[Dict[str, Any]] = []
+        self._last_live_resting_orders: List[Dict[str, Any]] = []
         self._http = httpx.Client(timeout=12.0, follow_redirects=True)
 
     # ---- Credential & Risk Configuration Persistence (0600 Permissions, Strict Redaction) ----
@@ -1254,6 +1336,7 @@ class KalshiTradingManager:
         timeframe: str = "daily",
         recompute_targets_fn: Optional[Any] = None,
         now_utc: Optional[datetime.datetime] = None,
+        source_mode: str = "auto",
     ) -> Dict[str, Any]:
         """
         Fetch live Kalshi markets for `[daily_series, weekly_series]` (default `KXBTCD`),
@@ -1868,31 +1951,55 @@ class KalshiTradingManager:
                 kalshi_targets = recompute_targets_fn(implied_spot_price)
                 reanchored_to_implied_spot = True
 
-        # Extract leak-free Excel twins (`Date < Target`) & scaling mode from `kalshi_targets`
+        # Extract leak-free Excel twins (`Date < Target`), 1/K weights & scaling mode from `kalshi_targets`
         scaling_mode = str(kalshi_targets.get("scaling_mode") or "pct").lower()
         twins = kalshi_targets.get("twins") or []
         proj_key = "projected_close_dollar" if scaling_mode == "dollar" else "projected_close_pct"
-        projected_closes: List[float] = [
-            float(tw[proj_key])
-            for tw in twins
-            if tw.get(proj_key) is not None and not math.isnan(float(tw[proj_key]))
-        ]
+        projected_closes: List[float] = []
+        twin_weights: List[float] = []
+        has_explicit_weights = False
+        for tw in twins:
+            pv = tw.get(proj_key)
+            if pv is None:
+                continue
+            f_pv = float(pv)
+            if math.isnan(f_pv) or math.isinf(f_pv):
+                continue
+            projected_closes.append(f_pv)
+            raw_w = tw.get("weight")
+            if raw_w is not None:
+                try:
+                    fw = float(raw_w)
+                    if not math.isnan(fw) and not math.isinf(fw) and fw >= 0.0:
+                        twin_weights.append(fw)
+                        has_explicit_weights = True
+                    else:
+                        twin_weights.append(1.0)
+                except (TypeError, ValueError):
+                    twin_weights.append(1.0)
+            else:
+                twin_weights.append(1.0)
+
         n_twins = len(projected_closes)
+        eff_twin_weights: Optional[List[float]] = (
+            twin_weights if (has_explicit_weights and len(twin_weights) == n_twins and sum(twin_weights) > 1e-12) else None
+        )
         predicted_dir = str(kalshi_targets.get("predicted_dir") or "UP").upper()
         recommended_side = "NO" if predicted_dir == "DOWN" else "YES"
 
         # Determine active bankroll & remaining daily exposure for contract sizing
         is_live_mode = str(execution_mode).lower() == "live" and cfg["has_credentials"]
+        eff_mode_str = "live" if is_live_mode else "dry_run"
         if is_live_mode and live_balance_usd is not None and live_balance_usd > 0:
             active_bankroll = float(live_balance_usd)
         else:
             paper_sum = self._compute_paper_summary(cfg["paper_bankroll_usd"])
             active_bankroll = paper_sum["available_cash_usd"]
 
-        today_exposure = self._compute_today_exposure_usd(mode="live" if is_live_mode else "dry_run")
+        today_exposure = self._compute_today_exposure_usd(mode=eff_mode_str)
         remaining_daily_exp = max(0.0, cfg["max_daily_exposure_usd"] - today_exposure)
 
-        # Evaluate every real Kalshi market against the Excel twin distribution
+        # Evaluate every real Kalshi market against the Excel twin distribution (using 1/K equal weights when active)
         tp1_price = (kalshi_targets.get("tp1") or {}).get("price")
         tp2_price = (kalshi_targets.get("tp2") or {}).get("price")
         tp3_price = (kalshi_targets.get("tp3") or {}).get("price")
@@ -1909,6 +2016,7 @@ class KalshiTradingManager:
                 floor_strike=m["floor_strike"],
                 cap_strike=m["cap_strike"],
                 projected_closes=projected_closes,
+                twin_weights=eff_twin_weights,
             )
             fair_yes_cents = round(fair_yes_prob * 100.0, 2)
             fair_no_cents = round(fair_no_prob * 100.0, 2)
@@ -1932,6 +2040,7 @@ class KalshiTradingManager:
 
             # Proximity tags to P0 / TP1 / TP2 / TP3 scaled accurately for 5-digit BTC $250/$500 strike spacing
             k_val = float(m["sort_strike"] or 0.0)
+            nom_k = normalize_nominal_strike(k_val)
             tags: List[str] = []
             if base_price >= 10000:
                 tol_tag = max(135.0, min(eff_step_for_tags * 0.55, 300.0))
@@ -1939,18 +2048,19 @@ class KalshiTradingManager:
                 tol_tag = 12.0
             else:
                 tol_tag = max(1.0, base_price * 0.004)
-            if base_price > 0 and abs(k_val - base_price) <= tol_tag:
+            if base_price > 0 and abs(nom_k - base_price) <= tol_tag:
                 tags.append("P0")
-            if tp1_price is not None and abs(k_val - float(tp1_price)) <= tol_tag:
+            if tp1_price is not None and abs(nom_k - float(tp1_price)) <= tol_tag:
                 tags.append("TP1")
-            if tp2_price is not None and abs(k_val - float(tp2_price)) <= tol_tag:
+            if tp2_price is not None and abs(nom_k - float(tp2_price)) <= tol_tag:
                 tags.append("TP2")
-            if tp3_price is not None and abs(k_val - float(tp3_price)) <= tol_tag:
+            if tp3_price is not None and abs(nom_k - float(tp3_price)) <= tol_tag:
                 tags.append("TP3")
 
             enriched_markets.append(
                 {
                     **m,
+                    "nominal_strike": nom_k,
                     "total_twins": n_twins,
                     "yes_win_count": yes_wins,
                     "no_win_count": no_wins,
@@ -1965,6 +2075,26 @@ class KalshiTradingManager:
                     "tags": tags,
                 }
             )
+
+        active_ev_tkr = str((active_event_meta or {}).get("event_ticker") or chosen_event_ticker or "")
+        duplicate_guard = self.check_existing_event_position(
+            event_ticker=active_ev_tkr,
+            mode=eff_mode_str,
+        )
+        consensus_meta = kalshi_targets.get("consensus_meta")
+
+        atm_plan = self._select_atm_direct_order(
+            markets=enriched_markets,
+            predicted_dir=predicted_dir,
+            base_price=base_price,
+            bankroll_usd=active_bankroll,
+            max_order_usd=cfg["max_order_usd"],
+            remaining_daily_exposure_usd=remaining_daily_exp,
+            consensus_meta=consensus_meta,
+            source_mode=source_mode,
+            duplicate_event_guard=duplicate_guard,
+            max_buy_price_cents=75,
+        )
 
         barbell_plan = self._select_barbell_pair(
             markets=enriched_markets,
@@ -2008,6 +2138,7 @@ class KalshiTradingManager:
 
         return {
             "timeframe": tf,
+            "source_mode": str(source_mode or "auto").lower(),
             "target_date": target_date,
             "daily_series": d_series,
             "weekly_series": w_series,
@@ -2029,12 +2160,14 @@ class KalshiTradingManager:
             "scaling_mode": scaling_mode,
             "base_price": base_price,
             "base_price_source": base_price_source,
+            "consensus_meta": consensus_meta,
+            "duplicate_event_guard": duplicate_guard,
             "updated_kalshi_targets": kalshi_targets if reanchored_to_implied_spot else None,
             "total_twins": n_twins,
             "up_twins": int(kalshi_targets.get("up_twins") or 0),
             "down_twins": int(kalshi_targets.get("down_twins") or 0),
             "sizing_context": {
-                "mode": "live" if is_live_mode else "dry_run",
+                "mode": eff_mode_str,
                 "bankroll_usd": round(active_bankroll, 2),
                 "max_order_usd": cfg["max_order_usd"],
                 "max_daily_exposure_usd": cfg["max_daily_exposure_usd"],
@@ -2042,8 +2175,406 @@ class KalshiTradingManager:
                 "remaining_daily_exposure_usd": round(remaining_daily_exp, 2),
             },
             "markets": enriched_markets,
+            "atm_recommendation": atm_plan,
             "barbell_recommendation": barbell_plan,
             "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+
+    def check_existing_event_position(
+        self,
+        event_ticker: str,
+        mode: str = "dry_run",
+    ) -> Dict[str, Any]:
+        """
+        Duplicate Position Guard (`محافظ ضد بت تکراری`):
+        Detect any active open position or resting BUY order on the same `event_ticker`
+        in either `dry_run` (`kalshi_paper_trades.json`) or `live` (tracked + synced live blotter).
+        """
+        ev_clean = extract_event_ticker_from_market_ticker(event_ticker)
+        clean_mode = "live" if str(mode or "dry_run").strip().lower() == "live" else "dry_run"
+        if not ev_clean:
+            return {
+                "has_existing_position": False,
+                "event_ticker": "",
+                "mode": clean_mode,
+                "existing_count": 0,
+                "existing_items": [],
+                "warning_message": None,
+            }
+
+        existing_items: List[Dict[str, Any]] = []
+        if clean_mode == "dry_run":
+            trades = self._load_paper_trades()
+            sold_by_ticker: Dict[str, int] = {}
+            for tr in trades:
+                if tr.get("status") in ("open", "resting") and str(tr.get("action") or "").lower() == "sell":
+                    tkr_s = str(tr.get("ticker") or "").strip().upper()
+                    sold_by_ticker[tkr_s] = sold_by_ticker.get(tkr_s, 0) + int(tr.get("count") or 0)
+
+            for tr in trades:
+                st = str(tr.get("status") or "").lower()
+                act = str(tr.get("action") or "buy").lower()
+                if st not in ("open", "resting") or act != "buy":
+                    continue
+                tkr = str(tr.get("ticker") or "").strip().upper()
+                tr_ev = extract_event_ticker_from_market_ticker(str(tr.get("event_ticker") or tkr))
+                if tr_ev != ev_clean:
+                    continue
+                cnt = int(tr.get("count") or 0)
+                if st == "open" and sold_by_ticker.get(tkr, 0) >= cnt:
+                    sold_by_ticker[tkr] -= cnt
+                    continue
+                existing_items.append(
+                    {
+                        "source": "paper_trade",
+                        "order_id": str(tr.get("order_id") or ""),
+                        "ticker": tkr,
+                        "event_ticker": tr_ev,
+                        "side": str(tr.get("side") or "YES"),
+                        "count": cnt,
+                        "price_cents": tr.get("price_cents"),
+                        "status": st,
+                    }
+                )
+        else:
+            seen_keys: set[str] = set()
+            with self._lock:
+                active_live = list(self._live_active_orders.values())
+                synced_pos = list(self._last_live_positions)
+                synced_ord = list(self._last_live_resting_orders)
+
+            for ao in active_live:
+                if extract_event_ticker_from_market_ticker(str(ao.get("event_ticker") or ao.get("ticker") or "")) == ev_clean:
+                    oid = str(ao.get("order_id") or ao.get("ticker") or "")
+                    seen_keys.add(oid)
+                    existing_items.append(
+                        {
+                            "source": "live_session_order",
+                            "order_id": str(ao.get("order_id") or ""),
+                            "ticker": str(ao.get("ticker") or ""),
+                            "event_ticker": ev_clean,
+                            "side": str(ao.get("side") or "YES"),
+                            "count": int(ao.get("count") or 0),
+                            "price_cents": ao.get("price_cents"),
+                            "status": str(ao.get("status") or "open"),
+                        }
+                    )
+
+            for mp in synced_pos:
+                tkr = str(mp.get("ticker") or "").strip().upper()
+                if extract_event_ticker_from_market_ticker(tkr) == ev_clean and int(mp.get("contracts") or 0) > 0:
+                    if tkr not in seen_keys and not any(it.get("ticker") == tkr for it in existing_items):
+                        existing_items.append(
+                            {
+                                "source": "live_position",
+                                "order_id": "",
+                                "ticker": tkr,
+                                "event_ticker": ev_clean,
+                                "side": str(mp.get("side") or "YES"),
+                                "count": int(mp.get("contracts") or 0),
+                                "price_cents": None,
+                                "status": "open",
+                            }
+                        )
+
+            for ro in synced_ord:
+                tkr = str(ro.get("ticker") or "").strip().upper()
+                act = str(ro.get("action") or "buy").lower()
+                oid = str(ro.get("order_id") or "")
+                if (
+                    act == "buy"
+                    and int(ro.get("remaining_count") or 0) > 0
+                    and extract_event_ticker_from_market_ticker(tkr) == ev_clean
+                    and oid not in seen_keys
+                ):
+                    existing_items.append(
+                        {
+                            "source": "live_resting_order",
+                            "order_id": oid,
+                            "ticker": tkr,
+                            "event_ticker": ev_clean,
+                            "side": str(ro.get("side") or "YES"),
+                            "count": int(ro.get("remaining_count") or 0),
+                            "price_cents": ro.get("price_cents"),
+                            "status": "resting",
+                        }
+                    )
+
+        has_dup = len(existing_items) > 0
+        warn_msg: Optional[str] = None
+        if has_dup:
+            first_it = existing_items[0]
+            mode_lbl = "زنده (LIVE)" if clean_mode == "live" else "کاغذی (Dry-Run)"
+            warn_msg = (
+                f"محافظ ضد بت تکراری: روی رویداد {ev_clean} در حالت {mode_lbl} از قبل پوزیشن/سفارش باز وجود دارد "
+                f"({first_it['count']}× {first_it['side']} روی {first_it['ticker']}). برای جلوگیری از بت تکراری، ارسال سفارش جدید مسدود است."
+            )
+
+        return {
+            "has_existing_position": has_dup,
+            "event_ticker": ev_clean,
+            "mode": clean_mode,
+            "existing_count": len(existing_items),
+            "existing_items": existing_items,
+            "warning_message": warn_msg,
+        }
+
+    @staticmethod
+    def _select_atm_direct_order(
+        markets: List[Dict[str, Any]],
+        predicted_dir: str,
+        base_price: float,
+        bankroll_usd: float,
+        max_order_usd: float,
+        remaining_daily_exposure_usd: float,
+        consensus_meta: Optional[Dict[str, Any]] = None,
+        source_mode: str = "auto",
+        duplicate_event_guard: Optional[Dict[str, Any]] = None,
+        max_buy_price_cents: int = 75,
+    ) -> Dict[str, Any]:
+        """
+        Simple 1-Order ATM Hold-to-17:00 Selector (`تک‌سفارش مستقیم هم‌تراز قیمت پایه`):
+          - Selects ONLY 1 liquid strike & 1 atomic order closest to `$P_0$` with positive fee-adjusted Net Edge
+            and buy price cap `<= max_buy_price_cents` (default `75¢` to protect Risk/Reward):
+              * `UP` consensus: `BUY YES` on closest strike `nominal_strike <= P0`
+              * `DOWN` consensus: `BUY NO` on closest strike `nominal_strike >= P0`
+          - 2-Tier Fixed Sizing:
+              * Unanimous (`3/3`, `2/2`, `1/1`, or manual): `100%` of `max_order_usd` (including Taker fee)
+              * Majority (`2/3` or `1/2` split): `50%` of `max_order_usd` (including Taker fee)
+          - Default `auto_tp_cents = None` (`Hold to 17:00 ET Cash Settlement`, zero resting sell orders).
+          - Default `lock_3of3_default = True` (`قفل ورود فقط در توافق کامل ۳ از ۳ ★`).
+        """
+        clean_dir = "DOWN" if str(predicted_dir or "UP").upper() == "DOWN" else "UP"
+        side = "NO" if clean_dir == "DOWN" else "YES"
+        clean_source = str(source_mode or "auto").strip().lower()
+
+        if clean_source == "manual" or not isinstance(consensus_meta, dict):
+            agree_cnt = 1
+            total_eval = 1
+            is_unanimous = True
+            is_full_3of3 = False
+        else:
+            agree_cnt = int(consensus_meta.get("agree_count") or 1)
+            total_eval = int(consensus_meta.get("total_evaluated") or 1)
+            is_unanimous = bool(consensus_meta.get("is_unanimous", agree_cnt == total_eval))
+            is_full_3of3 = bool(consensus_meta.get("is_full_3of3", total_eval == 3 and agree_cnt == 3))
+
+        if is_unanimous:
+            budget_mult = 1.0
+            sizing_tier = "full_100pct"
+            sizing_tier_label = (
+                f"توافق کامل ({agree_cnt} از {total_eval}) ➔ ۱۰۰٪ بودجه پایه"
+                if clean_source != "manual"
+                else "فیلتر دستی ➔ ۱۰۰٪ بودجه پایه"
+            )
+        else:
+            budget_mult = 0.5
+            sizing_tier = "majority_50pct"
+            sizing_tier_label = f"اکثریت ({agree_cnt} از {total_eval}) ➔ ۵۰٪ بودجه پایه"
+
+        locked_by_3of3 = bool(clean_source != "manual" and not is_full_3of3)
+        if not locked_by_3of3:
+            lock_reason = None
+        elif total_eval < 3:
+            lock_reason = (
+                f"قفل «توافق کامل ۳ از ۳ ★» روشن است و فعلاً {total_eval} فرمول مرجع فعال است "
+                f"(اسلات‌های کشف ۱ و ۲ را پر کنید یا تیک قفل ۳ از ۳ را برای معامله با {agree_cnt} از {total_eval} بردارید)."
+            )
+        else:
+            lock_reason = (
+                f"توافق فعلی {agree_cnt} از {total_eval} (اکثریت · سایز ۵۰٪) است و قفل «فقط توافق کامل ۳ از ۳ ★» روشن است "
+                f"(با برداشتن تیک قفل می‌توانید ورود ۵۰٪ را اجرا کنید)."
+            )
+
+        hard_cap_usd = max(0.0, min(float(max_order_usd), float(remaining_daily_exposure_usd), float(bankroll_usd)))
+        tier_budget_usd = round(float(max_order_usd) * budget_mult, 2)
+        price_cap_c = max(1, min(99, int(max_buy_price_cents)))
+
+        base_empty = {
+            "available": False,
+            "strategy": "ATM_DIRECT_1700_HOLD_TO_SETTLEMENT",
+            "strategy_label": "تک‌سفارش مستقیم ATM · نگهداری تا تسویه ۱۷:۰۰ نیویورک",
+            "side": side,
+            "predicted_dir": clean_dir,
+            "base_price": round(float(base_price or 0.0), 2),
+            "max_buy_price_cents": price_cap_c,
+            "auto_tp_cents": None,
+            "auto_tp_enabled": False,
+            "hold_to_settlement": True,
+            "sizing_tier": sizing_tier,
+            "sizing_tier_label": sizing_tier_label,
+            "budget_multiplier": budget_mult,
+            "tier_budget_usd": tier_budget_usd,
+            "source_mode": clean_source,
+            "consensus_agree_count": agree_cnt,
+            "consensus_total_evaluated": total_eval,
+            "is_unanimous": is_unanimous,
+            "is_full_3of3": is_full_3of3,
+            "lock_3of3_default": True,
+            "locked_by_3of3": locked_by_3of3,
+            "lock_3of3_reason": lock_reason,
+            "duplicate_event_guard": duplicate_event_guard,
+        }
+
+        if not markets or base_price <= 0:
+            return {
+                **base_empty,
+                "reason": "هیچ استرایک فعالی روی تابلوی ساعت ۱۷:۰۰ نیویورک برای انتخاب ATM یافت نشد.",
+            }
+
+        # Prefer threshold strikes (`greater` / `greater_or_equal`), falling back to all tradable strikes only if none exist
+        threshold_mkts = [
+            m for m in markets if str(m.get("strike_type") or "greater").lower() in ("greater", "greater_or_equal")
+        ]
+        pool_mkts = threshold_mkts if threshold_mkts else markets
+
+        atm_candidates: List[Dict[str, Any]] = []
+        for m in pool_mkts:
+            if not m.get("is_tradable"):
+                continue
+            ask_raw = m.get("yes_ask_cents") if side == "YES" else m.get("no_ask_cents")
+            bid_raw = m.get("yes_bid_cents") if side == "YES" else m.get("no_bid_cents")
+            if ask_raw is None:
+                continue
+            p_cents = int(round(float(ask_raw)))
+            if p_cents < 1 or p_cents > price_cap_c:
+                continue
+
+            nom_k = float(m.get("nominal_strike") or normalize_nominal_strike(m.get("sort_strike")))
+            if nom_k <= 0:
+                continue
+
+            # Directional ATM alignment:
+            #   UP   -> BUY YES on closest strike below or equal to P0 (`nominal_strike <= P0`)
+            #   DOWN -> BUY NO  on closest strike above or equal to P0 (`nominal_strike >= P0`)
+            if clean_dir == "UP" and nom_k > base_price + 1e-6:
+                continue
+            if clean_dir == "DOWN" and nom_k < base_price - 1e-6:
+                continue
+
+            fair_p = float(m["fair_yes_prob"] if side == "YES" else m["fair_no_prob"])
+            fair_c = float(m["fair_yes_cents"] if side == "YES" else m["fair_no_cents"])
+
+            cnt_active, fee_active, cost_active = compute_fixed_budget_contracts(
+                price_cents=p_cents,
+                budget_usd=tier_budget_usd,
+                hard_cap_usd=hard_cap_usd,
+                is_maker=False,
+            )
+            if cnt_active < 1:
+                continue
+
+            sized_eval = compute_fee_adjusted_edge_and_kelly(
+                fair_prob=fair_p,
+                price_cents=p_cents,
+                contracts=cnt_active,
+                is_maker=False,
+            )
+            if not sized_eval["is_positive_net_edge"] or sized_eval["net_edge_cents"] <= 0.0:
+                continue
+
+            cnt_100, fee_100, cost_100 = compute_fixed_budget_contracts(
+                price_cents=p_cents,
+                budget_usd=float(max_order_usd),
+                hard_cap_usd=hard_cap_usd,
+                is_maker=False,
+            )
+            cnt_50, fee_50, cost_50 = compute_fixed_budget_contracts(
+                price_cents=p_cents,
+                budget_usd=round(float(max_order_usd) * 0.5, 2),
+                hard_cap_usd=hard_cap_usd,
+                is_maker=False,
+            )
+
+            spread_c = (
+                round(max(0.0, float(ask_raw) - float(bid_raw)), 2)
+                if bid_raw is not None
+                else 0.0
+            )
+            dist_p0 = abs(nom_k - base_price)
+
+            atm_candidates.append(
+                {
+                    "market": m,
+                    "nominal_strike": nom_k,
+                    "dist_p0": dist_p0,
+                    "spread_cents": spread_c,
+                    "price_cents": p_cents,
+                    "fair_prob": fair_p,
+                    "fair_cents": fair_c,
+                    "sized_eval": sized_eval,
+                    "contracts": cnt_active,
+                    "fee_dollars": fee_active,
+                    "total_cost_usd": cost_active,
+                    "contracts_100pct": cnt_100,
+                    "cost_100pct_usd": cost_100,
+                    "fee_100pct_usd": fee_100,
+                    "contracts_50pct": cnt_50,
+                    "cost_50pct_usd": cost_50,
+                    "fee_50pct_usd": fee_50,
+                }
+            )
+
+        if not atm_candidates:
+            dir_cond_lbl = "زیر یا هم‌سطح P0" if clean_dir == "UP" else "بالا یا هم‌سطح P0"
+            return {
+                **base_empty,
+                "reason": (
+                    f"در حال حاضر استرایک نقدشونده‌ای ({dir_cond_lbl}) با قیمت خرید حداکثر {price_cap_c}¢ "
+                    f"و برتری خالص مثبت (+Net Edge پس از کارمزد) یافت نشد."
+                ),
+            }
+
+        # Filter out illiquid wide-spread (>45¢) books when at least one tight liquid candidate exists
+        liquid_tight = [c for c in atm_candidates if c["spread_cents"] <= 45.0]
+        final_pool = liquid_tight if liquid_tight else atm_candidates
+
+        # Closest strike to P0 first; tie-break by tighter spread, then higher net edge
+        best = min(
+            final_pool,
+            key=lambda c: (
+                round(c["dist_p0"], 4),
+                round(c["spread_cents"], 2),
+                -c["sized_eval"]["net_edge_cents"],
+            ),
+        )
+        bm = best["market"]
+        cnt = best["contracts"]
+        cost_usd = best["total_cost_usd"]
+
+        return {
+            **base_empty,
+            "available": True,
+            "reason": None,
+            "ticker": bm["ticker"],
+            "event_ticker": bm["event_ticker"],
+            "strike_type": bm["strike_type"],
+            "strike_display": bm["strike_display"],
+            "floor_strike": bm["floor_strike"],
+            "cap_strike": bm["cap_strike"],
+            "nominal_strike": best["nominal_strike"],
+            "distance_from_p0": round(best["dist_p0"], 2),
+            "offset_from_p0": round(best["nominal_strike"] - base_price, 2),
+            "price_cents": best["price_cents"],
+            "fair_cents": best["fair_cents"],
+            "fair_prob": round(best["fair_prob"], 6),
+            "gross_edge_cents": best["sized_eval"]["gross_edge_cents"],
+            "net_edge_cents": best["sized_eval"]["net_edge_cents"],
+            "quarter_kelly_pct": best["sized_eval"]["quarter_kelly_pct"],
+            "spread_cents": best["spread_cents"],
+            "contracts": cnt,
+            "fee_dollars": best["fee_dollars"],
+            "total_cost_usd": cost_usd,
+            "max_payout_usd": round(float(cnt), 2),
+            "max_profit_usd": round(float(cnt) - cost_usd, 2),
+            "contracts_100pct": best["contracts_100pct"],
+            "cost_100pct_usd": best["cost_100pct_usd"],
+            "fee_100pct_usd": best["fee_100pct_usd"],
+            "contracts_50pct": best["contracts_50pct"],
+            "cost_50pct_usd": best["cost_50pct_usd"],
+            "fee_50pct_usd": best["fee_50pct_usd"],
+            "win_twins": bm["yes_win_count"] if side == "YES" else bm["no_win_count"],
+            "total_twins": bm["total_twins"],
         }
 
     @staticmethod
@@ -2057,10 +2588,9 @@ class KalshiTradingManager:
         remaining_daily_exposure_usd: float,
     ) -> Dict[str, Any]:
         """
-        Automatic 70/30 Barbell Strike Selector on real open Kalshi markets in `predicted_dir`
-        (`YES` for `UP`, `NO` for `DOWN`) strictly requiring `net_edge_cents > 0`:
-          - Leg 1 (`TP1 Safe Anchor — 70% budget`): closest real Kalshi strike to `TP1` (preferring 55%-85% win prob & highest Net Edge).
-          - Leg 2 (`TP3 Sniper — 30% budget`): closest cheap Kalshi strike (`5¢..35¢`) to `TP3` with high R/R and `Net Edge > 0`.
+        Secondary Optional 70/30 Barbell Strike Selector on real open Kalshi markets in `predicted_dir`
+        (`YES` for `UP`, `NO` for `DOWN`) strictly requiring `net_edge_cents > 0`.
+        Default `auto_tp_cents` is `None` (`Hold to 17:00 ET Settlement`), with `suggested_auto_tp_cents` available if manually enabled.
         """
         side = "NO" if predicted_dir == "DOWN" else "YES"
         pos_candidates: List[Dict[str, Any]] = []
@@ -2103,7 +2633,6 @@ class KalshiTradingManager:
                 "total_max_payout_usd": 0.0,
             }
 
-        # Leg 1: Safe Anchor (70% budget) — prefer 55%..85% win prob closest to TP1, else closest to TP1 / highest Net Edge
         anchor_band = [c for c in pos_candidates if 0.55 <= c["fair_prob"] <= 0.85]
         anchor_pool = anchor_band if anchor_band else pos_candidates
         if tp1_price is not None:
@@ -2117,13 +2646,11 @@ class KalshiTradingManager:
         else:
             anchor_pick = max(anchor_pool, key=lambda c: c["net_edge_cents"])
 
-        # Leg 2: Sniper (30% budget) — distinct ticker, cheap 5¢..35¢ closest to TP3 with high R/R
         remaining_cands = [
             c for c in pos_candidates if c["market"]["ticker"] != anchor_pick["market"]["ticker"]
         ]
         cheap_sniper_pool = [c for c in remaining_cands if 5.0 <= c["ask_cents"] <= 35.0]
         if not cheap_sniper_pool:
-            # Fallback to more OTM than anchor
             cheap_sniper_pool = [
                 c for c in remaining_cands if c["ask_cents"] <= anchor_pick["ask_cents"]
             ] or remaining_cands
@@ -2144,7 +2671,6 @@ class KalshiTradingManager:
                     key=lambda c: c["net_edge_cents"] / max(1.0, c["ask_cents"]),
                 )
 
-        # Compute combined Quarter-Kelly Barbell budget (70% Anchor / 30% Sniper) respecting caps
         qk_anchor = float(anchor_pick["metrics"]["quarter_kelly"])
         qk_sniper = float(sniper_pick["metrics"]["quarter_kelly"]) if sniper_pick else 0.0
         blended_qk = (0.70 * qk_anchor + 0.30 * qk_sniper) if sniper_pick else qk_anchor
@@ -2172,7 +2698,6 @@ class KalshiTradingManager:
                 cnt -= 1
             fee_usd = compute_kalshi_taker_fee_dollars(cnt, p_dollars)
             cost_usd = round(cnt * p_dollars + fee_usd, 2)
-            # Verify strict positive net edge at final contract count
             leg_eval = compute_fee_adjusted_edge_and_kelly(
                 fair_prob=pick["fair_prob"],
                 price_cents=p_cents,
@@ -2195,7 +2720,9 @@ class KalshiTradingManager:
                 "side": side,
                 "price_cents": p_cents,
                 "fair_cents": pick["fair_cents"],
-                "auto_tp_cents": suggested_tp,
+                "auto_tp_cents": None,
+                "suggested_auto_tp_cents": suggested_tp,
+                "auto_tp_enabled": False,
                 "contracts": cnt,
                 "fee_dollars": round(fee_usd, 2),
                 "total_cost_usd": cost_usd,
@@ -2495,6 +3022,9 @@ class KalshiTradingManager:
                             "created_time": od.get("created_time"),
                         }
                     )
+                with self._lock:
+                    self._last_live_positions = list(positions)
+                    self._last_live_resting_orders = list(resting_orders)
             except Exception as exc:
                 live_error = str(exc)
 
@@ -2510,7 +3040,7 @@ class KalshiTradingManager:
             "paper_trades": paper_trades[:100],
         }
 
-    # ---- Order Execution (Dry-Run First Safety Lock + Live V2 Order + Auto-TP + Cancel) ----
+    # ---- Order Execution (Dry-Run First Safety Lock + Live V2 Order + 3/3 Lock + Duplicate Guard + Cancel) ----
     def place_order(
         self,
         mode: str,  # 'dry_run' | 'live'
@@ -2531,11 +3061,19 @@ class KalshiTradingManager:
         total_twins: Optional[int] = None,
         win_twins: Optional[int] = None,
         barbell_leg: Optional[str] = None,
+        require_3of3_lock: bool = False,
+        consensus_agree_count: Optional[int] = None,
+        consensus_total_evaluated: Optional[int] = None,
+        prevent_duplicate_event: bool = True,
+        _allow_same_event_basket: bool = False,
     ) -> Dict[str, Any]:
         """
         Execute a single order in either `dry_run` (default safety lock, zero requests sent to Kalshi)
         or `live` (requires `confirm_live == True`, enforces `max_order_usd`, posts V2 payload to
-        `POST /trade-api/v2/portfolio/events/orders`, and places resting GTC `Auto-TP` if filled).
+        `POST /trade-api/v2/portfolio/events/orders`).
+        - Default `auto_tp_cents = None` (`Hold to 17:00 ET Settlement`, zero resting sell orders).
+        - Enforces optional `require_3of3_lock` (`قفل ورود فقط در توافق کامل ۳ از ۳ ★`).
+        - Enforces `Duplicate Position Guard` on `event_ticker` before submitting BUY orders.
         """
         cfg = self._resolve_credentials_and_settings()
         clean_mode = (mode or "dry_run").strip().lower()
@@ -2546,6 +3084,7 @@ class KalshiTradingManager:
         clean_action = (action or "buy").strip().lower()
         c_int = int(count)
         p_int = int(round(float(price_cents)))
+        ev_ticker = extract_event_ticker_from_market_ticker(ticker)
 
         # Validate & construct exact V2 payload upfront (verifies 1..99¢, count>=1, bid/ask conversion)
         v2_payload = build_v2_event_order_payload(
@@ -2565,8 +3104,25 @@ class KalshiTradingManager:
         )
         total_cost_usd = round(c_int * price_dollars + est_fee, 2) if clean_action == "buy" else 0.0
 
-        # Enforce risk caps on BUY orders
+        # Enforce 3/3 Lock, Duplicate Position Guard, and Risk Caps on BUY orders
         if clean_action == "buy":
+            if require_3of3_lock:
+                ag_val = int(consensus_agree_count or 0)
+                tot_val = int(consensus_total_evaluated or 0)
+                if tot_val != 3 or ag_val != 3:
+                    raise ValueError(
+                        f"قفل «فقط توافق کامل ۳ از ۳ ★» فعال است (توافق فعلی: {ag_val} از {tot_val}). "
+                        f"برای ارسال سفارش در این وضعیت، ابتدا تیک قفل ۳ از ۳ را باز کنید."
+                    )
+
+            if prevent_duplicate_event and not _allow_same_event_basket and ev_ticker:
+                dup_chk = self.check_existing_event_position(event_ticker=ev_ticker, mode=clean_mode)
+                if dup_chk["has_existing_position"]:
+                    raise ValueError(
+                        dup_chk["warning_message"]
+                        or f"روی رویداد {ev_ticker} از قبل پوزیشن یا سفارش باز وجود دارد (محافظ ضد بت تکراری)."
+                    )
+
             if total_cost_usd > cfg["max_order_usd"] + 1e-9:
                 raise ValueError(
                     f"مبلغ سفارش (${total_cost_usd:.2f} با کارمزد) از سقف مجاز هر سفارش (${cfg['max_order_usd']:.2f}) بیشتر است."
@@ -2586,7 +3142,6 @@ class KalshiTradingManager:
 
         # ---- Branch A: DRY-RUN Paper Execution (Zero External Order Sent) ----
         if clean_mode == "dry_run":
-            # Fetch live orderbook snapshot if reachable to record realistic fill vs resting status
             ob_snap: Optional[Dict[str, Any]] = None
             paper_status = "open"
             exec_price_cents = p_int
@@ -2628,6 +3183,7 @@ class KalshiTradingManager:
                 "client_order_id": v2_payload["client_order_id"],
                 "mode": "dry_run",
                 "ticker": ticker.strip(),
+                "event_ticker": ev_ticker,
                 "side": clean_side,
                 "action": clean_action,
                 "count": c_int,
@@ -2637,6 +3193,7 @@ class KalshiTradingManager:
                 "total_cost_usd": paper_total_cost,
                 "max_payout_usd": round(float(c_int), 2),
                 "auto_tp_cents": auto_tp_clean,
+                "hold_to_settlement": auto_tp_clean is None,
                 "time_in_force": time_in_force,
                 "v2_preview": v2_payload,
                 "status": paper_status,
@@ -2704,6 +3261,25 @@ class KalshiTradingManager:
         order_id = str(ord_body.get("order_id") or "")
         fill_count_int = int(round(float(ord_body.get("fill_count") or 0)))
         rem_count_int = int(round(float(ord_body.get("remaining_count") or 0)))
+
+        with self._lock:
+            if clean_action == "buy" and (fill_count_int > 0 or rem_count_int > 0):
+                track_key = order_id or f"live-{uuid.uuid4().hex[:10]}"
+                self._live_active_orders[track_key] = {
+                    "order_id": track_key,
+                    "ticker": ticker.strip().upper(),
+                    "event_ticker": ev_ticker,
+                    "side": clean_side,
+                    "action": "buy",
+                    "count": fill_count_int + rem_count_int,
+                    "price_cents": p_int,
+                    "status": "resting" if rem_count_int > 0 and fill_count_int == 0 else "open",
+                }
+            elif clean_action == "sell" and fill_count_int > 0:
+                tkr_up = ticker.strip().upper()
+                for k_ord in list(self._live_active_orders.keys()):
+                    if self._live_active_orders[k_ord].get("ticker") == tkr_up:
+                        self._live_active_orders.pop(k_ord, None)
 
         auto_tp_result: Optional[Dict[str, Any]] = None
         auto_tp_error: Optional[str] = None
@@ -2789,6 +3365,7 @@ class KalshiTradingManager:
                 total_twins=lg.get("total_twins"),
                 win_twins=lg.get("win_twins"),
                 barbell_leg=str(lg.get("role") or f"leg_{idx}"),
+                _allow_same_event_basket=(idx > 1),
             )
             results.append(res)
 
@@ -2845,6 +3422,11 @@ class KalshiTradingManager:
             params=params,
             authenticated=True,
         )
+        with self._lock:
+            self._live_active_orders.pop(oid, None)
+            self._last_live_resting_orders = [
+                ro for ro in self._last_live_resting_orders if str(ro.get("order_id") or "") != oid
+            ]
         return {
             "mode": "live",
             "order_id": oid,

@@ -284,20 +284,16 @@ export const App: React.FC = () => {
     };
   }, [activeChain, effectiveSteps, effectiveOrderMode, minSamples]);
 
-  // Always keep Live Auto-Narrowing fresh for the Sticky Target Bar AND Auto Tab (~1ms query)
+  // Always keep Live Auto-Narrowing fresh for the Sticky Target Bar AND Auto Tab (~1ms Unified Consensus query)
   const refreshAuto = useCallback(async () => {
-    if (!activeProfileId || !activeChain) return;
+    if (!activeProfileId || chains.length === 0) return;
     try {
       const res = await api.runAutoNarrowing({
         profile_id: activeProfileId,
         timeframe,
         target_date: targetDate,
         include_today: false,
-        min_samples: minSamples,
-        max_cap: activeChain.max_cap ?? null,
-        order_mode: effectiveOrderMode,
-        method_badge: activeChain.method_badge,
-        steps: effectiveSteps,
+        use_consensus: true,
       });
       setAutoData(res);
     } catch (err: unknown) {
@@ -307,10 +303,7 @@ export const App: React.FC = () => {
     activeProfileId,
     timeframe,
     targetDate,
-    minSamples,
-    activeChain,
-    effectiveOrderMode,
-    effectiveSteps,
+    chains,
     notify,
   ]);
 
@@ -318,33 +311,27 @@ export const App: React.FC = () => {
     refreshAuto();
   }, [refreshAuto]);
 
-  // Always keep Live Win/Loss Scorecard & Weekly Schedule synced (~5-8ms query)
+  // Always keep Live Win/Loss Consensus Scorecard & Weekly Schedule synced (~5-8ms query)
   const refreshWeekly = useCallback(async () => {
-    if (!activeProfileId || !activeChain) return;
+    if (!activeProfileId || chains.length === 0) return;
     try {
       const res = await api.getWeeklySchedule({
         profile_id: activeProfileId,
         timeframe,
         window: weeklyWindow,
-        min_samples: minSamples,
-        max_cap: activeChain.max_cap ?? null,
-        order_mode: effectiveOrderMode,
         include_pending_52: includePending52,
-        steps: effectiveSteps,
+        use_consensus: true,
         scaling_mode: kalshiScalingMode,
       });
       setWeeklyData(res);
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'خطا در محاسبه کارنامه', true);
+      notify(err instanceof Error ? err.message : 'خطا در محاسبه کارنامه توافق', true);
     }
   }, [
     activeProfileId,
     timeframe,
     weeklyWindow,
-    minSamples,
-    activeChain,
-    effectiveOrderMode,
-    effectiveSteps,
+    chains,
     includePending52,
     kalshiScalingMode,
     notify,

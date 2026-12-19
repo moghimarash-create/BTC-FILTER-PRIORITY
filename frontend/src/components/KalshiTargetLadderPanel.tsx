@@ -239,14 +239,19 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   const [inlineOrderbookTicker, setInlineOrderbookTicker] = useState<string | null>(null);
   const [inlineOrderbook, setInlineOrderbook] = useState<KalshiOrderbookResponse | null>(null);
 
-  // Editable Barbell 70/30 overrides
+  // Primary ATM Direct 17:00 (1-Strike, 1-Atomic-Order, Hold-to-Settlement) state
+  const [lock3of3, setLock3of3] = useState<boolean>(true);
+  const [atmCountOverride, setAtmCountOverride] = useState<number | null>(null);
+  const [atmPriceOverride, setAtmPriceOverride] = useState<number | null>(null);
+
+  // Secondary collapsed Barbell 70/30 overrides (Auto-TP OFF by default)
   const [anchorCountOverride, setAnchorCountOverride] = useState<number | null>(null);
   const [anchorPriceOverride, setAnchorPriceOverride] = useState<number | null>(null);
   const [anchorTpCentsOverride, setAnchorTpCentsOverride] = useState<number | null>(null);
   const [sniperCountOverride, setSniperCountOverride] = useState<number | null>(null);
   const [sniperPriceOverride, setSniperPriceOverride] = useState<number | null>(null);
   const [sniperTpCentsOverride, setSniperTpCentsOverride] = useState<number | null>(null);
-  const [barbellAutoTp, setBarbellAutoTp] = useState<boolean>(true);
+  const [barbellAutoTp, setBarbellAutoTp] = useState<boolean>(false);
 
   const emitFeedback = useCallback(
     (msg: string, isError = false) => {
@@ -259,23 +264,50 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     [onNotify]
   );
 
-  // Reset selected event & user tab preference when target_date or timeframe changes
+  // Reset selected event & overrides when target_date, consensus, or timeframe changes
   useEffect(() => {
     if (!kalshi) return;
     setEdgeSide(kalshi.predicted_dir === 'DOWN' ? 'NO' : 'YES');
     setSelectedEventTicker(null);
     setUserPickedTab(false);
+    setAtmCountOverride(null);
+    setAtmPriceOverride(null);
     setAnchorCountOverride(null);
     setAnchorPriceOverride(null);
     setAnchorTpCentsOverride(null);
     setSniperCountOverride(null);
     setSniperPriceOverride(null);
     setSniperTpCentsOverride(null);
-  }, [kalshi?.target_date, kalshi?.predicted_dir, timeframe]);
+  }, [
+    kalshi?.target_date,
+    kalshi?.predicted_dir,
+    kalshi?.consensus_meta?.agree_count,
+    kalshi?.consensus_meta?.total_evaluated,
+    timeframe,
+  ]);
 
   const manualFiltersKey = useMemo(
     () => (sourceMode === 'manual' ? JSON.stringify(manualFilters || []) : ''),
     [sourceMode, manualFilters]
+  );
+
+  const consensusKey = useMemo(
+    () =>
+      sourceMode === 'auto'
+        ? JSON.stringify({
+            dir: kalshi?.predicted_dir,
+            twins: kalshi?.total_twins,
+            ag: kalshi?.consensus_meta?.agree_count,
+            tot: kalshi?.consensus_meta?.total_evaluated,
+          })
+        : '',
+    [
+      sourceMode,
+      kalshi?.predicted_dir,
+      kalshi?.total_twins,
+      kalshi?.consensus_meta?.agree_count,
+      kalshi?.consensus_meta?.total_evaluated,
+    ]
   );
 
   const refreshStatusAndPortfolio = useCallback(async () => {
@@ -308,6 +340,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
           custom_base_price: effCustomBase,
           execution_mode: executionMode,
           source_mode: sourceMode,
+          use_consensus: sourceMode === 'auto' ? true : undefined,
           filters: sourceMode === 'manual' ? manualFilters : undefined,
           day_filter: sourceMode === 'manual' ? dayFilter : undefined,
           force_refresh: force,
@@ -367,6 +400,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   }, [
     expanded,
     kalshi?.target_date,
+    consensusKey,
     profileId,
     timeframe,
     selectedEventTicker,
@@ -433,6 +467,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     const bandRadius = Math.max(minBand, Math.abs(tp3Price - p0) * 1.45);
     const filtered = mkts.filter((m) => {
       if (m.tags.length > 0) return true;
+      if (m.ticker === liveBoard?.atm_recommendation?.ticker) return true;
       if (
         m.ticker === liveBoard?.barbell_recommendation?.safe_anchor?.ticker ||
         m.ticker === liveBoard?.barbell_recommendation?.sniper_leg?.ticker
@@ -453,6 +488,70 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     return filtered.length >= 6 ? filtered : mkts;
   }, [liveBoard, showAllLiveStrikes, view]);
 
+  // Real-time Duplicate Position Guard (`محافظ ضد بت تکراری`) combining server board check + local portfolio blotter
+  const activeEventTickerUpper = (liveBoard?.active_event?.event_ticker || '').trim().toUpperCase();
+  const duplicateEventSummary = useMemo(() => {
+    const srvGuard = liveBoard?.duplicate_event_guard;
+    if (srvGuard?.has_existing_position && srvGuard.event_ticker === activeEventTickerUpper) {
+      return {
+        hasDuplicate: true,
+        warningMessage:
+          srvGuard.warning_message ||
+          `محافظ ضد بت تکراری: روی رویداد ${activeEventTickerUpper} از قبل سفارش یا پوزیشن باز وجود دارد.`,
+      };
+    }
+    if (!activeEventTickerUpper || !portfolio) {
+      return { hasDuplicate: false, warningMessage: null as string | null };
+    }
+    const prefix = `${activeEventTickerUpper}-`;
+    if (executionMode === 'dry_run') {
+      const hit = (portfolio.paper_trades || []).find((tr) => {
+        const st = String(tr.status || '').toLowerCase();
+        const act = String(tr.action || 'buy').toLowerCase();
+        const tkr = String(tr.ticker || '').toUpperCase();
+        const evT = String(tr.event_ticker || '').toUpperCase();
+        return (
+          (st === 'open' || st === 'resting') &&
+          act === 'buy' &&
+          (evT === activeEventTickerUpper || tkr === activeEventTickerUpper || tkr.startsWith(prefix))
+        );
+      });
+      if (hit) {
+        return {
+          hasDuplicate: true,
+          warningMessage: `محافظ ضد بت تکراری: روی رویداد ${activeEventTickerUpper} در حالت کاغذی (Dry-Run) سفارش فعال (${hit.count}× ${hit.side} روی ${hit.ticker}) وجود دارد.`,
+        };
+      }
+    } else {
+      const posHit = (portfolio.positions || []).find((p) => {
+        const tkr = String(p.ticker || '').toUpperCase();
+        return p.contracts > 0 && (tkr === activeEventTickerUpper || tkr.startsWith(prefix));
+      });
+      if (posHit) {
+        return {
+          hasDuplicate: true,
+          warningMessage: `محافظ ضد بت تکراری: روی رویداد ${activeEventTickerUpper} در حساب زنده کالشی پوزیشن باز (${posHit.contracts}× ${posHit.side} روی ${posHit.ticker}) وجود دارد.`,
+        };
+      }
+      const ordHit = (portfolio.resting_orders || []).find((ro) => {
+        const tkr = String(ro.ticker || '').toUpperCase();
+        const act = String(ro.action || 'buy').toLowerCase();
+        return (
+          act === 'buy' &&
+          ro.remaining_count > 0 &&
+          (tkr === activeEventTickerUpper || tkr.startsWith(prefix))
+        );
+      });
+      if (ordHit) {
+        return {
+          hasDuplicate: true,
+          warningMessage: `محافظ ضد بت تکراری: روی رویداد ${activeEventTickerUpper} سفارش خرید معلق (${ordHit.remaining_count}× ${ordHit.side} روی ${ordHit.ticker}) وجود دارد.`,
+        };
+      }
+    }
+    return { hasDuplicate: false, warningMessage: null as string | null };
+  }, [liveBoard?.duplicate_event_guard, activeEventTickerUpper, portfolio, executionMode]);
+
   if (!kalshi || !view) return null;
 
   const isUp = kalshi.predicted_dir === 'UP';
@@ -460,6 +559,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     (kalshi.actual_dir === 'UP' || kalshi.actual_dir === 'DOWN') &&
     kalshi.actual_close_price !== null;
   const srcMeta = SOURCE_LABELS[view.base_price_source];
+  const atmRec = liveBoard?.atm_recommendation || null;
 
   const handleP0InputChange = (raw: string) => {
     setP0Draft(raw);
@@ -516,11 +616,76 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     }
   };
 
+  const consensusAgreeVal =
+    atmRec?.consensus_agree_count ?? effectiveKalshi?.consensus_meta?.agree_count ?? 1;
+  const consensusTotalVal =
+    atmRec?.consensus_total_evaluated ?? effectiveKalshi?.consensus_meta?.total_evaluated ?? 1;
+  const isFull3of3Active =
+    atmRec?.is_full_3of3 ??
+    Boolean(effectiveKalshi?.consensus_meta?.is_full_3of3 ?? (consensusTotalVal === 3 && consensusAgreeVal === 3));
+  const isAtmBlockedBy3of3Lock = sourceMode === 'auto' && lock3of3 && !isFull3of3Active;
+
+  const handleExecuteAtmClick = () => {
+    if (!atmRec?.available || !atmRec.ticker) return;
+    if (duplicateEventSummary.hasDuplicate) {
+      emitFeedback(
+        duplicateEventSummary.warningMessage ||
+          'محافظ ضد بت تکراری: روی این رویداد از قبل سفارش/پوزیشن باز وجود دارد.',
+        true
+      );
+      return;
+    }
+    if (isAtmBlockedBy3of3Lock) {
+      emitFeedback(
+        atmRec.lock_3of3_reason ||
+          'قفل «فقط توافق کامل ۳ از ۳ ★» روشن است؛ برای ورود در این وضعیت ابتدا تیک قفل ۳ از ۳ را بردارید.',
+        true
+      );
+      return;
+    }
+    const effPrice = Math.min(99, Math.max(1, atmPriceOverride ?? atmRec.price_cents ?? 50));
+    const effCount = Math.max(1, atmCountOverride ?? atmRec.contracts ?? 1);
+    const fairC = atmRec.fair_cents ?? 50;
+    const suggestedTp = Math.min(99, Math.max(effPrice + 1, Math.round(fairC)));
+
+    setOrderDraft({
+      kind: 'single',
+      ticker: atmRec.ticker,
+      strikeDisplay: atmRec.strike_display || atmRec.ticker,
+      side: atmRec.side,
+      action: 'buy',
+      count: effCount,
+      priceCents: effPrice,
+      fairCents: fairC,
+      enableAutoTp: false,
+      autoTpCents: suggestedTp,
+      targetDate: kalshi.target_date,
+      predictedDir: kalshi.predicted_dir,
+      strikeType: atmRec.strike_type,
+      floorStrike: atmRec.floor_strike,
+      capStrike: atmRec.cap_strike,
+      totalTwins: atmRec.total_twins,
+      winTwins: atmRec.win_twins,
+      require3of3Lock: sourceMode === 'auto' ? lock3of3 : false,
+      consensusAgreeCount: consensusAgreeVal,
+      consensusTotalEvaluated: consensusTotalVal,
+      duplicateWarning: duplicateEventSummary.warningMessage,
+    });
+  };
+
   const handleOpenSingleOrderModal = (
     mkt: KalshiLiveMarketRow,
     side: 'YES' | 'NO',
     action: 'buy' | 'sell' = 'buy'
   ) => {
+    if (action === 'buy' && duplicateEventSummary.hasDuplicate) {
+      emitFeedback(
+        duplicateEventSummary.warningMessage ||
+          'محافظ ضد بت تکراری: روی این رویداد از قبل سفارش/پوزیشن باز وجود دارد.',
+        true
+      );
+      return;
+    }
     const rawAsk = side === 'YES' ? mkt.yes_ask_cents : mkt.no_ask_cents;
     const priceCents =
       rawAsk !== null && rawAsk >= 1 && rawAsk <= 99 ? Math.round(rawAsk) : 50;
@@ -538,7 +703,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
       count: recContracts,
       priceCents,
       fairCents,
-      enableAutoTp: action === 'buy' && fairCents > priceCents + 1,
+      enableAutoTp: false,
       autoTpCents: suggestedTp,
       targetDate: kalshi.target_date,
       predictedDir: kalshi.predicted_dir,
@@ -547,6 +712,10 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
       capStrike: mkt.cap_strike,
       totalTwins: mkt.total_twins,
       winTwins: side === 'YES' ? mkt.yes_win_count : mkt.no_win_count,
+      require3of3Lock: action === 'buy' && sourceMode === 'auto' ? lock3of3 : false,
+      consensusAgreeCount: consensusAgreeVal,
+      consensusTotalEvaluated: consensusTotalVal,
+      duplicateWarning: duplicateEventSummary.warningMessage,
     });
   };
 
@@ -581,11 +750,23 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   const handleExecuteBarbellClick = () => {
     const bb = liveBoard?.barbell_recommendation;
     if (!bb?.available) return;
+    if (duplicateEventSummary.hasDuplicate) {
+      emitFeedback(
+        duplicateEventSummary.warningMessage ||
+          'محافظ ضد بت تکراری: روی این رویداد از قبل سفارش/پوزیشن باز وجود دارد.',
+        true
+      );
+      return;
+    }
     const legs: BarbellLegDraft[] = [];
     if (bb.safe_anchor) {
       const p = anchorPriceOverride ?? bb.safe_anchor.price_cents;
       const c = anchorCountOverride ?? bb.safe_anchor.contracts;
-      const tp = anchorTpCentsOverride ?? bb.safe_anchor.auto_tp_cents;
+      const fallbackTp =
+        bb.safe_anchor.suggested_auto_tp_cents ??
+        bb.safe_anchor.auto_tp_cents ??
+        Math.min(99, Math.max(p + 1, Math.round(bb.safe_anchor.fair_cents)));
+      const tp = anchorTpCentsOverride ?? fallbackTp;
       legs.push({
         role: bb.safe_anchor.role,
         roleLabel: bb.safe_anchor.role_label,
@@ -607,7 +788,11 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     if (bb.sniper_leg) {
       const p = sniperPriceOverride ?? bb.sniper_leg.price_cents;
       const c = sniperCountOverride ?? bb.sniper_leg.contracts;
-      const tp = sniperTpCentsOverride ?? bb.sniper_leg.auto_tp_cents;
+      const fallbackTp =
+        bb.sniper_leg.suggested_auto_tp_cents ??
+        bb.sniper_leg.auto_tp_cents ??
+        Math.min(99, Math.max(p + 1, Math.round(bb.sniper_leg.fair_cents)));
+      const tp = sniperTpCentsOverride ?? fallbackTp;
       legs.push({
         role: bb.sniper_leg.role,
         roleLabel: bb.sniper_leg.role_label,
@@ -1710,182 +1895,308 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                     </div>
                   )}
 
-                  {/* Barbell 70/30 One-Click Execution Card */}
-                  {bbRec?.available && (bbRec.safe_anchor || bbRec.sniper_leg) && (
-                    <CollapsibleBox
-                      storageKey={`${storageKeyPrefix}_barbell_70_30`}
-                      testId="kalshi-barbell-execution-card"
-                      defaultExpanded={true}
-                      className="rounded-xl border-2 border-amber-400 bg-gradient-to-l from-amber-50/90 via-white to-emerald-50/50 shadow-2xs overflow-hidden"
-                      headerClassName="px-3 py-2.5 bg-amber-50/70 hover:bg-amber-100/60 transition-colors"
-                      bodyClassName="p-3 border-t border-amber-300/70 space-y-2.5"
-                      icon={<Sparkles className="h-4 w-4 text-amber-600" />}
-                      title={
+                  {/* Duplicate Position Guard Warning Banner */}
+                  {duplicateEventSummary.hasDuplicate && (
+                    <div
+                      data-testid="kalshi-duplicate-position-guard"
+                      className="rounded-xl border-2 border-rose-400 bg-rose-50/95 px-3.5 py-2.5 text-xs text-rose-950 flex flex-wrap items-center justify-between gap-2 shadow-2xs"
+                    >
+                      <div className="flex items-center gap-2 font-extrabold">
+                        <ShieldAlert className="h-4 w-4 text-rose-600 shrink-0" />
                         <span>
-                          پیشنهاد خودکار سبد باربل ۷۰/۳۰ از تابلوی زنده کالشی (هم‌جهت با سیگنال{' '}
-                          <span className="font-mono">{kalshi.predicted_dir}</span> ➔ خرید{' '}
-                          <span className="font-mono">{bbRec.side}</span> با{' '}
-                          <span className="font-mono">Net Edge &gt; 0</span>)
+                          {duplicateEventSummary.warningMessage ||
+                            'محافظ ضد بت تکراری فعال است: روی این رویداد از قبل سفارش باز یا پوزیشن فعال وجود دارد.'}
                         </span>
-                      }
-                      summaryPills={
-                        <>
-                          {bbRec.safe_anchor && (
-                            <span className="px-2 py-0.5 rounded bg-teal-100 text-teal-950 border border-teal-300 font-mono font-bold ltr-num">
-                              ۷۰٪: {bbRec.safe_anchor.ticker} @ {bbRec.safe_anchor.price_cents}¢
-                            </span>
-                          )}
-                          {bbRec.sniper_leg && (
-                            <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-950 border border-indigo-300 font-mono font-bold ltr-num">
-                              ۳۰٪: {bbRec.sniper_leg.ticker} @ {bbRec.sniper_leg.price_cents}¢
-                            </span>
-                          )}
-                        </>
-                      }
-                      headerRight={
-                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                          <label className="inline-flex items-center gap-1.5 font-bold text-amber-950 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={barbellAutoTp}
-                              onChange={(e) => setBarbellAutoTp(e.target.checked)}
-                              className="accent-amber-600"
-                            />
-                            <span>ثبت خودکار فروش در ارزش منصفانه (Auto-TP)</span>
-                          </label>
+                      </div>
+                      <span className="rounded bg-rose-600 text-white px-2 py-0.5 font-mono text-[10px] font-extrabold ltr-num">
+                        Duplicate Guard · 1-Order Lock
+                      </span>
+                    </div>
+                  )}
 
-                          <button
-                            type="button"
-                            onClick={handleExecuteBarbellClick}
-                            data-testid="kalshi-execute-barbell-btn"
-                            className={`px-3 py-1 rounded-lg font-extrabold text-white inline-flex items-center gap-1.5 shadow-xs ${
-                              executionMode === 'live'
-                                ? 'bg-rose-600 hover:bg-rose-700'
-                                : 'bg-slate-900 hover:bg-slate-800 text-amber-300'
+                  {/* Primary Default Card: Simple 1-Order ATM Direct 17:00 (Hold to Settlement) */}
+                  <CollapsibleBox
+                    storageKey={`${storageKeyPrefix}_atm_direct_1700_v1`}
+                    testId="kalshi-atm-direct-card"
+                    defaultExpanded={true}
+                    className="rounded-xl border-2 border-emerald-500 bg-gradient-to-l from-emerald-50/95 via-white to-teal-50/60 shadow-xs overflow-hidden"
+                    headerClassName="px-3 py-2.5 bg-emerald-50/80 hover:bg-emerald-100/60 transition-colors"
+                    bodyClassName="p-3 border-t border-emerald-300/80 space-y-2.5"
+                    icon={<Target className="h-4 w-4 text-emerald-700" />}
+                    title={
+                      <span>
+                        تک‌سفارش مستقیم هم‌تراز قیمت پایه (ATM Direct 17:00 · نگهداری تا تسویه نقدی ۱۷:۰۰)
+                      </span>
+                    }
+                    summaryPills={
+                      <>
+                        {sourceMode === 'auto' ? (
+                          <span
+                            className={`px-2 py-0.5 rounded font-mono font-extrabold text-[11px] border ${
+                              isFull3of3Active
+                                ? 'bg-emerald-700 text-amber-200 border-emerald-800'
+                                : 'bg-amber-100 text-amber-950 border-amber-300'
                             }`}
                           >
-                            <Zap className="h-3.5 w-3.5" />
-                            <span>
-                              {executionMode === 'live'
-                                ? 'بررسی و اجرای یکجای باربل (LIVE)'
-                                : 'اجرای یکجای باربل ۷۰/۳۰ (Dry-Run)'}
-                            </span>
-                          </button>
-                        </div>
-                      }
-                    >
-                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 text-xs">
-                        {[
-                          {
-                            leg: bbRec.safe_anchor,
-                            cntOv: anchorCountOverride,
-                            setCntOv: setAnchorCountOverride,
-                            prcOv: anchorPriceOverride,
-                            setPrcOv: setAnchorPriceOverride,
-                            tpOv: anchorTpCentsOverride,
-                            setTpOv: setAnchorTpCentsOverride,
-                            borderCls: 'border-teal-300 bg-teal-50/50',
-                          },
-                          {
-                            leg: bbRec.sniper_leg,
-                            cntOv: sniperCountOverride,
-                            setCntOv: setSniperCountOverride,
-                            prcOv: sniperPriceOverride,
-                            setPrcOv: setSniperPriceOverride,
-                            tpOv: sniperTpCentsOverride,
-                            setTpOv: setSniperTpCentsOverride,
-                            borderCls: 'border-indigo-300 bg-indigo-50/50',
-                          },
-                        ]
-                          .filter((item) => item.leg !== null)
-                          .map((item) => {
-                            const lg = item.leg!;
-                            const effCnt = item.cntOv ?? lg.contracts;
-                            const effPrc = item.prcOv ?? lg.price_cents;
-                            const effTp = item.tpOv ?? lg.auto_tp_cents;
-                            const liveMet = computeKalshiFeeAdjustedMetrics({
-                              fairCents: lg.fair_cents,
-                              priceCents: effPrc,
-                              contracts: effCnt,
-                            });
-                            return (
+                            {isFull3of3Active
+                              ? `توافق کامل ${consensusAgreeVal} از ${consensusTotalVal} ★`
+                              : `توافق ${consensusAgreeVal} از ${consensusTotalVal}`}
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-950 border border-sky-300 font-bold text-[11px]">
+                            تغذیه مستقیم فیلتر دستی
+                          </span>
+                        )}
+                        {atmRec?.available && atmRec.ticker && (
+                          <span className="px-2 py-0.5 rounded bg-slate-900 text-emerald-300 font-mono font-extrabold text-[11px] ltr-num">
+                            1× {atmRec.side} · {atmRec.ticker} @ {atmPriceOverride ?? atmRec.price_cents}¢
+                          </span>
+                        )}
+                        <span className="px-2 py-0.5 rounded bg-white text-emerald-900 border border-emerald-300 font-bold text-[10px]">
+                          Auto-TP خاموش · Hold to 17:00 ET
+                        </span>
+                      </>
+                    }
+                    headerRight={
+                      <div className="flex flex-wrap items-center gap-2.5 text-[11px]">
+                        {sourceMode === 'auto' && (
+                          <label
+                            data-testid="kalshi-lock-3of3-label"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400 bg-white px-2.5 py-1 font-extrabold text-emerald-950 cursor-pointer shadow-2xs"
+                          >
+                            <input
+                              type="checkbox"
+                              data-testid="kalshi-lock-3of3-checkbox"
+                              checked={lock3of3}
+                              onChange={(e) => setLock3of3(e.target.checked)}
+                              className="accent-emerald-600 h-3.5 w-3.5"
+                            />
+                            <span>قفل ورود فقط در توافق کامل ۳ از ۳ ★</span>
+                          </label>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={handleExecuteAtmClick}
+                          disabled={
+                            !atmRec?.available ||
+                            duplicateEventSummary.hasDuplicate ||
+                            isAtmBlockedBy3of3Lock
+                          }
+                          data-testid="kalshi-execute-atm-btn"
+                          className={`px-3.5 py-1.5 rounded-lg font-extrabold inline-flex items-center gap-1.5 shadow-xs transition disabled:opacity-45 disabled:cursor-not-allowed ${
+                            executionMode === 'live'
+                              ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                              : 'bg-emerald-700 hover:bg-emerald-800 text-white'
+                          }`}
+                        >
+                          <Zap className="h-3.5 w-3.5" />
+                          <span>
+                            {duplicateEventSummary.hasDuplicate
+                              ? 'مسدود (پوزیشن/سفارش باز روی رویداد)'
+                              : isAtmBlockedBy3of3Lock
+                              ? 'قفل ۳ از ۳ فعال است'
+                              : executionMode === 'live'
+                              ? 'بررسی و ثبت تک‌سفارش ATM (LIVE)'
+                              : 'ثبت تک‌سفارش ATM 17:00 (Dry-Run)'}
+                          </span>
+                        </button>
+                      </div>
+                    }
+                  >
+                    {atmRec?.available && atmRec.ticker ? (
+                      (() => {
+                        const effAtmCount = Math.max(
+                          1,
+                          atmCountOverride ?? atmRec.contracts ?? 1
+                        );
+                        const effAtmPrice = Math.min(
+                          99,
+                          Math.max(1, atmPriceOverride ?? atmRec.price_cents ?? 50)
+                        );
+                        const atmFair = atmRec.fair_cents ?? 50;
+                        const atmLiveMet = computeKalshiFeeAdjustedMetrics({
+                          fairCents: atmFair,
+                          priceCents: effAtmPrice,
+                          contracts: effAtmCount,
+                        });
+                        const maxPayoutUsd = effAtmCount * 1.0;
+                        const maxProfitUsd = Math.max(
+                          0,
+                          maxPayoutUsd - atmLiveMet.totalCostDollars
+                        );
+                        return (
+                          <div className="space-y-2.5 text-xs">
+                            {isAtmBlockedBy3of3Lock && (
                               <div
-                                key={lg.ticker}
-                                className={`rounded-xl border p-2.5 space-y-2 ${item.borderCls}`}
+                                data-testid="kalshi-lock-3of3-warning"
+                                className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] font-bold text-amber-950 flex flex-wrap items-center justify-between gap-2"
                               >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="font-extrabold text-slate-900">
-                                    {lg.role_label}
+                                <span>
+                                  {atmRec.lock_3of3_reason ||
+                                    `وضعیت فعلی توافق ${consensusAgreeVal} از ${consensusTotalVal} است و «قفل ورود فقط در توافق کامل ۳ از ۳ ★» روشن است. برای اجازه ورود (با سایز ۵۰٪ در اکثریت ۲/۳) می‌توانید تیک قفل بالا را بردارید.`}
+                                </span>
+                              </div>
+                            )}
+
+                            <div className="rounded-xl border border-emerald-300 bg-white p-3 space-y-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span
+                                    className={`px-2.5 py-0.5 rounded-md font-mono font-extrabold text-xs text-white ${
+                                      atmRec.side === 'YES' ? 'bg-emerald-600' : 'bg-rose-600'
+                                    }`}
+                                  >
+                                    BUY {atmRec.side}
                                   </span>
-                                  <span className="font-mono font-bold text-[11px] bg-white border border-slate-300 rounded px-2 py-0.5 ltr-num">
-                                    {lg.ticker} ({lg.strike_display})
+                                  <span className="font-mono font-extrabold text-sm text-slate-950 ltr-num">
+                                    {atmRec.strike_display}
+                                  </span>
+                                  <span className="font-mono font-bold text-[11px] bg-slate-100 border border-slate-300 rounded px-2 py-0.5 text-slate-800 ltr-num">
+                                    {atmRec.ticker}
+                                  </span>
+                                  <span className="text-[11px] text-slate-600 font-bold">
+                                    {atmRec.predicted_dir === 'UP'
+                                      ? `(توافق UP ➔ نزدیک‌ترین استرایک ≤ P₀ $${formatPrice(
+                                          atmRec.base_price
+                                        )} · سقف خرید ≤ ${atmRec.max_buy_price_cents}¢)`
+                                      : `(توافق DOWN ➔ نزدیک‌ترین استرایک ≥ P₀ $${formatPrice(
+                                          atmRec.base_price
+                                        )} · سقف خرید ≤ ${atmRec.max_buy_price_cents}¢)`}
                                   </span>
                                 </div>
 
-                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="text-slate-600">تعداد:</span>
-                                    <input
-                                      dir="ltr"
-                                      type="number"
-                                      min={1}
-                                      value={effCnt}
-                                      onChange={(e) =>
-                                        item.setCntOv(Math.max(1, Math.floor(Number(e.target.value) || 1)))
-                                      }
-                                      className="h-6 w-16 rounded border border-slate-300 bg-white px-1.5 font-mono font-bold text-center"
-                                    />
-                                    <span className="text-slate-600">قیمت ¢:</span>
-                                    <input
-                                      dir="ltr"
-                                      type="number"
-                                      min={1}
-                                      max={99}
-                                      value={effPrc}
-                                      onChange={(e) =>
-                                        item.setPrcOv(
-                                          Math.min(99, Math.max(1, Math.round(Number(e.target.value) || 1)))
-                                        )
-                                      }
-                                      className="h-6 w-14 rounded border border-slate-300 bg-white px-1 font-mono font-bold text-center"
-                                    />
-                                    {barbellAutoTp && (
-                                      <>
-                                        <span className="text-amber-800 font-bold">TP ¢:</span>
-                                        <input
-                                          dir="ltr"
-                                          type="number"
-                                          min={effPrc + 1}
-                                          max={99}
-                                          value={effTp}
-                                          onChange={(e) =>
-                                            item.setTpOv(
-                                              Math.min(
-                                                99,
-                                                Math.max(effPrc + 1, Math.round(Number(e.target.value) || effPrc + 1))
-                                              )
-                                            )
-                                          }
-                                          className="h-6 w-14 rounded border border-amber-400 bg-white px-1 font-mono font-bold text-center"
-                                        />
-                                      </>
-                                    )}
-                                  </div>
+                                <span className="rounded-lg bg-emerald-100 border border-emerald-300 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-950">
+                                  {atmRec.sizing_tier_label}
+                                </span>
+                              </div>
 
-                                  <div className="font-mono ltr-num text-[11px] font-bold text-slate-800">
-                                    Fair:{lg.fair_cents.toFixed(0)}¢ ({lg.win_twins}/{lg.total_twins}) ·
-                                    Net:{liveMet.netEdgeCents >= 0 ? '+' : ''}
-                                    {liveMet.netEdgeCents.toFixed(1)}¢ · Cost:$
-                                    {liveMet.totalCostDollars.toFixed(2)} (Fee:$
-                                    {liveMet.activeFeeDollars.toFixed(2)})
+                              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px] font-mono ltr-num">
+                                <div className="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5">
+                                  <div className="font-sans text-[10px] text-slate-500 font-bold">
+                                    ارزش منصفانه (1/K)
+                                  </div>
+                                  <div className="font-extrabold text-slate-950 text-xs">
+                                    {atmFair.toFixed(1)}¢{' '}
+                                    <span className="text-[10px] text-slate-500">
+                                      ({atmRec.win_twins}/{atmRec.total_twins})
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5">
+                                  <div className="font-sans text-[10px] text-slate-500 font-bold">
+                                    لبه خالص پس از کارمزد
+                                  </div>
+                                  <div className="font-extrabold text-emerald-700 text-xs">
+                                    {atmLiveMet.netEdgeCents >= 0 ? '+' : ''}
+                                    {atmLiveMet.netEdgeCents.toFixed(1)}¢
+                                  </div>
+                                </div>
+
+                                <div className="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5">
+                                  <div className="font-sans text-[10px] text-slate-500 font-bold">
+                                    هزینه کل + کارمزد Taker
+                                  </div>
+                                  <div className="font-extrabold text-slate-950 text-xs">
+                                    ${atmLiveMet.totalCostDollars.toFixed(2)}{' '}
+                                    <span className="text-[10px] text-slate-500">
+                                      (Fee ${atmLiveMet.activeFeeDollars.toFixed(2)})
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="rounded-lg bg-emerald-50/70 border border-emerald-200 px-2.5 py-1.5">
+                                  <div className="font-sans text-[10px] text-emerald-800 font-bold">
+                                    تسویه نقدی ۱۷:۰۰ (Payout)
+                                  </div>
+                                  <div className="font-extrabold text-emerald-900 text-xs">
+                                    ${maxPayoutUsd.toFixed(2)}{' '}
+                                    <span className="text-[10px] text-emerald-700">
+                                      (+${maxProfitUsd.toFixed(2)})
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="rounded-lg bg-indigo-50/70 border border-indigo-200 px-2.5 py-1.5 col-span-2 sm:col-span-1">
+                                  <div className="font-sans text-[10px] text-indigo-800 font-bold">
+                                    سایزبندی ۲ پله‌ای ثابت
+                                  </div>
+                                  <div className="font-extrabold text-indigo-950 text-[11px]">
+                                    100%: {atmRec.contracts_100pct}× · 50%: {atmRec.contracts_50pct}×
                                   </div>
                                 </div>
                               </div>
-                            );
-                          })}
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-slate-700 font-bold">تعداد قرارداد:</span>
+                                  <input
+                                    dir="ltr"
+                                    type="number"
+                                    min={1}
+                                    data-testid="kalshi-atm-count-input"
+                                    value={effAtmCount}
+                                    onChange={(e) =>
+                                      setAtmCountOverride(
+                                        Math.max(1, Math.floor(Number(e.target.value) || 1))
+                                      )
+                                    }
+                                    className="h-7 w-18 rounded-lg border border-slate-300 bg-white px-2 font-mono font-extrabold text-center text-slate-950"
+                                  />
+                                  <span className="text-slate-700 font-bold">قیمت خرید (¢):</span>
+                                  <input
+                                    dir="ltr"
+                                    type="number"
+                                    min={1}
+                                    max={99}
+                                    data-testid="kalshi-atm-price-input"
+                                    value={effAtmPrice}
+                                    onChange={(e) =>
+                                      setAtmPriceOverride(
+                                        Math.min(
+                                          99,
+                                          Math.max(1, Math.round(Number(e.target.value) || 1))
+                                        )
+                                      )
+                                    }
+                                    className="h-7 w-16 rounded-lg border border-slate-300 bg-white px-2 font-mono font-extrabold text-center text-slate-950"
+                                  />
+                                  {(atmCountOverride !== null || atmPriceOverride !== null) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setAtmCountOverride(null);
+                                        setAtmPriceOverride(null);
+                                      }}
+                                      className="px-2 py-1 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 text-[10px] font-bold text-slate-600"
+                                    >
+                                      بازنشانی سایز خودکار
+                                    </button>
+                                  )}
+                                </div>
+
+                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1">
+                                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-700" />
+                                  <span>
+                                    استراتژی اتمیک Hold-to-17:00: بدون سفارش فروش معلق و بدون ریسک نیمه‌پر
+                                  </span>
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()
+                    ) : (
+                      <div
+                        data-testid="kalshi-atm-unavailable-msg"
+                        className="rounded-lg border border-slate-200 bg-white/90 px-3 py-2.5 text-xs text-slate-700 font-bold"
+                      >
+                        {atmRec?.reason ||
+                          'هیچ استرایک هم‌تراز P₀ با Net Edge مثبت و قیمت خرید ≤ 75¢ در تابلوی فعلی یافت نشد.'}
                       </div>
-                    </CollapsibleBox>
-                  )}
+                    )}
+                  </CollapsibleBox>
 
                   {/* Live Kalshi Strikes Table */}
                   {liveBoard?.markets && liveBoard.markets.length > 0 && (
@@ -1969,7 +2280,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                               <th className="px-2 py-2 text-center text-rose-800">NO Bid / Ask</th>
                               <th className="px-2 py-2 text-center">حجم</th>
                               <th className="px-2.5 py-2 text-center">
-                                ارزش منصفانه اکسل ({edgeSide} · x/N)
+                                ارزش منصفانه اکسل ({edgeSide} · 1/K)
                               </th>
                               <th className="px-2.5 py-2 text-center">
                                 کارمزد و Net Edge ({edgeSide})
@@ -1991,6 +2302,8 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                 edgeSide === 'YES' ? mkt.fair_yes_cents : mkt.fair_no_cents;
                               const winSideCnt =
                                 edgeSide === 'YES' ? mkt.yes_win_count : mkt.no_win_count;
+                              const isAtm =
+                                Boolean(atmRec?.available && atmRec?.ticker === mkt.ticker);
                               const isAnchor =
                                 bbRec?.safe_anchor?.ticker === mkt.ticker;
                               const isSniper =
@@ -2001,7 +2314,9 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                 <React.Fragment key={mkt.ticker}>
                                   <tr
                                     className={`transition-colors ${
-                                      isAnchor || isSniper
+                                      isAtm
+                                        ? 'bg-emerald-100/80 hover:bg-emerald-100'
+                                        : isAnchor || isSniper
                                         ? 'bg-amber-50/80 hover:bg-amber-100/60'
                                         : posNet
                                         ? 'bg-emerald-50/60 hover:bg-emerald-100/50'
@@ -2033,14 +2348,19 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                           <BookOpen className="h-2.5 w-2.5" />
                                           <span>بوک</span>
                                         </button>
+                                        {isAtm && (
+                                          <span className="rounded bg-emerald-700 text-amber-200 px-1.5 py-0.2 text-[9px] font-extrabold">
+                                            ★ ATM 17:00
+                                          </span>
+                                        )}
                                         {isAnchor && (
                                           <span className="rounded bg-teal-600 text-white px-1.5 py-0.2 text-[9px] font-extrabold">
-                                            ★ باربل ۷۰٪
+                                            باربل ۷۰٪
                                           </span>
                                         )}
                                         {isSniper && (
                                           <span className="rounded bg-indigo-600 text-white px-1.5 py-0.2 text-[9px] font-extrabold">
-                                            🎯 اسنایپر ۳۰٪
+                                            اسنایپر ۳۰٪
                                           </span>
                                         )}
                                         {mkt.tags.map((tg) => (
@@ -2140,7 +2460,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                       <div className="inline-flex items-center gap-1">
                                         <button
                                           type="button"
-                                          disabled={!mkt.is_tradable}
+                                          disabled={!mkt.is_tradable || duplicateEventSummary.hasDuplicate}
                                           onClick={() => handleOpenSingleOrderModal(mkt, 'YES', 'buy')}
                                           data-testid={`kalshi-buy-yes-${mkt.ticker}`}
                                           className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold disabled:opacity-40"
@@ -2149,7 +2469,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                         </button>
                                         <button
                                           type="button"
-                                          disabled={!mkt.is_tradable}
+                                          disabled={!mkt.is_tradable || duplicateEventSummary.hasDuplicate}
                                           onClick={() => handleOpenSingleOrderModal(mkt, 'NO', 'buy')}
                                           data-testid={`kalshi-buy-no-${mkt.ticker}`}
                                           className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold disabled:opacity-40"
@@ -2204,6 +2524,187 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                             })}
                           </tbody>
                         </table>
+                      </div>
+                    </CollapsibleBox>
+                  )}
+
+                  {/* Secondary Collapsed Optional Section: Barbell 70/30 Two-Leg Basket */}
+                  {bbRec?.available && (bbRec.safe_anchor || bbRec.sniper_leg) && (
+                    <CollapsibleBox
+                      storageKey={`${storageKeyPrefix}_barbell_70_30_secondary_v2`}
+                      testId="kalshi-barbell-execution-card"
+                      defaultExpanded={false}
+                      className="rounded-xl border border-slate-300 bg-slate-50/80 shadow-2xs overflow-hidden"
+                      headerClassName="px-3 py-2 bg-slate-100/80 hover:bg-slate-200/60 transition-colors"
+                      bodyClassName="p-3 border-t border-slate-200 space-y-2.5 bg-white"
+                      icon={<Sparkles className="h-4 w-4 text-slate-600" />}
+                      title={
+                        <span className="text-slate-700">
+                          بخش فرعی (اختیاری): سبد دوپله‌ای باربل ۷۰/۳۰ هم‌جهت با سیگنال{' '}
+                          <span className="font-mono">{kalshi.predicted_dir}</span> (خرید{' '}
+                          <span className="font-mono">{bbRec.side}</span>)
+                        </span>
+                      }
+                      summaryPills={
+                        <>
+                          {bbRec.safe_anchor && (
+                            <span className="px-2 py-0.5 rounded bg-teal-50 text-teal-900 border border-teal-200 font-mono font-bold ltr-num">
+                              ۷۰٪: {bbRec.safe_anchor.ticker} @ {bbRec.safe_anchor.price_cents}¢
+                            </span>
+                          )}
+                          {bbRec.sniper_leg && (
+                            <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-900 border border-indigo-200 font-mono font-bold ltr-num">
+                              ۳۰٪: {bbRec.sniper_leg.ticker} @ {bbRec.sniper_leg.price_cents}¢
+                            </span>
+                          )}
+                        </>
+                      }
+                      headerRight={
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <label className="inline-flex items-center gap-1.5 font-bold text-slate-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={barbellAutoTp}
+                              onChange={(e) => setBarbellAutoTp(e.target.checked)}
+                              className="accent-amber-600"
+                            />
+                            <span>سفارش فروش حد سود (Auto-TP)</span>
+                          </label>
+
+                          <button
+                            type="button"
+                            onClick={handleExecuteBarbellClick}
+                            disabled={duplicateEventSummary.hasDuplicate}
+                            data-testid="kalshi-execute-barbell-btn"
+                            className={`px-2.5 py-1 rounded-lg font-extrabold text-white inline-flex items-center gap-1.5 shadow-xs disabled:opacity-45 disabled:cursor-not-allowed ${
+                              executionMode === 'live'
+                                ? 'bg-rose-600 hover:bg-rose-700'
+                                : 'bg-slate-700 hover:bg-slate-800 text-amber-200'
+                            }`}
+                          >
+                            <Zap className="h-3.5 w-3.5" />
+                            <span>
+                              {executionMode === 'live'
+                                ? 'اجرای باربل ۷۰/۳۰ (LIVE)'
+                                : 'اجرای باربل ۷۰/۳۰ (Dry-Run)'}
+                            </span>
+                          </button>
+                        </div>
+                      }
+                    >
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 text-xs">
+                        {[
+                          {
+                            leg: bbRec.safe_anchor,
+                            cntOv: anchorCountOverride,
+                            setCntOv: setAnchorCountOverride,
+                            prcOv: anchorPriceOverride,
+                            setPrcOv: setAnchorPriceOverride,
+                            tpOv: anchorTpCentsOverride,
+                            setTpOv: setAnchorTpCentsOverride,
+                            borderCls: 'border-teal-300 bg-teal-50/50',
+                          },
+                          {
+                            leg: bbRec.sniper_leg,
+                            cntOv: sniperCountOverride,
+                            setCntOv: setSniperCountOverride,
+                            prcOv: sniperPriceOverride,
+                            setPrcOv: setSniperPriceOverride,
+                            tpOv: sniperTpCentsOverride,
+                            setTpOv: setSniperTpCentsOverride,
+                            borderCls: 'border-indigo-300 bg-indigo-50/50',
+                          },
+                        ]
+                          .filter((item) => item.leg !== null)
+                          .map((item) => {
+                            const lg = item.leg!;
+                            const effCnt = item.cntOv ?? lg.contracts;
+                            const effPrc = item.prcOv ?? lg.price_cents;
+                            const effTp =
+                              item.tpOv ??
+                              lg.suggested_auto_tp_cents ??
+                              lg.auto_tp_cents ??
+                              Math.min(99, effPrc + 5);
+                            const liveMet = computeKalshiFeeAdjustedMetrics({
+                              fairCents: lg.fair_cents,
+                              priceCents: effPrc,
+                              contracts: effCnt,
+                            });
+                            return (
+                              <div
+                                key={lg.ticker}
+                                className={`rounded-xl border p-2.5 space-y-2 ${item.borderCls}`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-extrabold text-slate-900">
+                                    {lg.role_label}
+                                  </span>
+                                  <span className="font-mono font-bold text-[11px] bg-white border border-slate-300 rounded px-2 py-0.5 ltr-num">
+                                    {lg.ticker} ({lg.strike_display})
+                                  </span>
+                                </div>
+
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-slate-600">تعداد:</span>
+                                    <input
+                                      dir="ltr"
+                                      type="number"
+                                      min={1}
+                                      value={effCnt}
+                                      onChange={(e) =>
+                                        item.setCntOv(Math.max(1, Math.floor(Number(e.target.value) || 1)))
+                                      }
+                                      className="h-6 w-16 rounded border border-slate-300 bg-white px-1.5 font-mono font-bold text-center"
+                                    />
+                                    <span className="text-slate-600">قیمت ¢:</span>
+                                    <input
+                                      dir="ltr"
+                                      type="number"
+                                      min={1}
+                                      max={99}
+                                      value={effPrc}
+                                      onChange={(e) =>
+                                        item.setPrcOv(
+                                          Math.min(99, Math.max(1, Math.round(Number(e.target.value) || 1)))
+                                        )
+                                      }
+                                      className="h-6 w-14 rounded border border-slate-300 bg-white px-1 font-mono font-bold text-center"
+                                    />
+                                    {barbellAutoTp && (
+                                      <>
+                                        <span className="text-amber-800 font-bold">TP ¢:</span>
+                                        <input
+                                          dir="ltr"
+                                          type="number"
+                                          min={effPrc + 1}
+                                          max={99}
+                                          value={effTp}
+                                          onChange={(e) =>
+                                            item.setTpOv(
+                                              Math.min(
+                                                99,
+                                                Math.max(effPrc + 1, Math.round(Number(e.target.value) || effPrc + 1))
+                                              )
+                                            )
+                                          }
+                                          className="h-6 w-14 rounded border border-amber-400 bg-white px-1 font-mono font-bold text-center"
+                                        />
+                                      </>
+                                    )}
+                                  </div>
+
+                                  <div className="font-mono ltr-num text-[11px] font-bold text-slate-800">
+                                    Fair:{lg.fair_cents.toFixed(0)}¢ ({lg.win_twins}/{lg.total_twins}) ·
+                                    Net:{liveMet.netEdgeCents >= 0 ? '+' : ''}
+                                    {liveMet.netEdgeCents.toFixed(1)}¢ · Cost:$
+                                    {liveMet.totalCostDollars.toFixed(2)} (Fee:$
+                                    {liveMet.activeFeeDollars.toFixed(2)})
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
                       </div>
                     </CollapsibleBox>
                   )}

@@ -114,6 +114,7 @@ class AutoRunRequest(BaseModel):
     order_mode: Optional[str] = None
     method_badge: Optional[str] = None
     steps: Optional[List[ChainStepModel]] = None
+    use_consensus: Optional[bool] = None
     custom_base_price: Optional[float] = None
     scaling_mode: str = "pct"
     strike_step: Optional[float] = None
@@ -133,6 +134,7 @@ class WeeklyScheduleRequest(BaseModel):
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     steps: Optional[List[ChainStepModel]] = None
+    use_consensus: Optional[bool] = None
     scaling_mode: str = "pct"
     timeframe: str = "daily"
 
@@ -246,6 +248,10 @@ class KalshiOrderRequest(BaseModel):
     predicted_dir: Optional[str] = None
     total_twins: Optional[int] = None
     win_twins: Optional[int] = None
+    require_3of3_lock: bool = False
+    consensus_agree_count: Optional[int] = None
+    consensus_total_evaluated: Optional[int] = None
+    prevent_duplicate_event: bool = True
 
 
 class KalshiBarbellLegModel(BaseModel):
@@ -767,6 +773,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         timeframe: str = Query(default="daily"),
         target_date: Optional[str] = Query(default=None),
         profile_id: Optional[str] = Query(default=None),
+        window: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(profile_id)
         chains_state = storage.load_chains_state(timeframe=timeframe)
@@ -776,6 +783,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             chains_for_tf=chains_state["chains"],
             target_date=target_date,
             timeframe=timeframe,
+            window=window,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -861,6 +869,11 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
         ord_m = payload.order_mode or active_chain.get("order_mode", "priority")
         badge = payload.method_badge or active_chain.get("method_badge", "BTC-MULTI-1Y")
+        eff_use_consensus = (
+            payload.use_consensus
+            if payload.use_consensus is not None
+            else (payload.steps is None and payload.order_mode is None)
+        )
 
         res = smart_engine.run_auto_for_target(
             profile_id=prof["id"],
@@ -880,6 +893,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             custom_strike=payload.custom_strike,
             timeframe=payload.timeframe,
             reference_chains=chains_state["chains"],
+            use_consensus=eff_use_consensus,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -909,6 +923,11 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         min_s = payload.min_samples if payload.min_samples is not None else active_chain.get("min_samples", 5)
         max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
         ord_m = payload.order_mode or active_chain.get("order_mode", "priority")
+        eff_use_consensus = (
+            payload.use_consensus
+            if payload.use_consensus is not None
+            else (payload.steps is None and payload.order_mode is None)
+        )
 
         res = smart_engine.run_weekly_schedule(
             profile_id=prof["id"],
@@ -925,6 +944,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             end_date=payload.end_date,
             scaling_mode=payload.scaling_mode,
             timeframe=payload.timeframe,
+            reference_chains=chains_state["chains"],
+            use_consensus=eff_use_consensus,
         )
         return {"ok": True, "profile_id": prof["id"], "chain_name": active_chain["name"], **res}
 
@@ -960,7 +981,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"Invalid optimizer payload: {exc}")
         return api_optimizer_optimize(parsed)
 
-    # ---- Level 2: Official Kalshi Trade API v2 Live Board, Auth, Portfolio & Barbell Execution ----
+    # ---- Level 2: Official Kalshi Trade API v2 Live Board, Auth, Portfolio & Execution ----
     @app.get("/api/kalshi/status")
     def api_kalshi_status() -> Dict[str, Any]:
         return {"ok": True, **kalshi_manager.get_public_status()}
@@ -1051,7 +1072,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         daily_series = str(prof.get("kalshi_daily_series") or "KXBTCD")
         weekly_series = str(prof.get("kalshi_weekly_series") or "KXBTCD")
 
-        # Resolve leak-free Excel twins (`Date < Target`, `N = N_UP + N_DOWN`) for either Manual AutoFilter or Auto Priority Chain
+        # Resolve leak-free Excel twins (`Date < Target`, `N = N_UP + N_DOWN`) for either Manual AutoFilter or Unified K-Formula Consensus
         if eff_source == "manual":
             raw_filters = extra.get("filters") or []
             day_filter_val = str(extra.get("day_filter") or ("ALL" if eff_timeframe == "weekly" else "TARGET_DAY"))
@@ -1091,8 +1112,18 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                     live_implied_spot=live_spot,
                 )["kalshi_targets"]
         else:
-            active_chain = storage.load_chains_state(timeframe=eff_timeframe)["active_chain"]
-            steps = extra.get("steps") if extra.get("steps") is not None else active_chain["steps"]
+            chains_state = storage.load_chains_state(timeframe=eff_timeframe)
+            active_chain = chains_state["active_chain"]
+            fallback_builtin = next(
+                (c for c in chains_state["chains"] if c.get("locked_builtin")),
+                active_chain,
+            )
+            default_steps = (
+                fallback_builtin["steps"]
+                if (active_chain.get("is_empty") and not active_chain.get("steps"))
+                else active_chain["steps"]
+            )
+            steps = extra.get("steps") if extra.get("steps") is not None else default_steps
             min_s = (
                 int(extra["min_samples"])
                 if extra.get("min_samples") is not None
@@ -1104,6 +1135,11 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 else active_chain.get("max_cap")
             )
             ord_m = str(extra.get("order_mode") or active_chain.get("order_mode", "priority"))
+            eff_use_consensus = (
+                bool(extra["use_consensus"])
+                if extra.get("use_consensus") is not None
+                else (extra.get("steps") is None and extra.get("order_mode") is None)
+            )
             auto_res = smart_engine.run_auto_for_target(
                 profile_id=prof["id"],
                 parquet_path=pq_path,
@@ -1118,6 +1154,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 custom_base_price=eff_base_price,
                 scaling_mode=eff_scaling,
                 timeframe=eff_timeframe,
+                reference_chains=chains_state["chains"],
+                use_consensus=eff_use_consensus,
             )
             kalshi_targets = auto_res["kalshi_targets"]
             resolved_date = auto_res["target_date"]
@@ -1138,6 +1176,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                     scaling_mode=eff_scaling,
                     timeframe=eff_timeframe,
                     live_implied_spot=live_spot,
+                    reference_chains=chains_state["chains"],
+                    use_consensus=eff_use_consensus,
                 )["kalshi_targets"]
 
         live_bal: Optional[float] = None
@@ -1158,6 +1198,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             force_refresh=eff_force,
             timeframe=eff_timeframe,
             recompute_targets_fn=_recompute_targets if eff_base_price is None else None,
+            source_mode=eff_source,
         )
         return {"ok": True, "profile_id": prof["id"], **board}
 
@@ -1195,6 +1236,10 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 predicted_dir=payload.predicted_dir,
                 total_twins=payload.total_twins,
                 win_twins=payload.win_twins,
+                require_3of3_lock=payload.require_3of3_lock,
+                consensus_agree_count=payload.consensus_agree_count,
+                consensus_total_evaluated=payload.consensus_total_evaluated,
+                prevent_duplicate_event=payload.prevent_duplicate_event,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))

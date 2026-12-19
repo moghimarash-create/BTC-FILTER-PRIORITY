@@ -171,11 +171,13 @@ export const api = {
     timeframe?: TimeframeMode;
     target_date?: string;
     profile_id?: string;
+    window?: string;
   }): Promise<FormulaConsensusPayload> {
     const params = new URLSearchParams();
     params.set('timeframe', payload.timeframe || 'daily');
     if (payload.target_date) params.set('target_date', payload.target_date);
     if (payload.profile_id) params.set('profile_id', payload.profile_id);
+    if (payload.window) params.set('window', payload.window);
     return requestJson(`/api/priority-chains/consensus?${params.toString()}`);
   },
 
@@ -225,6 +227,7 @@ export const api = {
     order_mode?: string;
     method_badge?: string;
     steps?: ChainStep[];
+    use_consensus?: boolean;
     custom_base_price?: number | null;
     scaling_mode?: 'pct' | 'dollar';
     strike_step?: number;
@@ -245,6 +248,7 @@ export const api = {
     start_date?: string;
     end_date?: string;
     steps?: ChainStep[];
+    use_consensus?: boolean;
     scaling_mode?: 'pct' | 'dollar';
   }): Promise<WeeklyScheduleResponse> {
     const encoded = encodeURIComponent(JSON.stringify(payload));
@@ -341,6 +345,7 @@ export const api = {
     filters?: ManualFilterInput[];
     day_filter?: string;
     steps?: ChainStep[];
+    use_consensus?: boolean;
     min_samples?: number;
     max_cap?: number | null;
     order_mode?: string;
@@ -374,6 +379,10 @@ export const api = {
     predicted_dir?: string | null;
     total_twins?: number | null;
     win_twins?: number | null;
+    require_3of3_lock?: boolean;
+    consensus_agree_count?: number | null;
+    consensus_total_evaluated?: number | null;
+    prevent_duplicate_event?: boolean;
   }): Promise<{
     ok: boolean;
     mode: KalshiExecutionMode;

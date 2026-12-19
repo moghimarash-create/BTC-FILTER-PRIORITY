@@ -39,14 +39,19 @@ export const FormulaConsensusBadge: React.FC<Props> = ({
     >
       <span
         data-testid="formula-consensus-headline"
-        className={`rounded-md border px-2 py-0.5 font-extrabold whitespace-nowrap ${mainBadgeCls}`}
+        className={`rounded-md border px-2 py-0.5 font-extrabold whitespace-nowrap inline-flex items-center gap-1 ${mainBadgeCls}`}
         title={
           isUnanimous
-            ? 'توافق کامل همه فرمول‌های مرجع فعال بدون نشت داده (Date < Target)'
-            : 'اختلاف جهت بین فرمول‌های مرجع — سایز پوزیشن کالشی را محافظه‌کارانه تنظیم کنید'
+            ? 'سیگنال یکپارچه برآیند توافق کامل فرمول‌های مرجع فعال بدون نشت داده (Date < Target)'
+            : 'سیگنال یکپارچه برآیند اکثریت فرمول‌های مرجع فعال — سایز ۵۰٪ در استراتژی ATM'
         }
       >
-        {consensus.badge_text}
+        <span>{consensus.badge_text}</span>
+        {consensus.consensus_prob_pct !== undefined && (
+          <span dir="ltr" className="font-mono text-[10px] opacity-95 ltr-num">
+            ({consensus.consensus_prob_pct.toFixed(1)}% · 1/{consensus.total_evaluated})
+          </span>
+        )}
       </span>
 
       <div className="inline-flex flex-wrap items-center gap-1">

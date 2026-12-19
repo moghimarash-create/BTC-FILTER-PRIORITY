@@ -81,11 +81,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
         timeframe,
         target_date: dateStr,
         include_today: false,
-        min_samples: minSamples,
-        max_cap: activeChain?.max_cap ?? null,
-        order_mode: activeChain?.order_mode || 'priority',
-        steps: activeChain?.steps,
-        method_badge: activeChain?.method_badge,
+        use_consensus: true,
         scaling_mode: scalingMode,
         strike_step: resolvedStrikeStep,
       });
@@ -95,11 +91,11 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
     }
   };
 
-  // Clear cached drilldown when chain, minSamples, or timeframe changes
+  // Clear cached drilldown when schedule data, chain, minSamples, or timeframe changes
   React.useEffect(() => {
     setDrillCache({});
     setExpandedDate(null);
-  }, [activeChain, minSamples, timeframe]);
+  }, [data, activeChain, minSamples, timeframe]);
 
   const summary = data?.summary;
   const monthly = data?.monthly_breakdown || [];

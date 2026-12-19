@@ -36,6 +36,10 @@ export interface SingleOrderDraft {
   capStrike?: number | null;
   totalTwins?: number | null;
   winTwins?: number | null;
+  require3of3Lock?: boolean;
+  consensusAgreeCount?: number | null;
+  consensusTotalEvaluated?: number | null;
+  duplicateWarning?: string | null;
 }
 
 export interface BarbellLegDraft {
@@ -167,6 +171,10 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
           fair_cents: draft.fairCents,
           total_twins: draft.totalTwins,
           win_twins: draft.winTwins,
+          require_3of3_lock: draft.require3of3Lock ?? false,
+          consensus_agree_count: draft.consensusAgreeCount ?? null,
+          consensus_total_evaluated: draft.consensusTotalEvaluated ?? null,
+          prevent_duplicate_event: true,
         });
         onExecuted(res.message);
         onClose();
@@ -402,10 +410,20 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* Optional Auto-Take-Profit on Buy Orders */}
+              {draft.duplicateWarning && draft.action === 'buy' && (
+                <div
+                  data-testid="kalshi-modal-duplicate-warning"
+                  className="rounded-xl border border-rose-300 bg-rose-50 p-3 text-rose-950 flex items-start gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+                  <div className="text-[11px] font-bold">{draft.duplicateWarning}</div>
+                </div>
+              )}
+
+              {/* Hold-to-17:00 Settlement Default (Auto-TP OFF by default) */}
               {draft.action === 'buy' && (
-                <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3 flex flex-wrap items-center justify-between gap-2">
-                  <label className="inline-flex items-center gap-2 font-bold text-amber-950 cursor-pointer">
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 font-bold text-slate-900 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={enableAutoTp}
@@ -414,9 +432,9 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                       className="accent-amber-600"
                     />
                     <Target className="w-3.5 h-3.5 text-amber-700" />
-                    <span>ثبت خودکار حد سود استراحت‌کننده (Auto-TP GTC) پس از پر شدن خرید</span>
+                    <span>ثبت سفارش فروش معلق اختیاری (Auto-TP GTC)</span>
                   </label>
-                  {enableAutoTp && (
+                  {enableAutoTp ? (
                     <div className="inline-flex items-center gap-1.5" dir="ltr">
                       <span className="text-[11px] font-bold text-amber-900">TP ¢:</span>
                       <input
@@ -428,6 +446,10 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                         className="w-18 px-2 py-1 rounded border border-amber-400 bg-white font-mono font-extrabold text-xs text-center"
                       />
                     </div>
+                  ) : (
+                    <span className="rounded bg-emerald-600 text-white px-2 py-0.5 text-[10px] font-extrabold">
+                      ✓ نگهداری تا تسویه نقدی ۱۷:۰۰ نیویورک (صفر سفارش فروش معلق)
+                    </span>
                   )}
                 </div>
               )}

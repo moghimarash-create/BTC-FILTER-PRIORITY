@@ -127,6 +127,7 @@ export function recomputeKalshiEmpiricalView(
   const alignedItems: InternalTwinCalc[] = [];
   const adverseItems: InternalTwinCalc[] = [];
   const allProjCloses: number[] = [];
+  const allWeights: number[] = [];
 
   for (const tw of kalshi.twins || []) {
     const pClose =
@@ -135,6 +136,7 @@ export function recomputeKalshiEmpiricalView(
         : basePrice + tw.price_change;
     const pDelta = cleanMode === 'pct' ? pClose - basePrice : tw.price_change;
     allProjCloses.push(pClose);
+    allWeights.push(typeof tw.weight === 'number' && tw.weight >= 0 ? tw.weight : 1.0);
 
     if (tw.actual_dir === effDir) {
       alignedItems.push({
@@ -160,18 +162,22 @@ export function recomputeKalshiEmpiricalView(
   alignedItems.sort(sortByMagThenDate);
   adverseItems.sort(sortByMagThenDate);
 
-  const extractQuantileTarget = (
-    sortedItems: InternalTwinCalc[],
-    q: number,
-    moveIsDown: boolean
-  ): KalshiTargetLevel | null => {
+  const quantileMagFromSorted = (sortedItems: InternalTwinCalc[], q: number): number | null => {
     const mLen = sortedItems.length;
-    if (mLen === 0 || basePrice <= 0) return null;
+    if (mLen === 0) return null;
     const posF = q * (mLen - 1);
     const lo = Math.floor(posF);
     const hi = Math.ceil(posF);
     const frac = posF - lo;
-    const magQ = sortedItems[lo].mag + frac * (sortedItems[hi].mag - sortedItems[lo].mag);
+    return sortedItems[lo].mag + frac * (sortedItems[hi].mag - sortedItems[lo].mag);
+  };
+
+  const formatTargetFromMag = (
+    magQ: number | null,
+    refPool: InternalTwinCalc[],
+    moveIsDown: boolean
+  ): KalshiTargetLevel | null => {
+    if (magQ === null || refPool.length === 0 || basePrice <= 0) return null;
     const rawDelta = moveIsDown ? -magQ : magQ;
     const rawPrice = basePrice + rawDelta;
     const rawPct = basePrice > 0 ? (rawDelta / basePrice) * 100.0 : 0.0;
@@ -180,10 +186,10 @@ export function recomputeKalshiEmpiricalView(
     const tDelta = roundTo(rawDelta, priceDec);
     const tPct = roundTo(rawPct, 3);
 
-    let bestRef = sortedItems[0];
+    let bestRef = refPool[0];
     let bestDist = Math.abs(bestRef.proj_close - rawPrice);
-    for (let i = 1; i < mLen; i++) {
-      const cand = sortedItems[i];
+    for (let i = 1; i < refPool.length; i++) {
+      const cand = refPool[i];
       const dCand = Math.abs(cand.proj_close - rawPrice);
       if (
         dCand < bestDist - 1e-12 ||
@@ -212,12 +218,61 @@ export function recomputeKalshiEmpiricalView(
     };
   };
 
+  const extractQuantileTarget = (
+    sortedItems: InternalTwinCalc[],
+    q: number,
+    moveIsDown: boolean
+  ): KalshiTargetLevel | null => {
+    const magQ = quantileMagFromSorted(sortedItems, q);
+    return formatTargetFromMag(magQ, sortedItems, moveIsDown);
+  };
+
   const isDownSig = effDir === 'DOWN';
-  const tp1 = extractQuantileTarget(alignedItems, 0.25, isDownSig);
-  const tp2 = extractQuantileTarget(alignedItems, 0.5, isDownSig);
-  const tp3 = extractQuantileTarget(alignedItems, 0.75, isDownSig);
-  const minTwin = extractQuantileTarget(alignedItems, 0.0, isDownSig);
-  const bestTwin = extractQuantileTarget(alignedItems, 1.0, isDownSig);
+  const useWeightedConsensus =
+    Boolean(kalshi.equal_weight_consensus) && (kalshi.k_active_formulas ?? 1) > 1;
+  const winningSlots = kalshi.consensus_meta?.winning_slots || [];
+
+  let tp1: KalshiTargetLevel | null;
+  let tp2: KalshiTargetLevel | null;
+  let tp3: KalshiTargetLevel | null;
+  let minTwin: KalshiTargetLevel | null;
+  let bestTwin: KalshiTargetLevel | null;
+
+  if (useWeightedConsensus && winningSlots.length > 0) {
+    const perWinAligned: InternalTwinCalc[][] = [];
+    const winRefSet = new Map<string, InternalTwinCalc>();
+    for (const slot of winningSlots) {
+      const slotItems = alignedItems.filter((it) => (it.winning_slots || []).includes(slot));
+      slotItems.sort(sortByMagThenDate);
+      if (slotItems.length > 0) {
+        perWinAligned.push(slotItems);
+        for (const it of slotItems) {
+          winRefSet.set(it.date, it);
+        }
+      }
+    }
+    const winRefPool = Array.from(winRefSet.values()).sort(sortByMagThenDate);
+    const extractWinConsensusQ = (q: number): KalshiTargetLevel | null => {
+      if (perWinAligned.length === 0) return extractQuantileTarget(alignedItems, q, isDownSig);
+      const mags = perWinAligned
+        .map((arr) => quantileMagFromSorted(arr, q))
+        .filter((v): v is number => v !== null);
+      if (mags.length === 0) return null;
+      const avgMag = mags.reduce((acc, v) => acc + v, 0) / mags.length;
+      return formatTargetFromMag(avgMag, winRefPool, isDownSig);
+    };
+    tp1 = extractWinConsensusQ(0.25);
+    tp2 = extractWinConsensusQ(0.5);
+    tp3 = extractWinConsensusQ(0.75);
+    minTwin = extractWinConsensusQ(0.0);
+    bestTwin = extractWinConsensusQ(1.0);
+  } else {
+    tp1 = extractQuantileTarget(alignedItems, 0.25, isDownSig);
+    tp2 = extractQuantileTarget(alignedItems, 0.5, isDownSig);
+    tp3 = extractQuantileTarget(alignedItems, 0.75, isDownSig);
+    minTwin = extractQuantileTarget(alignedItems, 0.0, isDownSig);
+    bestTwin = extractQuantileTarget(alignedItems, 1.0, isDownSig);
+  }
 
   let adverseBound: KalshiAdverseBound | null = null;
   if (adverseItems.length > 0) {
@@ -240,6 +295,7 @@ export function recomputeKalshiEmpiricalView(
   }
 
   const kCenter = basePrice > 0 ? roundTo(Math.floor(basePrice / cleanStep + 0.5) * cleanStep, 4) : 0;
+  const totalWeightSum = allWeights.reduce((acc, w) => acc + w, 0);
 
   const evalStrike = (kRaw: number): KalshiStrikeRow => {
     const kVal = roundTo(kRaw, 4);
@@ -273,14 +329,30 @@ export function recomputeKalshiEmpiricalView(
 
     let abCnt = 0;
     let brCnt = 0;
-    for (const c of allProjCloses) {
-      if (c >= kVal) abCnt++;
-      if (c >= kVal && c < kUpper) brCnt++;
+    let abWeight = 0;
+    let brWeight = 0;
+    for (let i = 0; i < nTot; i++) {
+      const c = allProjCloses[i];
+      const w = allWeights[i];
+      if (c >= kVal) {
+        abCnt++;
+        abWeight += w;
+      }
+      if (c >= kVal && c < kUpper) {
+        brCnt++;
+        brWeight += w;
+      }
     }
     const blCnt = nTot - abCnt;
-    const pAb = roundTo((abCnt / nTot) * 100.0, 2);
+    const pAb =
+      useWeightedConsensus && totalWeightSum > 1e-12
+        ? roundTo((abWeight / totalWeightSum) * 100.0, 2)
+        : roundTo((abCnt / nTot) * 100.0, 2);
     const pBl = roundTo(100.0 - pAb, 2);
-    const pBr = roundTo((brCnt / nTot) * 100.0, 2);
+    const pBr =
+      useWeightedConsensus && totalWeightSum > 1e-12
+        ? roundTo((brWeight / totalWeightSum) * 100.0, 2)
+        : roundTo((brCnt / nTot) * 100.0, 2);
 
     const tags: string[] = [];
     if (Math.abs(kVal - kCenter) < 1e-6) tags.push('P0');

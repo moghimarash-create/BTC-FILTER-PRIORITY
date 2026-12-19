@@ -230,6 +230,40 @@ export interface KalshiTwinPoint {
   return_pct: number;
   projected_close_pct: number;
   projected_close_dollar: number;
+  weight?: number;
+  matched_formulas?: string[];
+  formula_slots?: string[];
+  winning_slots?: string[];
+}
+
+export interface KalshiConsensusFormulaStat {
+  slot_type: string;
+  short_label: string;
+  predicted_dir: 'UP' | 'DOWN';
+  aligned_with_consensus: boolean;
+  confidence_pct: number;
+  up_count: number;
+  down_count: number;
+  final_count: number;
+  weight_share_pct: number;
+}
+
+export interface KalshiConsensusMeta {
+  k_active: number;
+  agree_count: number;
+  total_evaluated: number;
+  up_votes: number;
+  down_votes: number;
+  consensus_dir: 'UP' | 'DOWN';
+  consensus_prob_pct: number;
+  equal_weight_up_prob_pct: number;
+  equal_weight_down_prob_pct: number;
+  is_unanimous: boolean;
+  is_full_3of3: boolean;
+  vote_rule: string;
+  badge_text: string;
+  winning_slots: string[];
+  per_formula: KalshiConsensusFormulaStat[];
 }
 
 export interface KalshiTargetsPayload {
@@ -255,6 +289,9 @@ export interface KalshiTargetsPayload {
   down_twins: number;
   aligned_count: number;
   adverse_count: number;
+  equal_weight_consensus?: boolean;
+  k_active_formulas?: number;
+  consensus_meta?: KalshiConsensusMeta | null;
   k_center: number;
   tp1: KalshiTargetLevel | null;
   tp2: KalshiTargetLevel | null;
@@ -403,6 +440,49 @@ export interface FormulaConsensusItem {
   max_twin_date?: string | null;
 }
 
+export interface ConsensusTierStats {
+  k?: number;
+  label?: string;
+  days: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  share_pct?: number;
+  pending_days?: number;
+  pnl_usd: number;
+}
+
+export interface ConsensusWindowScorecard {
+  window: string;
+  window_code: string;
+  window_label: string;
+  timeframe: TimeframeMode;
+  k_active: number;
+  strict_walk_forward: boolean;
+  start_date: string | null;
+  end_date: string | null;
+  settled_days: number;
+  settled_wins: number;
+  settled_losses: number;
+  dropped_days: number;
+  coverage_pct: number;
+  overall_win_rate_pct: number;
+  total_pnl_usd: number;
+  full_3of3: ConsensusTierStats;
+  majority_2of3: ConsensusTierStats;
+  unanimous_kofk: ConsensusTierStats;
+  split_majority: ConsensusTierStats;
+}
+
+export interface ConsensusBreakdownSummary {
+  k_active: number;
+  use_consensus: boolean;
+  full_3of3: ConsensusTierStats;
+  majority_2of3: ConsensusTierStats;
+  unanimous_kofk: ConsensusTierStats;
+  split_majority: ConsensusTierStats;
+}
+
 export interface FormulaConsensusPayload {
   ok?: boolean;
   profile_id?: string;
@@ -411,14 +491,20 @@ export interface FormulaConsensusPayload {
   target_date: string;
   strict_walk_forward: boolean;
   consensus_dir: 'UP' | 'DOWN';
+  consensus_prob_pct?: number;
   agree_count: number;
   total_evaluated: number;
   up_votes: number;
   down_votes: number;
   is_unanimous: boolean;
+  is_full_3of3?: boolean;
+  vote_rule?: string;
   has_discovery: boolean;
   badge_text: string;
   formulas: FormulaConsensusItem[];
+  window?: string;
+  scorecard?: ConsensusWindowScorecard | null;
+  windows_scorecards?: Record<string, ConsensusWindowScorecard>;
 }
 
 export interface AutoStepTrace {
@@ -449,6 +535,7 @@ export interface AutoRunResponse {
   max_cap?: number | null;
   order_mode?: string;
   method_badge: string;
+  use_consensus?: boolean;
   target_row: RowSummary;
   predicted_dir: 'UP' | 'DOWN';
   tie_broken_by?: string | null;
@@ -492,6 +579,10 @@ export interface WeeklyDayItem {
   up_count: number;
   down_count: number;
   confidence_pct: number;
+  consensus_agree_count?: number;
+  consensus_total_evaluated?: number;
+  consensus_is_unanimous?: boolean;
+  consensus_badge?: string;
   applied_steps: number;
   skipped_steps: number;
   applied_preview: string;
@@ -552,6 +643,7 @@ export interface WeeklyScheduleResponse {
   query_ms: number;
   window: string;
   order_mode?: string;
+  use_consensus?: boolean;
   scaling_mode?: KalshiScalingMode;
   min_samples: number;
   coverage_pct: number;
@@ -559,6 +651,8 @@ export interface WeeklyScheduleResponse {
   start_date?: string;
   last_settled_date?: string;
   summary: {
+    use_consensus?: boolean;
+    k_active_formulas?: number;
     settled_days: number;
     settled_wins: number;
     settled_losses: number;
@@ -598,6 +692,7 @@ export interface WeeklyScheduleResponse {
     win_day_tp2_hit_pct?: number;
     win_day_tp3_hit_pct?: number;
     target_hit_rates?: TargetHitRatesSummary;
+    consensus_breakdown?: ConsensusBreakdownSummary;
   };
   monthly_breakdown?: MonthlyBreakdownItem[];
   weeks: WeekBlock[];
@@ -773,6 +868,7 @@ export interface KalshiPaperTrade {
   client_order_id: string;
   mode: 'dry_run';
   ticker: string;
+  event_ticker?: string;
   side: 'YES' | 'NO';
   action: 'buy' | 'sell';
   count: number;
@@ -782,6 +878,7 @@ export interface KalshiPaperTrade {
   total_cost_usd: number;
   max_payout_usd: number;
   auto_tp_cents: number | null;
+  hold_to_settlement?: boolean;
   time_in_force: string;
   status: 'open' | 'resting' | 'settled' | 'canceled' | string;
   outcome: 'WIN' | 'LOSS' | 'PENDING' | string;
@@ -851,6 +948,7 @@ export interface KalshiLiveMarketRow {
   floor_strike: number | null;
   cap_strike: number | null;
   sort_strike: number;
+  nominal_strike?: number;
   strike_display: string;
   settlement_date: string | null;
   settlement_time_et: string | null;
@@ -895,6 +993,82 @@ export interface KalshiEventSummary {
   hours_to_settlement?: number | null;
 }
 
+export interface KalshiDuplicateEventItem {
+  source: string;
+  order_id: string;
+  ticker: string;
+  event_ticker: string;
+  side: 'YES' | 'NO' | string;
+  count: number;
+  price_cents?: number | null;
+  status: string;
+}
+
+export interface KalshiDuplicateEventGuard {
+  has_existing_position: boolean;
+  event_ticker: string;
+  mode: KalshiExecutionMode;
+  existing_count: number;
+  existing_items: KalshiDuplicateEventItem[];
+  warning_message: string | null;
+}
+
+export interface KalshiAtmRecommendation {
+  available: boolean;
+  strategy: string;
+  strategy_label: string;
+  reason: string | null;
+  side: 'YES' | 'NO';
+  predicted_dir: 'UP' | 'DOWN';
+  base_price: number;
+  max_buy_price_cents: number;
+  ticker?: string;
+  event_ticker?: string;
+  strike_type?: string;
+  strike_display?: string;
+  floor_strike?: number | null;
+  cap_strike?: number | null;
+  nominal_strike?: number;
+  distance_from_p0?: number;
+  offset_from_p0?: number;
+  price_cents?: number;
+  fair_cents?: number;
+  fair_prob?: number;
+  gross_edge_cents?: number;
+  net_edge_cents?: number;
+  quarter_kelly_pct?: number;
+  spread_cents?: number;
+  auto_tp_cents: number | null;
+  auto_tp_enabled: boolean;
+  hold_to_settlement: boolean;
+  sizing_tier: 'full_100pct' | 'majority_50pct' | string;
+  sizing_tier_label: string;
+  budget_multiplier: number;
+  tier_budget_usd: number;
+  contracts?: number;
+  fee_dollars?: number;
+  total_cost_usd?: number;
+  max_payout_usd?: number;
+  max_profit_usd?: number;
+  contracts_100pct?: number;
+  cost_100pct_usd?: number;
+  fee_100pct_usd?: number;
+  contracts_50pct?: number;
+  cost_50pct_usd?: number;
+  fee_50pct_usd?: number;
+  win_twins?: number;
+  total_twins?: number;
+  source_mode: string;
+  consensus_agree_count: number;
+  consensus_total_evaluated: number;
+  is_unanimous: boolean;
+  is_full_3of3: boolean;
+  lock_3of3_default: boolean;
+  locked_by_3of3: boolean;
+  lock_3of3_reason: string | null;
+  duplicate_event_guard?: KalshiDuplicateEventGuard | null;
+}
+
 export interface KalshiBarbellLeg {
   role: 'safe_anchor' | 'sniper' | string;
   role_label: string;
@@ -908,7 +1082,9 @@ export interface KalshiBarbellLeg {
   side: 'YES' | 'NO';
   price_cents: number;
   fair_cents: number;
-  auto_tp_cents: number;
+  auto_tp_cents: number | null;
+  suggested_auto_tp_cents?: number | null;
+  auto_tp_enabled?: boolean;
   contracts: number;
   fee_dollars: number;
   total_cost_usd: number;
@@ -936,6 +1112,7 @@ export interface KalshiLiveMarketsResponse {
   ok: boolean;
   profile_id: string;
   timeframe?: TimeframeMode;
+  source_mode?: string;
   target_date: string;
   daily_series: string;
   weekly_series: string;
@@ -966,6 +1143,8 @@ export interface KalshiLiveMarketsResponse {
   scaling_mode: KalshiScalingMode;
   base_price: number;
   base_price_source?: KalshiBasePriceSource;
+  consensus_meta?: KalshiConsensusMeta | null;
+  duplicate_event_guard?: KalshiDuplicateEventGuard | null;
   updated_kalshi_targets?: KalshiTargetsPayload | null;
   total_twins: number;
   up_twins: number;
@@ -979,6 +1158,7 @@ export interface KalshiLiveMarketsResponse {
     remaining_daily_exposure_usd: number;
   };
   markets: KalshiLiveMarketRow[];
+  atm_recommendation?: KalshiAtmRecommendation | null;
   barbell_recommendation: KalshiBarbellRecommendation;
   fetched_at: string;
 }
