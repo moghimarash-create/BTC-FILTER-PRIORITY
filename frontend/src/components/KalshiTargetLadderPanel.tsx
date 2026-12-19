@@ -320,7 +320,8 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
             res.market_board_status === 'open_selected' ||
             res.market_board_status === 'settled_matched' ||
             res.market_board_status === 'settled_selected' ||
-            res.market_board_status === 'horizon_mismatch_use_weekly'
+            res.market_board_status === 'horizon_mismatch_use_weekly' ||
+            res.market_board_status === 'intraday_hourly_filtered'
           ) {
             setBoardTab('live_board');
           } else {
@@ -428,7 +429,8 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     if (showAllLiveStrikes || mkts.length <= 16) return mkts;
     const p0 = view?.base_price || liveBoard?.implied_spot_price || 0;
     const tp3Price = view?.tp3?.price || p0;
-    const bandRadius = Math.max(85, Math.abs(tp3Price - p0) * 1.45);
+    const minBand = p0 >= 10000 ? 1500 : 85;
+    const bandRadius = Math.max(minBand, Math.abs(tp3Price - p0) * 1.45);
     const filtered = mkts.filter((m) => {
       if (m.tags.length > 0) return true;
       if (
@@ -883,8 +885,8 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     );
   };
 
-  const dailySeriesLabel = liveBoard?.daily_series || 'KXGOLDD';
-  const weeklySeriesLabel = liveBoard?.weekly_series || 'KXGOLDW';
+  const dailySeriesLabel = liveBoard?.daily_series || 'KXBTCD';
+  const weeklySeriesLabel = liveBoard?.weekly_series || 'KXBTCD';
   const bbRec = liveBoard?.barbell_recommendation;
   const openPaperCount = portfolio?.paper_summary?.open_trades_count ?? 0;
   const openLivePositionsCount = portfolio?.positions?.length ?? 0;
@@ -1510,7 +1512,9 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                     <Radio className="h-3.5 w-3.5" />
                     <span>
                       {isWeekly
-                        ? `تابلوی زنده هفتگی کالشی (${weeklySeriesLabel} تسویه جمعه ۱۷:۰۰)`
+                        ? `تابلوی زنده هفتگی کالشی (${weeklySeriesLabel} · قفل تسویه ۱۷:۰۰ نیویورک)`
+                        : dailySeriesLabel === weeklySeriesLabel
+                        ? `تابلوی زنده کالشی (${dailySeriesLabel} · قفل تسویه ۱۷:۰۰ نیویورک)`
                         : `تابلوی زنده کالشی (${dailySeriesLabel} روزانه ۱۷:۰۰ | ${weeklySeriesLabel} هفتگی)`}
                     </span>
                     {liveBoard?.markets && liveBoard.markets.length > 0 && (
@@ -1534,15 +1538,15 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                     }`}
                   >
                     <Calculator className="h-3.5 w-3.5" />
-                    <span>نردبان شبیه‌ساز اکسل ($5/$10/$25)</span>
+                    <span>نردبان شبیه‌ساز اکسل ($250/$500/$1,000)</span>
                   </button>
                 </div>
 
-                {/* Quick 1-Click Open Kalshi Event Switcher Pills */}
+                {/* Quick 1-Click Open Kalshi Event Switcher Pills (Strictly 17:00 ET Filtered) */}
                 {liveBoard?.open_events && liveBoard.open_events.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                     <span className="text-slate-500 font-bold">
-                      {isWeekly ? 'رویدادهای باز هفتگی کالشی:' : 'رویدادهای باز امروز کالشی:'}
+                      {isWeekly ? 'رویدادهای باز ۱۷:۰۰ هفتگی کالشی:' : 'رویدادهای باز ۱۷:۰۰ کالشی:'}
                     </span>
                     {liveBoard.open_events.map((ev) => {
                       const isCurrent =
@@ -1601,13 +1605,15 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
               {/* TAB 1: LIVE KALSHI MARKET BOARD + BARBELL 70/30 EXECUTION CARD */}
               {boardTab === 'live_board' && (
                 <div data-testid="kalshi-live-board-view" className="space-y-3">
-                  {/* Event Status / Horizon Protection Banner */}
+                  {/* Event Status / 17:00 ET Lock / Horizon Protection Banner */}
                   {liveBoard?.market_board_message && (
                     <div
                       data-testid="kalshi-board-status-banner"
                       className={`rounded-xl border px-3 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
                         liveBoard.market_board_status === 'horizon_mismatch_use_weekly'
                           ? 'bg-indigo-50/95 border-indigo-300 text-indigo-950'
+                          : liveBoard.market_board_status === 'intraday_hourly_filtered'
+                          ? 'bg-rose-50/90 border-rose-300 text-rose-950'
                           : liveBoard.active_event?.is_open
                           ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
                           : 'bg-amber-50/80 border-amber-200 text-amber-950'
@@ -1615,6 +1621,22 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                     >
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-bold">{liveBoard.market_board_message}</span>
+                        <span className="inline-flex items-center gap-1 rounded bg-slate-900 text-amber-300 px-2 py-0.5 font-mono text-[10px] font-extrabold ltr-num">
+                          <span>17:00 ET Lock</span>
+                          {(liveBoard.filtered_intraday_events_count ?? 0) > 0 && (
+                            <span className="text-emerald-300">
+                              ({liveBoard.filtered_intraday_events_count} ساعتی فیلتر شد)
+                            </span>
+                          )}
+                        </span>
+                        {liveBoard.weekly_anchor_note && (
+                          <span
+                            data-testid="kalshi-weekly-anchor-badge"
+                            className="inline-flex items-center gap-1 rounded bg-indigo-100 border border-indigo-300 px-2 py-0.5 text-[10px] font-extrabold text-indigo-900"
+                          >
+                            اتصال هوشمند هفتگی ۱۷:۰۰
+                          </span>
+                        )}
                         {liveBoard.active_event && (
                           <a
                             href={liveBoard.active_event.kalshi_url}

@@ -71,16 +71,16 @@ export const HeaderBar: React.FC<Props> = ({
     }`;
 
   const chainSteps = activeChain?.steps?.filter((s) => s.enabled) || [];
-  const dailySettled = audit?.settled_rows ?? 3862;
-  const dailyPending = audit?.pending_rows ?? 52;
-  const weeklyTotal = audit?.weekly_rows ?? 790;
-  const weeklyPending = audit?.weekly_pending_rows ?? 11;
-  const dailySeries = activeProfile?.kalshi_daily_series || 'KXGOLDD';
-  const weeklySeries = activeProfile?.kalshi_weekly_series || 'KXGOLDW';
+  const dailySettled = audit?.settled_rows ?? 5116;
+  const dailyPending = audit?.pending_rows ?? 292;
+  const weeklyTotal = audit?.weekly_rows ?? 773;
+  const weeklyPending = audit?.weekly_pending_rows ?? 42;
+  const dailySeries = activeProfile?.kalshi_daily_series || 'KXBTCD';
+  const weeklySeries = activeProfile?.kalshi_weekly_series || 'KXBTCD';
 
   return (
     <header className="border-b border-slate-200 bg-white shadow-2xs">
-      {/* Top-Level Prominent Dual Timeframe Switcher Bar (DAILY 3,914 Rows <-> KXGOLDD | WEEKLY 790 Rows Raw-Sum <-> KXGOLDW) */}
+      {/* Top-Level Prominent Dual Timeframe Switcher Bar (DAILY 5,408 Rows <-> KXBTCD 17:00 ET | WEEKLY 773 Rows Raw-Sum <-> KXBTCD 17:00 ET) */}
       <div className="bg-slate-900 text-slate-100 border-b border-slate-800">
         <div className="max-w-[1640px] mx-auto px-4 py-1.5 flex flex-wrap items-center justify-between gap-2">
           <div

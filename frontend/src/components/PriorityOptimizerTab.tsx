@@ -195,7 +195,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
         storageKey="tab4_optimizer_params"
         title={
           isWeekly
-            ? '۱. پارامترها و تنظیمات موتور کشف چندبازه هفتگی روی ۷۹۰ هفته جمع خام (13W / 26W / 52W / 104W ↔ KXGOLDW)'
+            ? '۱. پارامترها و تنظیمات موتور کشف چندبازه هفتگی روی ۷۷۳ هفته جمع خام (13W / 26W / 52W / 104W ↔ KXBTCD 17:00 ET)'
             : '۱. پارامترها و تنظیمات موتور کشف بهترین ستون‌های اولویت‌دار از ۹۴ ستون شیت (پوشش ۱۰۰٪ روزها)'
         }
         icon={<SlidersHorizontal className="h-4 w-4 text-amber-600" />}

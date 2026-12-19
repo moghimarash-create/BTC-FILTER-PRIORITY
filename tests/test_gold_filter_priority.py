@@ -1519,10 +1519,10 @@ def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    Verify both Kalshi fixes on BTC profile:
-      1. Daily mode blocks multi-day KXBTC mid-week (`horizon_mismatch_use_weekly`), allows KXBTC only in final 24h Friday window,
-         and auto-anchors stale-sheet daily P0 (2+ trading days stale) to live `implied_spot_price`.
-      2. Weekly mode connects directly to KXBTC and anchors current active week P0 to `Week_Open_Price` (47568.4), never mid-week spot.
+    Verify both Kalshi fixes on BTC profile (`KXBTCD` Above/Below series):
+      1. Daily mode blocks multi-day Friday `KXBTCD` mid-week (`horizon_mismatch_use_weekly`), allows Friday `KXBTCD`
+         only in final 24h Friday window, and auto-anchors stale-sheet daily P0 (2+ trading days stale) to live `implied_spot_price`.
+      2. Weekly mode connects directly to `KXBTCD` (`17:00 ET`) and anchors current active week P0 to `Week_Open_Price` (47568.4), never mid-week spot.
     """
     import datetime as dt
     from backend.kalshi_client import KalshiTradingManager
@@ -1547,92 +1547,95 @@ def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
             {
                 "ticker": f"{ev_ticker}-T52499.99",
                 "event_ticker": ev_ticker,
-                "status": "open",
+                "status": "active",
                 "strike_type": "greater",
                 "floor_strike": 52499.99,
                 "close_time": close_iso,
+                "expected_expiration_time": "2026-12-18T22:05:00Z" if "1817" in ev_ticker else "2026-12-20T22:05:00Z",
                 "yes_bid_dollars": "0.4200",
                 "yes_ask_dollars": "0.4600",
                 "no_bid_dollars": "0.5400",
                 "no_ask_dollars": "0.5800",
                 "volume_fp": "410.00",
-                "title": "Bitcoin above 52499.99 at 5pm EST?",
+                "title": "BTC price on date at 5pm EST?",
             },
             {
                 "ticker": f"{ev_ticker}-T51999.99",
                 "event_ticker": ev_ticker,
-                "status": "open",
+                "status": "active",
                 "strike_type": "greater",
                 "floor_strike": 51999.99,
                 "close_time": close_iso,
+                "expected_expiration_time": "2026-12-18T22:05:00Z" if "1817" in ev_ticker else "2026-12-20T22:05:00Z",
                 "yes_bid_dollars": "0.5200",
                 "yes_ask_dollars": "0.5600",
                 "no_bid_dollars": "0.4400",
                 "no_ask_dollars": "0.4800",
                 "volume_fp": "520.00",
-                "title": "Bitcoin above 51999.99 at 5pm EST?",
+                "title": "BTC price on date at 5pm EST?",
             },
             {
                 "ticker": f"{ev_ticker}-T46999.99",
                 "event_ticker": ev_ticker,
-                "status": "open",
+                "status": "active",
                 "strike_type": "greater",
                 "floor_strike": 46999.99,
                 "close_time": close_iso,
+                "expected_expiration_time": "2026-12-18T22:05:00Z" if "1817" in ev_ticker else "2026-12-20T22:05:00Z",
                 "yes_bid_dollars": "0.9400",
                 "yes_ask_dollars": "0.9600",
                 "no_bid_dollars": "0.0400",
                 "no_ask_dollars": "0.0600",
                 "volume_fp": "200.00",
-                "title": "Bitcoin above 46999.99 at 5pm EST?",
+                "title": "BTC price on date at 5pm EST?",
             },
         ]
 
-    mkts_18 = _mk_weekly_mkts("KXBTC-26DEC1817", "2026-12-18T22:00:00Z")
-    mkts_20 = _mk_weekly_mkts("KXBTC-26DEC2017", "2026-12-20T22:00:00Z")
+    mkts_18 = _mk_weekly_mkts("KXBTCD-26DEC1817", "2026-12-18T22:00:00Z")
+    mkts_20 = _mk_weekly_mkts("KXBTCD-26DEC2017", "2026-12-20T22:00:00Z")
 
     def _mock_public_get(cache_key: str, endpoint_path: str, params=None, force_refresh: bool = False):
         if endpoint_path == "/markets":
             st = (params or {}).get("series_ticker")
-            if st == "KXBTC":
+            if st == "KXBTCD":
                 return {"markets": mkts_18 + mkts_20}
             return {"markets": []}
         if endpoint_path == "/events":
             st = (params or {}).get("series_ticker")
-            if st == "KXBTC":
+            if st == "KXBTCD":
                 return {
                     "events": [
                         {
-                            "event_ticker": "KXBTC-26DEC1817",
-                            "series_ticker": "KXBTC",
-                            "title": "Bitcoin weekly price on Dec 18, 2026 at 5pm EST?",
+                            "event_ticker": "KXBTCD-26DEC1817",
+                            "series_ticker": "KXBTCD",
+                            "title": "BTC price on Dec 18, 2026 at 5pm EST?",
                             "strike_date": "2026-12-18T22:00:00Z",
                         },
                         {
-                            "event_ticker": "KXBTC-26DEC2017",
-                            "series_ticker": "KXBTC",
-                            "title": "Bitcoin weekly price on Dec 20, 2026 at 5pm EST?",
+                            "event_ticker": "KXBTCD-26DEC2017",
+                            "series_ticker": "KXBTCD",
+                            "title": "BTC price on Dec 20, 2026 at 5pm EST?",
                             "strike_date": "2026-12-20T22:00:00Z",
                         },
                     ]
                 }
             return {"events": []}
-        if endpoint_path == "/events/KXBTC-26DEC1817":
+        if endpoint_path == "/events/KXBTCD-26DEC1817":
             return {
                 "event": {
-                    "event_ticker": "KXBTC-26DEC1817",
-                    "series_ticker": "KXBTC",
-                    "title": "Bitcoin weekly price on Dec 18, 2026 at 5pm EST?",
+                    "event_ticker": "KXBTCD-26DEC1817",
+                    "series_ticker": "KXBTCD",
+                    "title": "BTC price on Dec 18, 2026 at 5pm EST?",
                     "strike_date": "2026-12-18T22:00:00Z",
                 },
                 "markets": mkts_18,
             }
-        if endpoint_path == "/events/KXBTC-26DEC2017":
+        if endpoint_path == "/events/KXBTCD-26DEC2017":
             return {
                 "event": {
-                    "event_ticker": "KXBTC-26DEC2017",
-                    "series_ticker": "KXBTC",
-                    "title": "Bitcoin weekly price on Dec 20, 2026 at 5pm EST?",
+                    "event_ticker": "KXBTCD-26DEC2017",
+                    "series_ticker": "KXBTCD",
+                    "title": "BTC price on Dec 20, 2026 at 5pm EST?",
                     "strike_date": "2026-12-20T22:00:00Z",
                 },
                 "markets": mkts_20,
@@ -1642,24 +1645,26 @@ def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
     monkeypatch.setattr(km, "_cached_public_get", _mock_public_get)
 
     with TestClient(app) as c:
-        # Case A: Mid-week DAILY mode explicitly selecting multi-day KXBTC-26DEC1817 on Thursday target 2026-12-17 -> MUST BLOCK!
+        # Case A: Mid-week DAILY mode explicitly selecting multi-day KXBTCD-26DEC1817 on Thursday target 2026-12-17 -> MUST BLOCK!
         res_block = c.get(
             "/api/kalshi/markets",
             params={
                 "timeframe": "daily",
                 "target_date": "2026-12-17",
-                "event_ticker": "KXBTC-26DEC1817",
+                "event_ticker": "KXBTCD-26DEC1817",
                 "force_refresh": True,
             },
         )
         assert res_block.status_code == 200
         assert b"NaN" not in res_block.content
         b_block = res_block.json()
+        assert b_block["daily_series"] == "KXBTCD"
+        assert b_block["weekly_series"] == "KXBTCD"
         assert b_block["market_board_status"] == "horizon_mismatch_use_weekly"
         assert b_block["suggest_switch_timeframe"] == "weekly"
         assert b_block["markets"] == []
 
-        # Case B: WEEKLY mode on active PENDING week 2026-12-20 -> connects directly to KXBTC AND keeps Week_Open_Price (47568.4)!
+        # Case B: WEEKLY mode on active PENDING week 2026-12-20 -> connects directly to KXBTCD-26DEC2017 AND keeps Week_Open_Price (47568.4)!
         res_weekly = c.get(
             "/api/kalshi/markets",
             params={
@@ -1673,14 +1678,15 @@ def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
         b_weekly = res_weekly.json()
         assert b_weekly["timeframe"] == "weekly"
         assert b_weekly["market_board_status"] == "open_matched"
-        assert b_weekly["active_event"]["event_ticker"] == "KXBTC-26DEC2017"
+        assert b_weekly["active_event"]["event_ticker"] == "KXBTCD-26DEC2017"
+        assert b_weekly["weekly_anchor_note"] is None
         assert b_weekly["reanchored_to_implied_spot"] is False
         assert b_weekly["base_price_source"] == "week_open"
         assert b_weekly["base_price"] == pytest.approx(47568.4, abs=1e-2)
         assert len(b_weekly["markets"]) == 3
 
         # Case C: Final-24h Friday DAILY mode on 2026-12-18 (where sheet's last settled daily row is 2026-12-13, 5 trading days stale >= 2!)
-        # Must allow KXBTC-26DEC1817 in final-24h window AND auto-anchor stale P0 to live implied_spot_price (~52080)!
+        # Must allow KXBTCD-26DEC1817 in final-24h window AND auto-anchor stale P0 to live implied_spot_price (~52080)!
         orig_gate = KalshiTradingManager.is_weekly_contract_allowed_in_daily_mode
         monkeypatch.setattr(
             KalshiTradingManager,
@@ -1699,7 +1705,7 @@ def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
         assert b"NaN" not in res_fri_daily.content
         b_fri = res_fri_daily.json()
         assert b_fri["market_board_status"] == "open_matched"
-        assert b_fri["active_event"]["event_ticker"] == "KXBTC-26DEC1817"
+        assert b_fri["active_event"]["event_ticker"] == "KXBTCD-26DEC1817"
         assert b_fri["reanchored_to_implied_spot"] is True
         assert b_fri["base_price_source"] == "kalshi_implied_spot"
         assert b_fri["base_price"] == pytest.approx(b_fri["implied_spot_price"], abs=1e-2)
@@ -2237,5 +2243,161 @@ def test_phase3_btc_pct_lock_250_500_strike_steps_and_sheet4_projected_close(cli
         assert isinstance(first_proj_close.value, (int, float)) and first_proj_close.value > 20000.0
         assert first_proj_close.value == pytest.approx(first_proj_pct.value, abs=1e-2)
         assert first_proj_close.number_format == "#,##0.00"
+
+
+def test_phase4_kxbtcd_1700_et_filter_hourly_rejection_and_weekly_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Phase 4 Verification:
+      1. Default profile migrates both daily and weekly Kalshi series to `KXBTCD`.
+      2. `is_1700_et_settlement_event` accepts ONLY `17` hour suffix / `17:00 ET` (`17:05 ET` BRTI print) and rejects
+         all intraday hourly contracts (`00..16, 18..23`).
+      3. Daily `/api/kalshi/markets` locks strictly onto `KXBTCD-YYMMMDD17`, strips hourly events from `open_events`,
+         rejects explicit `event_ticker=KXBTCD-26DEC1914` (`intraday_hourly_filtered`), blocks >28h multi-day Friday
+         `KXBTCD-26DEC2517` (`horizon_mismatch_use_weekly`), and auto-anchors stale daily P0 to `implied_spot_price`.
+      4. Weekly `/api/kalshi/markets` falls back to same-week open Friday `17:00 ET` contract with `weekly_anchor_note`
+         when Sunday `Target_Week_End_Date` `17:00 ET` is not listed yet, while locking `$P_0 = Week_Open_Price$`.
+    """
+    from backend.kalshi_client import (
+        build_1700_et_event_ticker,
+        extract_event_hour_suffix,
+        is_1700_et_settlement_event,
+    )
+
+    # 1. Unit checks on 17:00 ET helpers (EST 22:00Z, BRTI +5m 22:05Z, EDT 21:00Z, and hourly rejections)
+    assert extract_event_hour_suffix("KXBTCD-26DEC1917") == "17"
+    assert extract_event_hour_suffix("KXBTCD-26DEC1900-T46749.99") == "00"
+    assert extract_event_hour_suffix("KXBTCD-26DEC1914") == "14"
+    assert build_1700_et_event_ticker("KXBTCD", "2026-12-19") == "KXBTCD-26DEC1917"
+
+    assert is_1700_et_settlement_event({"strike_date": "2026-12-19T22:00:00Z"}, "KXBTCD-26DEC1917") is True
+    assert is_1700_et_settlement_event(
+        {"close_time": "2026-12-19T22:00:00Z", "expected_expiration_time": "2026-12-19T22:05:00Z"},
+        "KXBTCD-26DEC1917-T46749.99",
+    ) is True
+    assert is_1700_et_settlement_event({"strike_date": "2026-07-15T21:00:00Z"}, "KXBTCD-26JUL1517") is True
+    assert is_1700_et_settlement_event({"strike_date": "2026-12-19T05:00:00Z"}, "KXBTCD-26DEC1900") is False
+    assert is_1700_et_settlement_event({"strike_date": "2026-12-19T19:00:00Z"}, "KXBTCD-26DEC1914") is False
+    assert is_1700_et_settlement_event({"strike_date": "2026-12-20T04:00:00Z"}, "KXBTCD-26DEC1923") is False
+
+    # 2. Integration test with mixed intraday hourly + daily 17:00 ET + multi-day Friday 17:00 ET KXBTCD contracts
+    app = create_app(data_dir=tmp_path / "phase4_kxbtcd")
+    km = app.state.kalshi_manager
+
+    def _mk_mkt(ev_tkr: str, strike_floor: float, yb: str, ya: str, nb: str, na: str, close_z: str, exp_z: str):
+        return {
+            "ticker": f"{ev_tkr}-T{strike_floor:.2f}",
+            "event_ticker": ev_tkr,
+            "status": "active",
+            "strike_type": "greater",
+            "floor_strike": strike_floor,
+            "subtitle": f"${int(round(strike_floor + 0.01)):,} or above",
+            "close_time": close_z,
+            "expected_expiration_time": exp_z,
+            "yes_bid_dollars": yb,
+            "yes_ask_dollars": ya,
+            "no_bid_dollars": nb,
+            "no_ask_dollars": na,
+            "volume_fp": "650.00",
+            "title": "BTC price at settlement?",
+        }
+
+    hourly_00 = [_mk_mkt("KXBTCD-26DEC1900", 46749.99, "0.5000", "0.5200", "0.4800", "0.5000", "2026-12-19T05:00:00Z", "2026-12-19T05:05:00Z")]
+    hourly_14 = [_mk_mkt("KXBTCD-26DEC1914", 46749.99, "0.5000", "0.5200", "0.4800", "0.5000", "2026-12-19T19:00:00Z", "2026-12-19T19:05:00Z")]
+    daily_1917 = [
+        _mk_mkt("KXBTCD-26DEC1917", 46749.99, "0.5600", "0.5700", "0.4300", "0.4400", "2026-12-19T22:00:00Z", "2026-12-19T22:05:00Z"),
+        _mk_mkt("KXBTCD-26DEC1917", 46999.99, "0.4300", "0.4400", "0.5600", "0.5700", "2026-12-19T22:00:00Z", "2026-12-19T22:05:00Z"),
+        _mk_mkt("KXBTCD-26DEC1917", 47249.99, "0.3100", "0.3200", "0.6800", "0.6900", "2026-12-19T22:00:00Z", "2026-12-19T22:05:00Z"),
+    ]
+    friday_1817 = [
+        _mk_mkt("KXBTCD-26DEC1817", 46749.99, "0.5800", "0.6000", "0.4000", "0.4200", "2026-12-18T22:00:00Z", "2026-12-18T22:05:00Z"),
+        _mk_mkt("KXBTCD-26DEC1817", 47249.99, "0.3800", "0.4000", "0.6000", "0.6200", "2026-12-18T22:00:00Z", "2026-12-18T22:05:00Z"),
+    ]
+    friday_2517 = [
+        _mk_mkt("KXBTCD-26DEC2517", 46749.99, "0.5500", "0.5700", "0.4300", "0.4500", "2027-12-24T22:00:00Z", "2027-12-24T22:05:00Z"),
+        _mk_mkt("KXBTCD-26DEC2517", 47249.99, "0.4200", "0.4400", "0.5600", "0.5800", "2027-12-24T22:00:00Z", "2027-12-24T22:05:00Z"),
+    ]
+
+    def _mock_kalshi(cache_key: str, endpoint_path: str, params=None, force_refresh: bool = False):
+        if endpoint_path == "/markets":
+            if (params or {}).get("series_ticker") == "KXBTCD":
+                return {"markets": hourly_00 + hourly_14 + daily_1917 + friday_1817 + friday_2517}
+            return {"markets": []}
+        if endpoint_path == "/events":
+            if (params or {}).get("series_ticker") == "KXBTCD":
+                return {
+                    "events": [
+                        {"event_ticker": "KXBTCD-26DEC1900", "series_ticker": "KXBTCD", "title": "BTC at 12am EST?", "strike_date": "2026-12-19T05:00:00Z"},
+                        {"event_ticker": "KXBTCD-26DEC1914", "series_ticker": "KXBTCD", "title": "BTC at 2pm EST?", "strike_date": "2026-12-19T19:00:00Z"},
+                        {"event_ticker": "KXBTCD-26DEC1817", "series_ticker": "KXBTCD", "title": "BTC on Dec 18 at 5pm EST?", "strike_date": "2026-12-18T22:00:00Z"},
+                        {"event_ticker": "KXBTCD-26DEC1917", "series_ticker": "KXBTCD", "title": "BTC on Dec 19 at 5pm EST?", "strike_date": "2026-12-19T22:00:00Z"},
+                        {"event_ticker": "KXBTCD-26DEC2517", "series_ticker": "KXBTCD", "title": "BTC on Dec 24, 2027 at 5pm EST?", "strike_date": "2027-12-24T22:00:00Z"},
+                    ]
+                }
+            return {"events": []}
+        if endpoint_path == "/events/KXBTCD-26DEC1917":
+            return {"event": {"event_ticker": "KXBTCD-26DEC1917", "series_ticker": "KXBTCD", "title": "BTC on Dec 19 at 5pm EST?", "strike_date": "2026-12-19T22:00:00Z"}, "markets": daily_1917}
+        if endpoint_path == "/events/KXBTCD-26DEC1817":
+            return {"event": {"event_ticker": "KXBTCD-26DEC1817", "series_ticker": "KXBTCD", "title": "BTC on Dec 18 at 5pm EST?", "strike_date": "2026-12-18T22:00:00Z"}, "markets": friday_1817}
+        if endpoint_path == "/events/KXBTCD-26DEC2517":
+            return {"event": {"event_ticker": "KXBTCD-26DEC2517", "series_ticker": "KXBTCD", "title": "BTC on Dec 24, 2027 at 5pm EST?", "strike_date": "2027-12-24T22:00:00Z"}, "markets": friday_2517}
+        raise RuntimeError("Kalshi API (404): event not found")
+
+    monkeypatch.setattr(km, "_cached_public_get", _mock_kalshi)
+
+    with TestClient(app) as c:
+        # A) Default profile uses KXBTCD for both daily and weekly
+        profs = c.get("/api/profiles").json()
+        btc_prof = next(p for p in profs["profiles"] if p["id"] == "btc")
+        assert btc_prof["kalshi_daily_series"] == "KXBTCD"
+        assert btc_prof["kalshi_weekly_series"] == "KXBTCD"
+
+        # B) Daily mode on 2026-12-19: locks onto KXBTCD-26DEC1917, filters out 1900 & 1914, and re-anchors stale P0 to implied_spot_price
+        d_res = c.get("/api/kalshi/markets", params={"timeframe": "daily", "target_date": "2026-12-19", "force_refresh": True})
+        assert d_res.status_code == 200
+        assert b"NaN" not in d_res.content and b"Infinity" not in d_res.content
+        db = d_res.json()
+        assert db["market_board_status"] == "open_matched"
+        assert db["active_event"]["event_ticker"] == "KXBTCD-26DEC1917"
+        assert db["filtered_intraday_events_count"] >= 2
+        open_tkrs = [e["event_ticker"] for e in db["open_events"]]
+        assert "KXBTCD-26DEC1900" not in open_tkrs
+        assert "KXBTCD-26DEC1914" not in open_tkrs
+        assert "KXBTCD-26DEC1917" in open_tkrs
+        assert db["reanchored_to_implied_spot"] is True
+        assert db["base_price_source"] == "kalshi_implied_spot"
+        assert db["base_price"] == pytest.approx(46874.99, abs=1.0)
+
+        # C) Explicit intraday hourly ticker request -> strictly rejected (`intraday_hourly_filtered`)
+        hr_res = c.get(
+            "/api/kalshi/markets",
+            params={"timeframe": "daily", "target_date": "2026-12-19", "event_ticker": "KXBTCD-26DEC1914"},
+        ).json()
+        assert hr_res["market_board_status"] == "intraday_hourly_filtered"
+        assert hr_res["markets"] == []
+
+        # D) Multi-day open Friday contract (>28h remaining) in daily mode -> `horizon_mismatch_use_weekly`
+        mm_res = c.get(
+            "/api/kalshi/markets",
+            params={"timeframe": "daily", "target_date": "2026-12-19", "event_ticker": "KXBTCD-26DEC2517"},
+        ).json()
+        assert mm_res["market_board_status"] == "horizon_mismatch_use_weekly"
+        assert mm_res["suggest_switch_timeframe"] == "weekly"
+
+        # E) Weekly mode on active PENDING week 2026-12-20 when Sunday KXBTCD-26DEC2017 is 404 (not listed yet)
+        #    and Friday KXBTCD-26DEC1817 IS open -> auto-connects to Friday 17:00 ET with `weekly_anchor_note`
+        #    while preserving `base_price = Week_Open_Price = 47568.4`!
+        w_res = c.get("/api/kalshi/markets", params={"timeframe": "weekly", "target_date": "2026-12-20"})
+        assert w_res.status_code == 200
+        wb = w_res.json()
+        assert wb["market_board_status"] == "open_matched"
+        assert wb["active_event"]["event_ticker"] == "KXBTCD-26DEC1817"
+        assert wb["weekly_anchor_note"] is not None
+        assert "KXBTCD-26DEC1817" in wb["weekly_anchor_note"]
+        assert wb["base_price_source"] == "week_open"
+        assert wb["base_price"] == pytest.approx(47568.4, abs=1e-2)
+        assert wb["reanchored_to_implied_spot"] is False
+
 
 

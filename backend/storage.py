@@ -43,7 +43,7 @@ DEFAULT_BTC_PROFILE: Dict[str, Any] = {
     "sheet_tab": "Merged_SideBySide_2012_2027",
     "gid": None,
     "kalshi_daily_series": "KXBTCD",
-    "kalshi_weekly_series": "KXBTC",
+    "kalshi_weekly_series": "KXBTCD",
     "is_default": True,
     "created_at": "2026-12-19T00:00:00+00:00",
     "last_synced_at": "2026-12-19T04:08:00+00:00",
@@ -329,19 +329,32 @@ class StorageManager:
         active_id = state.get("active_profile_id") or profiles[0]["id"]
         if not any(p["id"] == active_id for p in profiles):
             active_id = profiles[0]["id"]
+        changed_profiles = False
+        # Auto-replace any legacy default 'gold' profile entry from pre-Phase-2 bootstrap with DEFAULT_BTC_PROFILE
+        if not any(p.get("id") == "btc" for p in profiles):
+            profiles = [
+                dict(DEFAULT_BTC_PROFILE) if (p.get("id") == "gold" and p.get("is_default")) else p
+                for p in profiles
+            ]
+            if not any(p.get("id") == "btc" for p in profiles):
+                profiles.insert(0, dict(DEFAULT_BTC_PROFILE))
+            if active_id == "gold" or not any(p["id"] == active_id for p in profiles):
+                active_id = "btc"
+            changed_profiles = True
+
         for p in profiles:
             p["has_parquet"] = self.parquet_path(p["id"]).exists()
-            sym_up = str(p.get("symbol") or p.get("id") or "").upper()
             if "kalshi_daily_series" not in p or p["kalshi_daily_series"] is None:
-                if p.get("id") == "gold" or "XAU" in sym_up or "GOLD" in sym_up:
-                    p["kalshi_daily_series"] = "KXGOLDD"
-                else:
-                    p["kalshi_daily_series"] = "KXBTCD"
+                p["kalshi_daily_series"] = "KXBTCD"
+                changed_profiles = True
             if "kalshi_weekly_series" not in p or p["kalshi_weekly_series"] is None:
-                if p.get("id") == "gold" or "XAU" in sym_up or "GOLD" in sym_up:
-                    p["kalshi_weekly_series"] = "KXGOLDW"
-                else:
-                    p["kalshi_weekly_series"] = "KXBTC"
+                p["kalshi_weekly_series"] = "KXBTCD"
+                changed_profiles = True
+            elif p.get("id") == "btc" and p.get("is_default") and p.get("kalshi_weekly_series") == "KXBTC":
+                p["kalshi_weekly_series"] = "KXBTCD"
+                changed_profiles = True
+        if changed_profiles:
+            self._write_json_atomic(self.profiles_file, {"active_profile_id": active_id, "profiles": profiles})
         return {"active_profile_id": active_id, "profiles": profiles}
 
     def get_profile(self, profile_id: Optional[str] = None) -> Dict[str, Any]:
@@ -390,9 +403,8 @@ class StorageManager:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         existing = next((p for p in profiles if p["id"] == slug), None)
         sym_clean = (symbol or (existing.get("symbol") if existing else None) or slug.upper()).strip()
-        is_gold_sym = "XAU" in sym_clean.upper() or "GOLD" in sym_clean.upper()
-        default_daily = "KXGOLDD" if is_gold_sym else "KXBTCD"
-        default_weekly = "KXGOLDW" if is_gold_sym else "KXBTC"
+        default_daily = "KXBTCD"
+        default_weekly = "KXBTCD"
 
         if existing:
             existing["name"] = name.strip()

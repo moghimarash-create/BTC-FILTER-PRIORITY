@@ -35,8 +35,8 @@ export const ProfileSettingsModal: React.FC<Props> = ({
   const [symbol, setSymbol] = useState('');
   const [sheetUrl, setSheetUrl] = useState('');
   const [sheetTab, setSheetTab] = useState('');
-  const [kalshiDailySeries, setKalshiDailySeries] = useState('KXGOLDD');
-  const [kalshiWeeklySeries, setKalshiWeeklySeries] = useState('KXGOLDW');
+  const [kalshiDailySeries, setKalshiDailySeries] = useState('KXBTCD');
+  const [kalshiWeeklySeries, setKalshiWeeklySeries] = useState('KXBTCD');
   const [autoSync, setAutoSync] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
@@ -131,7 +131,7 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                         {p.has_parquet ? 'Parquet Ready' : 'Needs Sync / XLSX'}
                       </span>
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 font-mono font-bold ltr-num">
-                        Kalshi: {p.kalshi_daily_series || 'KXGOLDD'} / {p.kalshi_weekly_series || 'KXGOLDW'}
+                        Kalshi: {p.kalshi_daily_series || 'KXBTCD'} / {p.kalshi_weekly_series || 'KXBTCD'}
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-500 ltr-num truncate max-w-md">
@@ -180,14 +180,14 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="نام نمایشی (مثلاً SILVER · 94 Cols)"
+                placeholder="نام نمایشی (مثلاً ETH · 94 Cols)"
                 className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
               <input
                 type="text"
                 value={symbol}
                 onChange={(e) => setSymbol(e.target.value)}
-                placeholder="نماد (مثلاً XAGUSD)"
+                placeholder="نماد (مثلاً ETHUSD)"
                 className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
             </div>
@@ -204,7 +204,7 @@ export const ProfileSettingsModal: React.FC<Props> = ({
               required
               value={sheetTab}
               onChange={(e) => setSheetTab(e.target.value)}
-              placeholder="Sheet Tab Name (مثلاً GOLD_TAB3_MERGED_2012_2027)"
+              placeholder="Sheet Tab Name (مثلاً Merged_SideBySide_2012_2027)"
               className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-blue-500"
             />
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -212,14 +212,14 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                 type="text"
                 value={kalshiDailySeries}
                 onChange={(e) => setKalshiDailySeries(e.target.value)}
-                placeholder="سری روزانه کالشی (مثلاً KXGOLDD یا KXBTCD)"
+                placeholder="سری روزانه کالشی (مثلاً KXBTCD)"
                 className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
               <input
                 type="text"
                 value={kalshiWeeklySeries}
                 onChange={(e) => setKalshiWeeklySeries(e.target.value)}
-                placeholder="سری هفتگی کالشی (مثلاً KXGOLDW یا KXBTC)"
+                placeholder="سری هفتگی کالشی (مثلاً KXBTCD)"
                 className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
             </div>

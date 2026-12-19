@@ -995,13 +995,13 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         profile_id: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
         settled_map: Dict[str, float] = {}
-        prefixes = ["KXGOLDD", "KXGOLDW"]
+        prefixes = ["KXBTCD", "KXBTC"]
         try:
             prof, pq_path = _resolve_active_parquet(profile_id)
             settled_map = smart_engine.get_settled_closes_map(prof["id"], pq_path)
             prefixes = [
-                str(prof.get("kalshi_daily_series") or "KXGOLDD"),
-                str(prof.get("kalshi_weekly_series") or "KXGOLDW"),
+                str(prof.get("kalshi_daily_series") or "KXBTCD"),
+                str(prof.get("kalshi_weekly_series") or "KXBTCD"),
             ]
         except Exception:
             pass
@@ -1048,8 +1048,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         eff_force = bool(extra.get("force_refresh", force_refresh))
 
         prof, pq_path = _resolve_active_parquet(eff_profile_id)
-        daily_series = str(prof.get("kalshi_daily_series") or "KXGOLDD")
-        weekly_series = str(prof.get("kalshi_weekly_series") or "KXGOLDW")
+        daily_series = str(prof.get("kalshi_daily_series") or "KXBTCD")
+        weekly_series = str(prof.get("kalshi_weekly_series") or "KXBTCD")
 
         # Resolve leak-free Excel twins (`Date < Target`, `N = N_UP + N_DOWN`) for either Manual AutoFilter or Auto Priority Chain
         if eff_source == "manual":

@@ -423,22 +423,50 @@ def parse_fp_number(obj: Dict[str, Any], fp_key: str, legacy_key: str) -> float:
     return 0.0
 
 
+def extract_event_hour_suffix(ticker_or_event_ticker: str) -> Optional[str]:
+    """
+    Extract 2-digit ET hour suffix `HH` from Kalshi event/market ticker like `KXBTCD-26DEC1917`
+    or `KXBTCD-26DEC1900-T46749.99` -> `'17'` / `'00'`. Returns `None` if no 2-digit hour suffix exists.
+    """
+    tkr = (ticker_or_event_ticker or "").strip().upper()
+    m = re.search(r"-(\d{2})([A-Z]{3})(\d{2})(\d{2})(?:-|$)", tkr)
+    if m and m.group(2) in MONTH_ABBR_MAP:
+        return m.group(4)
+    return None
+
+
+def build_1700_et_event_ticker(series_ticker: str, iso_date: str) -> Optional[str]:
+    """Build deterministic `17:00 ET` Kalshi event ticker `{SERIES}-{YY}{MMM}{DD}17` for `YYYY-MM-DD`."""
+    s_clean = (series_ticker or "").strip().upper()
+    if not s_clean or not iso_date:
+        return None
+    try:
+        d_obj = datetime.date.fromisoformat(iso_date.strip())
+    except ValueError:
+        return None
+    num_to_mon = {v: k for k, v in MONTH_ABBR_MAP.items()}
+    mon_abbr = num_to_mon.get(d_obj.month)
+    if not mon_abbr:
+        return None
+    return f"{s_clean}-{d_obj.year % 100:02d}{mon_abbr}{d_obj.day:02d}17"
+
+
 def extract_ny_settlement_date_and_time(
     event_or_market: Dict[str, Any],
     event_ticker: str = "",
 ) -> Tuple[Optional[str], Optional[str]]:
     """
     Extract New York (America/New_York) settlement date ('YYYY-MM-DD') and time ('HH:MM ET')
-    from `strike_date` / `expected_expiration_time` / `close_time` or ticker pattern like `KXGOLDD-26DEC1717`.
+    from `strike_date` / `expected_expiration_time` / `close_time` or ticker pattern like `KXBTCD-26DEC1917`.
     """
     iso_candidates = [
         event_or_market.get("strike_date"),
         (event_or_market.get("custom_strike") or {}).get("strike_date")
         if isinstance(event_or_market.get("custom_strike"), dict)
         else None,
+        event_or_market.get("close_time"),
         event_or_market.get("expected_expiration_time"),
         event_or_market.get("occurrence_datetime"),
-        event_or_market.get("close_time"),
     ]
     for raw_ts in iso_candidates:
         if not raw_ts or not isinstance(raw_ts, str):
@@ -458,7 +486,7 @@ def extract_ny_settlement_date_and_time(
         except Exception:
             continue
 
-    # Fallback: parse ticker token like KXGOLDD-26DEC1717 or KXGOLDW-26DEC1817
+    # Fallback: parse ticker token like KXBTCD-26DEC1917
     tkr = (event_ticker or event_or_market.get("event_ticker") or event_or_market.get("ticker") or "").upper()
     m = re.search(r"-(\d{2})([A-Z]{3})(\d{2})(\d{2})?(?:-|$)", tkr)
     if m:
@@ -475,6 +503,25 @@ def extract_ny_settlement_date_and_time(
             except ValueError:
                 pass
     return None, None
+
+
+def is_1700_et_settlement_event(
+    event_or_market: Dict[str, Any],
+    event_ticker: str = "",
+) -> bool:
+    """
+    Strictly enforce the `17:00 ET` (`5:00 PM ET` / suffix `17`) settlement lock:
+      - Any ticker with a 2-digit hour suffix `HH != '17'` (e.g. `KXBTCD-26DEC1900`, `KXBTCD-26DEC1914`) is REJECTED.
+      - Any event/market with a New York settlement timestamp must resolve to hour `17` (`17:00` close / `17:05` BRTI print in `America/New_York`).
+    """
+    tkr = (event_ticker or event_or_market.get("event_ticker") or event_or_market.get("ticker") or "").strip().upper()
+    hh = extract_event_hour_suffix(tkr)
+    if hh is not None and hh != "17":
+        return False
+    _, ny_time = extract_ny_settlement_date_and_time(event_or_market, event_ticker=tkr)
+    if ny_time:
+        return ny_time.startswith("17:")
+    return bool(hh == "17")
 
 
 def evaluate_strike_on_twins(
@@ -873,19 +920,23 @@ class KalshiTradingManager:
         force_refresh: bool = False,
     ) -> Dict[str, Any]:
         now = time.monotonic()
-        if not force_refresh:
-            with self._lock:
-                hit = self._public_cache.get(cache_key)
-                if hit and (now - hit[0]) <= self.cache_ttl_sec:
-                    return hit[1]
+        with self._lock:
+            prev_hit = self._public_cache.get(cache_key)
+            if not force_refresh and prev_hit and (now - prev_hit[0]) <= self.cache_ttl_sec:
+                return prev_hit[1]
         # Public market board always reads live prod market data unless KALSHI_BASE_URL overrides
-        data = self._request_kalshi(
-            method="GET",
-            endpoint_path=endpoint_path,
-            params=params,
-            authenticated=False,
-            env_override="prod",
-        )
+        try:
+            data = self._request_kalshi(
+                method="GET",
+                endpoint_path=endpoint_path,
+                params=params,
+                authenticated=False,
+                env_override="prod",
+            )
+        except RuntimeError as exc:
+            if "429" in str(exc) and prev_hit is not None:
+                return prev_hit[1]
+            raise
         with self._lock:
             self._public_cache[cache_key] = (time.monotonic(), data)
         return data
@@ -1100,6 +1151,23 @@ class KalshiTradingManager:
         }
 
     @staticmethod
+    def compute_hours_to_1700_et(
+        settlement_date: Optional[str],
+        now_utc: Optional[datetime.datetime] = None,
+    ) -> Optional[float]:
+        """Compute hours remaining from `now_utc` to `settlement_date 17:00 ET` (`America/New_York`)."""
+        s_clean = (settlement_date or "").strip()
+        if not s_clean:
+            return None
+        try:
+            s_dt = datetime.date.fromisoformat(s_clean)
+        except ValueError:
+            return None
+        settle_ny = datetime.datetime(s_dt.year, s_dt.month, s_dt.day, 17, 0, 0, tzinfo=NY_TZ)
+        ref_now_ny = (now_utc or datetime.datetime.now(datetime.timezone.utc)).astimezone(NY_TZ)
+        return round((settle_ny - ref_now_ny).total_seconds() / 3600.0, 2)
+
+    @staticmethod
     def is_weekly_contract_allowed_in_daily_mode(
         target_date: str,
         event_settlement_date: Optional[str],
@@ -1107,8 +1175,8 @@ class KalshiTradingManager:
     ) -> Tuple[bool, float]:
         """
         Enforce strict 24-hour horizon guard when `timeframe == 'daily'`:
-          1. Mon–Thu target dates (`weekday != 4`) NEVER match `KXGOLDW` weekly contracts.
-          2. Friday target dates (`weekday == 4`) may match Friday's `KXGOLDW` contract ONLY inside
+          1. Non-Friday target dates (`weekday != 4`) or mismatched dates NEVER match multi-day Friday contracts.
+          2. Friday target dates (`weekday == 4`) may match Friday's `17:00 ET` contract ONLY inside
              its final 24h window (after Thursday 17:00 ET / `hours_to_settlement <= 28.0`).
         Returns `(allowed, hours_to_settlement)`.
         """
@@ -1123,7 +1191,7 @@ class KalshiTradingManager:
         ref_now_ny = (now_utc or datetime.datetime.now(datetime.timezone.utc)).astimezone(NY_TZ)
         hours_remaining = round((settle_ny - ref_now_ny).total_seconds() / 3600.0, 2)
 
-        # Mon..Thu target dates or mismatched settlement dates can NEVER use KXGOLDW in daily mode
+        # Non-Friday target dates or mismatched settlement dates can NEVER use a Friday multi-day contract in daily mode
         if t_dt.weekday() != 4 or s_dt.weekday() != 4 or t_dt != s_dt:
             return False, hours_remaining
 
@@ -1131,12 +1199,54 @@ class KalshiTradingManager:
         allowed = (ref_now_ny >= thursday_17_ny) or (hours_remaining <= 28.0)
         return bool(allowed), hours_remaining
 
+    def _is_daily_horizon_allowed(
+        self,
+        target_date: str,
+        event_settlement_date: Optional[str],
+        event_series: str,
+        d_series: str,
+        w_series: str,
+        is_open_event: bool,
+        now_utc: Optional[datetime.datetime] = None,
+    ) -> Tuple[bool, float]:
+        """
+        Evaluate whether an event is compatible with 24-hour `daily` mode:
+          - If `w_series != d_series` and `event_series == w_series`: apply `is_weekly_contract_allowed_in_daily_mode`.
+          - If `w_series == d_series` (e.g. `KXBTCD`, which hosts both 24h daily `17:00 ET` contracts and multi-day
+            Friday `17:00 ET` contracts):
+              * Settled historical contracts on `target_date` are always allowed.
+              * Any OPEN Friday `17:00 ET` contract (`s_dt.weekday() == 4`) must pass `is_weekly_contract_allowed_in_daily_mode`
+                (blocking mid-week or >28h multi-day Friday contracts like `KXBTCD-26DEC2517`).
+              * Any OPEN non-Friday `17:00 ET` contract with `hours_remaining > 28.0` is also blocked as multi-day.
+        """
+        hrs_rem = self.compute_hours_to_1700_et(event_settlement_date or target_date, now_utc=now_utc)
+        hrs_val = hrs_rem if hrs_rem is not None else 999.0
+
+        if w_series != d_series and event_series == w_series:
+            return self.is_weekly_contract_allowed_in_daily_mode(
+                target_date, event_settlement_date, now_utc=now_utc
+            )
+
+        settle_iso = (event_settlement_date or target_date or "").strip()
+        try:
+            s_dt = datetime.date.fromisoformat(settle_iso)
+        except ValueError:
+            return True, hrs_val
+
+        if is_open_event and s_dt.weekday() == 4:
+            return self.is_weekly_contract_allowed_in_daily_mode(
+                target_date, settle_iso, now_utc=now_utc
+            )
+        if is_open_event and hrs_val > 28.0:
+            return False, hrs_val
+        return True, hrs_val
+
     def fetch_and_match_markets(
         self,
         target_date: str,
         kalshi_targets: Dict[str, Any],
-        daily_series: str = "KXGOLDD",
-        weekly_series: str = "KXGOLDW",
+        daily_series: str = "KXBTCD",
+        weekly_series: str = "KXBTCD",
         selected_event_ticker: Optional[str] = None,
         execution_mode: str = "dry_run",
         live_balance_usd: Optional[float] = None,
@@ -1146,15 +1256,17 @@ class KalshiTradingManager:
         now_utc: Optional[datetime.datetime] = None,
     ) -> Dict[str, Any]:
         """
-        Fetch live Kalshi markets for `[daily_series, weekly_series]`, enforce strict `timeframe`
-        horizon isolation (`daily` <-> `KXGOLDD` + final-24h Friday `KXGOLDW`; `weekly` <-> `KXGOLDW`),
-        apply daily stale-sheet `implied_spot_price` `$P_0$` fix while preserving weekly `Week_Open_Price`,
+        Fetch live Kalshi markets for `[daily_series, weekly_series]` (default `KXBTCD`),
+        strictly lock onto **`17:00 ET` (`5:00 PM ET` / suffix `17`)** settlement events and reject all
+        intraday hourly contracts (`00..16, 18..23`), enforce `daily` vs `weekly` horizon isolation,
+        provide automatic `weekly` Sunday-to-Friday `17:00 ET` fallback with `weekly_anchor_note`,
+        auto-anchor stale `daily` `$P_0$` to `implied_spot_price` while preserving `weekly` `Week_Open_Price`,
         evaluate exact Excel twin probabilities (`Date < Target`, `N = N_UP + N_DOWN`), and build the
         70/30 Barbell Strike Recommendation.
         """
         tf = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
-        d_series = (daily_series or "KXGOLDD").strip().upper()
-        w_series = (weekly_series or "KXGOLDW").strip().upper()
+        d_series = (daily_series or "KXBTCD").strip().upper()
+        w_series = (weekly_series or d_series or "KXBTCD").strip().upper()
 
         cfg = self._resolve_credentials_and_settings()
         series_list = [s for s in ([w_series, d_series] if tf == "weekly" else [d_series, w_series]) if s]
@@ -1168,11 +1280,125 @@ class KalshiTradingManager:
         open_events_map: Dict[str, Dict[str, Any]] = {}
         recent_events_by_date: Dict[str, List[Dict[str, Any]]] = {}
         open_markets_by_event: Dict[str, List[Dict[str, Any]]] = {}
+        filtered_intraday_events: set[str] = set()
         board_error: Optional[str] = None
+        weekly_anchor_note: Optional[str] = None
+
+        def _register_event_summary(
+            ev_obj: Dict[str, Any],
+            series_tkr: str,
+            force_open: Optional[bool] = None,
+        ) -> Optional[Dict[str, Any]]:
+            ev_tkr = str(ev_obj.get("event_ticker") or "").strip().upper()
+            if not ev_tkr:
+                return None
+            if not is_1700_et_settlement_event(ev_obj, event_ticker=ev_tkr):
+                filtered_intraday_events.add(ev_tkr)
+                return None
+            ny_d, ny_t = extract_ny_settlement_date_and_time(ev_obj, event_ticker=ev_tkr)
+            is_open_flag = (
+                bool(force_open)
+                if force_open is not None
+                else (ev_tkr in open_events_map)
+            )
+            ev_info = {
+                "event_ticker": ev_tkr,
+                "series_ticker": series_tkr,
+                "title": str(ev_obj.get("title") or ev_tkr),
+                "sub_title": str(ev_obj.get("sub_title") or ""),
+                "settlement_date": ny_d,
+                "settlement_time_et": ny_t,
+                "is_open": is_open_flag,
+            }
+            if is_open_flag and ev_tkr not in open_events_map:
+                open_events_map[ev_tkr] = {
+                    "event_ticker": ev_tkr,
+                    "series_ticker": series_tkr,
+                    "title": ev_info["title"],
+                    "sub_title": ev_info["sub_title"],
+                    "settlement_date": ny_d,
+                    "settlement_time_et": ny_t,
+                    "status": "open",
+                    "markets_count": len(open_markets_by_event.get(ev_tkr) or []),
+                }
+            elif ev_tkr in open_events_map:
+                open_events_map[ev_tkr]["title"] = ev_info["title"]
+                open_events_map[ev_tkr]["sub_title"] = ev_info["sub_title"]
+                if ny_d:
+                    open_events_map[ev_tkr]["settlement_date"] = ny_d
+                if ny_t:
+                    open_events_map[ev_tkr]["settlement_time_et"] = ny_t
+            if ny_d:
+                bucket = recent_events_by_date.setdefault(ny_d, [])
+                existing_ev = next((x for x in bucket if x["event_ticker"] == ev_tkr), None)
+                if existing_ev is not None:
+                    existing_ev.update(ev_info)
+                else:
+                    bucket.append(ev_info)
+            return ev_info
+
+        def _probe_direct_1700_event(series_tkr: str, date_iso: str) -> Optional[Dict[str, Any]]:
+            """
+            Directly probe `{SERIES}-{YY}{MMM}{DD}17` via `GET /events/{ticker}` when 24-hourly
+            series event pagination pushes historical/target `17:00 ET` events past `/events?limit=...`.
+            Safely ignores 404/unlisted events without raising `board_error`.
+            """
+            existing = [
+                c
+                for c in (recent_events_by_date.get(date_iso) or [])
+                if c.get("series_ticker") == series_tkr
+            ]
+            if existing:
+                existing.sort(key=lambda c: (0 if c.get("is_open") else 1, c["event_ticker"]))
+                return existing[0]
+
+            cand_tkr = build_1700_et_event_ticker(series_tkr, date_iso)
+            if not cand_tkr:
+                return None
+
+            neg_cache_key = f"event_404:{cand_tkr}"
+            if not force_refresh:
+                with self._lock:
+                    neg_hit = self._public_cache.get(neg_cache_key)
+                    if neg_hit and (time.monotonic() - neg_hit[0]) <= self.cache_ttl_sec:
+                        return None
+
+            try:
+                det = self._cached_public_get(
+                    cache_key=f"event_detail:{cand_tkr}",
+                    endpoint_path=f"/events/{cand_tkr}",
+                    force_refresh=force_refresh,
+                )
+            except Exception:
+                with self._lock:
+                    self._public_cache[neg_cache_key] = (time.monotonic(), True)
+                return None
+
+            ev_obj = det.get("event") if isinstance(det, dict) else None
+            mkts_raw = (det.get("markets") or (ev_obj or {}).get("markets") or []) if isinstance(det, dict) else []
+            if not ev_obj and not mkts_raw:
+                return None
+
+            ev_meta_src = dict(ev_obj or {})
+            ev_meta_src.setdefault("event_ticker", cand_tkr)
+            ev_meta_src.setdefault("series_ticker", series_tkr)
+            norm_mkts = [
+                self._normalize_market_dict(m, series_ticker=series_tkr)
+                for m in mkts_raw
+                if is_1700_et_settlement_event(m, event_ticker=cand_tkr)
+            ]
+            any_open = any(m["is_tradable"] for m in norm_mkts)
+            if any_open and norm_mkts:
+                open_markets_by_event[cand_tkr] = norm_mkts
+            info = _register_event_summary(ev_meta_src, series_tkr, force_open=any_open)
+            if any_open and cand_tkr in open_events_map:
+                open_events_map[cand_tkr]["markets_count"] = len(norm_mkts)
+            return info
 
         try:
             for s_tkr in unique_series:
-                # 1) Fetch currently open markets for this series (`GET /markets?series_ticker=...&status=open&limit=200`)
+                # 1) Fetch currently open markets (`GET /markets?series_ticker=...&status=open&limit=200`)
+                #    and strictly filter out all non-17:00 ET intraday hourly contracts!
                 open_res = self._cached_public_get(
                     cache_key=f"mkts_open:{s_tkr}",
                     endpoint_path="/markets",
@@ -1180,6 +1406,11 @@ class KalshiTradingManager:
                     force_refresh=force_refresh,
                 )
                 for raw_m in open_res.get("markets") or []:
+                    raw_ev_tkr = str(raw_m.get("event_ticker") or "").strip().upper()
+                    if not is_1700_et_settlement_event(raw_m, event_ticker=raw_ev_tkr):
+                        if raw_ev_tkr:
+                            filtered_intraday_events.add(raw_ev_tkr)
+                        continue
                     nm = self._normalize_market_dict(raw_m, series_ticker=s_tkr)
                     ev_tkr = nm["event_ticker"]
                     if not ev_tkr:
@@ -1197,36 +1428,27 @@ class KalshiTradingManager:
                         }
                     open_events_map[ev_tkr]["markets_count"] += 1
 
-                # 2) Fetch recent events (`GET /events?series_ticker=...&limit=25`) to match recent dates & titles
+                # 2) Fetch currently open events (`GET /events?series_ticker=...&status=open&limit=50`)
+                #    so 200-market series pagination never hides an open 17:00 ET event!
+                open_ev_res = self._cached_public_get(
+                    cache_key=f"events_open:{s_tkr}",
+                    endpoint_path="/events",
+                    params={"series_ticker": s_tkr, "status": "open", "limit": 50},
+                    force_refresh=force_refresh,
+                )
+                for ev in open_ev_res.get("events") or []:
+                    _register_event_summary(ev, s_tkr, force_open=True)
+
+                # 3) Fetch recent events (`GET /events?series_ticker=...&limit=50`) and keep ONLY 17:00 ET events
                 ev_res = self._cached_public_get(
                     cache_key=f"events:{s_tkr}",
                     endpoint_path="/events",
-                    params={"series_ticker": s_tkr, "limit": 25},
+                    params={"series_ticker": s_tkr, "limit": 50},
                     force_refresh=force_refresh,
                 )
                 for ev in ev_res.get("events") or []:
-                    ev_tkr = str(ev.get("event_ticker") or "")
-                    if not ev_tkr:
-                        continue
-                    ny_d, ny_t = extract_ny_settlement_date_and_time(ev, event_ticker=ev_tkr)
-                    ev_info = {
-                        "event_ticker": ev_tkr,
-                        "series_ticker": s_tkr,
-                        "title": str(ev.get("title") or ev_tkr),
-                        "sub_title": str(ev.get("sub_title") or ""),
-                        "settlement_date": ny_d,
-                        "settlement_time_et": ny_t,
-                        "is_open": ev_tkr in open_events_map,
-                    }
-                    if ev_tkr in open_events_map:
-                        open_events_map[ev_tkr]["title"] = ev_info["title"]
-                        open_events_map[ev_tkr]["sub_title"] = ev_info["sub_title"]
-                        if ny_d:
-                            open_events_map[ev_tkr]["settlement_date"] = ny_d
-                        if ny_t:
-                            open_events_map[ev_tkr]["settlement_time_et"] = ny_t
-                    if ny_d:
-                        recent_events_by_date.setdefault(ny_d, []).append(ev_info)
+                    ev_tkr = str(ev.get("event_ticker") or "").strip().upper()
+                    _register_event_summary(ev, s_tkr, force_open=(ev_tkr in open_events_map))
         except Exception as exc:
             board_error = str(exc)
 
@@ -1235,65 +1457,107 @@ class KalshiTradingManager:
             key=lambda e: (e.get("settlement_date") or "9999-99-99", e["event_ticker"]),
         )
 
-        # Annotate open events with horizon metadata and filter visible open_events per timeframe
+        # Annotate open 17:00 ET events with horizon metadata and filter visible open_events per timeframe
         open_events: List[Dict[str, Any]] = []
         for oe in all_open_events:
             oe_copy = dict(oe)
+            ev_sd = oe_copy.get("settlement_date")
+            ev_series = str(oe_copy.get("series_ticker") or d_series).upper()
             if tf == "weekly":
-                if oe_copy.get("series_ticker") == w_series:
+                if ev_series == w_series:
                     oe_copy["requires_weekly_mode"] = False
+                    oe_copy["hours_to_settlement"] = self.compute_hours_to_1700_et(ev_sd, now_utc=now_utc)
                     open_events.append(oe_copy)
             else:
-                if oe_copy.get("series_ticker") == w_series:
-                    ev_sd = oe_copy.get("settlement_date")
-                    ok_24h, hrs_rem = self.is_weekly_contract_allowed_in_daily_mode(
-                        ev_sd or target_date, ev_sd, now_utc=now_utc
-                    )
-                    oe_copy["requires_weekly_mode"] = not ok_24h
-                    oe_copy["hours_to_settlement"] = hrs_rem
-                else:
-                    oe_copy["requires_weekly_mode"] = False
+                ok_daily, hrs_rem = self._is_daily_horizon_allowed(
+                    target_date=ev_sd or target_date,
+                    event_settlement_date=ev_sd,
+                    event_series=ev_series,
+                    d_series=d_series,
+                    w_series=w_series,
+                    is_open_event=True,
+                    now_utc=now_utc,
+                )
+                oe_copy["requires_weekly_mode"] = not ok_daily
+                oe_copy["hours_to_settlement"] = hrs_rem
                 open_events.append(oe_copy)
 
-        # Decide which Kalshi event to load while enforcing strict DAILY vs WEEKLY horizon rules
+        # Decide which Kalshi 17:00 ET event to load while enforcing strict 17:00 ET & DAILY vs WEEKLY rules
         chosen_event_ticker: Optional[str] = None
         market_board_status = "offline" if board_error else "unlisted_pending"
         matched_target_date_exact = False
         blocked_weekly_event: Optional[Dict[str, Any]] = None
         blocked_hours_remaining: Optional[float] = None
+        rejected_intraday_ticker: Optional[str] = None
 
         if selected_event_ticker and selected_event_ticker.strip() and not board_error:
             req_tkr = selected_event_ticker.strip().upper()
+            req_hh = extract_event_hour_suffix(req_tkr)
+            if req_hh is not None and req_hh != "17":
+                # Explicitly reject non-17:00 ET intraday hourly tickers even if requested directly
+                filtered_intraday_events.add(req_tkr)
+                rejected_intraday_ticker = req_tkr
+                market_board_status = "intraday_hourly_filtered"
+                req_tkr = ""
+
             req_series = req_tkr.split("-", 1)[0] if "-" in req_tkr else ""
-            if tf == "weekly" and req_series and req_series != w_series:
-                # Ignore daily event ticker when in weekly mode; fall through to weekly auto-match
+            if req_tkr and tf == "weekly" and req_series and req_series != w_series:
+                # Ignore mismatched series ticker when in weekly mode; fall through to weekly auto-match
                 req_tkr = ""
 
             if req_tkr:
-                if tf == "daily" and req_series == w_series:
-                    known_oe = open_events_map.get(req_tkr)
-                    sel_sd = (
-                        (known_oe or {}).get("settlement_date")
-                        or extract_ny_settlement_date_and_time({}, event_ticker=req_tkr)[0]
-                        or target_date
-                    )
-                    # Check both: (1) is this event inside final 24h window AND (2) is target_date that Friday?
-                    ok_24h, hrs_rem = self.is_weekly_contract_allowed_in_daily_mode(
-                        target_date, sel_sd, now_utc=now_utc
-                    )
+                known_oe = open_events_map.get(req_tkr)
+                sel_sd = (
+                    (known_oe or {}).get("settlement_date")
+                    or extract_ny_settlement_date_and_time({}, event_ticker=req_tkr)[0]
+                    or target_date
+                )
+                is_req_open = bool(known_oe is not None)
+                if tf == "daily":
+                    # Check horizon compatibility:
+                    #   - Distinct weekly series (`req_series == w_series != d_series`) is ALWAYS checked against `target_date`.
+                    #   - Same-series (`KXBTCD`) Friday/multi-day open contract is checked against `target_date` if Friday,
+                    #     or `hrs_rem <= 28.0` if user clicked today's non-Friday compatible 24h daily pill.
+                    check_friday_strict = (w_series != d_series and req_series == w_series)
+                    if not check_friday_strict and sel_sd:
+                        try:
+                            sel_dt_obj = datetime.date.fromisoformat(sel_sd)
+                            if sel_dt_obj.weekday() == 4:
+                                # Block open Friday contract (>28h) OR Mon..Thu target_date selecting same-week Friday contract
+                                t_dt_obj = datetime.date.fromisoformat(target_date)
+                                if is_req_open or (t_dt_obj < sel_dt_obj and (sel_dt_obj - t_dt_obj).days <= 6):
+                                    check_friday_strict = True
+                        except ValueError:
+                            pass
+
+                    if check_friday_strict:
+                        ok_24h, hrs_rem = self.is_weekly_contract_allowed_in_daily_mode(
+                            target_date, sel_sd, now_utc=now_utc
+                        )
+                    else:
+                        ok_24h, hrs_rem = self._is_daily_horizon_allowed(
+                            target_date=sel_sd or target_date,
+                            event_settlement_date=sel_sd,
+                            event_series=req_series or d_series,
+                            d_series=d_series,
+                            w_series=w_series,
+                            is_open_event=is_req_open,
+                            now_utc=now_utc,
+                        )
+
                     if not ok_24h:
                         market_board_status = "horizon_mismatch_use_weekly"
                         blocked_hours_remaining = hrs_rem
                         blocked_weekly_event = dict(known_oe) if known_oe else {
                             "event_ticker": req_tkr,
-                            "series_ticker": w_series,
+                            "series_ticker": req_series or w_series,
                             "settlement_date": sel_sd,
                             "hours_to_settlement": hrs_rem,
                         }
                     else:
                         chosen_event_ticker = req_tkr
                         matched_target_date_exact = sel_sd == target_date
-                        market_board_status = "open_matched" if req_tkr in open_events_map else "selected_event"
+                        market_board_status = "open_matched" if is_req_open else "selected_event"
                 else:
                     chosen_event_ticker = req_tkr
                     matched_target_date_exact = any(
@@ -1306,7 +1570,15 @@ class KalshiTradingManager:
                         else "selected_event"
                     )
 
-        if chosen_event_ticker is None and market_board_status != "horizon_mismatch_use_weekly" and not board_error:
+        if (
+            chosen_event_ticker is None
+            and market_board_status not in ("horizon_mismatch_use_weekly", "intraday_hourly_filtered")
+            and not board_error
+        ):
+            # Ensure target_date 17:00 ET event is probed directly if 24-hourly pagination hid it
+            target_series_primary = w_series if tf == "weekly" else d_series
+            _probe_direct_1700_event(target_series_primary, target_date)
+
             date_cands = list(recent_events_by_date.get(target_date) or [])
             for oe in all_open_events:
                 if oe.get("settlement_date") == target_date and not any(
@@ -1315,7 +1587,13 @@ class KalshiTradingManager:
                     date_cands.append({**oe, "is_open": True})
 
             if tf == "weekly":
-                # WEEKLY mode connects EXCLUSIVELY to `weekly_series` (KXGOLDW)
+                # WEEKLY mode (`MONDAY .. SUNDAY` with `P0 = Week_Open_Price`):
+                #   1. First search exact `Target_Week_End_Date` (Sunday `17:00 ET` event).
+                #   2. If Kalshi has not yet listed Sunday `17:00 ET` mid-week and same-week Friday `17:00 ET`
+                #      multi-day contract is open, connect to Friday `17:00 ET` with transparent `weekly_anchor_note`.
+                #   3. If on Saturday (after Friday `17:00 ET` settled and before Sunday `17:00 ET` opens) an open
+                #      `17:00 ET` event exists inside the same week, connect to it with `weekly_anchor_note` so the
+                #      weekly panel never goes blank during the active week.
                 weekly_cands = [c for c in date_cands if c.get("series_ticker") == w_series]
                 if weekly_cands:
                     weekly_cands.sort(key=lambda c: (0 if c.get("is_open") else 1, c["event_ticker"]))
@@ -1323,18 +1601,107 @@ class KalshiTradingManager:
                     matched_target_date_exact = True
                     market_board_status = "open_matched" if weekly_cands[0].get("is_open") else "settled_matched"
                 else:
-                    market_board_status = "unlisted_pending"
+                    monday_iso: Optional[str] = None
+                    friday_iso: Optional[str] = None
+                    try:
+                        t_dt = datetime.date.fromisoformat(target_date)
+                        monday_dt = t_dt - datetime.timedelta(days=t_dt.weekday())
+                        friday_dt = monday_dt + datetime.timedelta(days=4)
+                        monday_iso = monday_dt.isoformat()
+                        friday_iso = friday_dt.isoformat()
+                    except ValueError:
+                        pass
+
+                    fri_info = _probe_direct_1700_event(w_series, friday_iso) if friday_iso else None
+                    open_fri = next(
+                        (
+                            oe
+                            for oe in all_open_events
+                            if oe.get("series_ticker") == w_series and oe.get("settlement_date") == friday_iso
+                        ),
+                        None,
+                    )
+                    has_known_week_open = kalshi_targets.get("actual_open_price") is not None
+                    p0_note_suffix = "با حفظ قیمت پایه Week_Open_Price متصل شد." if has_known_week_open else "متصل شد."
+                    if open_fri or (fri_info and fri_info.get("is_open")):
+                        picked_fri = open_fri or fri_info
+                        chosen_event_ticker = picked_fri["event_ticker"]
+                        matched_target_date_exact = False
+                        market_board_status = "open_matched"
+                        weekly_anchor_note = (
+                            f"رویداد یکشنبه {target_date} (ساعت ۱۷:۰۰ نیویورک) هنوز در کالشی باز نشده است؛ "
+                            f"تابلوی هفتگی به‌صورت خودکار به قرارداد چندروزه پایان هفته جمعه ({friday_iso} · {chosen_event_ticker} · 17:00 ET) "
+                            f"{p0_note_suffix}"
+                        )
+                    else:
+                        same_week_open = (
+                            next(
+                                (
+                                    oe
+                                    for oe in all_open_events
+                                    if oe.get("series_ticker") == w_series
+                                    and oe.get("settlement_date")
+                                    and monday_iso <= str(oe.get("settlement_date")) <= target_date
+                                ),
+                                None,
+                            )
+                            if monday_iso
+                            else None
+                        )
+                        if same_week_open:
+                            chosen_event_ticker = same_week_open["event_ticker"]
+                            matched_target_date_exact = False
+                            market_board_status = "open_matched"
+                            weekly_anchor_note = (
+                                f"رویداد یکشنبه {target_date} (17:00 ET) هنوز باز نشده و قرارداد جمعه ({friday_iso}) تسویه شده است؛ "
+                                f"تابلوی هفتگی به رویداد باز ساعت ۱۷:۰۰ همین هفته ({same_week_open.get('settlement_date')} · {chosen_event_ticker}) "
+                                f"{p0_note_suffix}"
+                            )
+                        elif fri_info:
+                            chosen_event_ticker = fri_info["event_ticker"]
+                            matched_target_date_exact = False
+                            market_board_status = "settled_matched"
+                            weekly_anchor_note = (
+                                f"رویداد یکشنبه {target_date} در کالشی لیست نشده بود؛ قرارداد تسویه‌شده پایان هفته جمعه "
+                                f"({friday_iso} · {chosen_event_ticker} · 17:00 ET) بارگذاری شد."
+                            )
+                        else:
+                            market_board_status = "unlisted_pending"
             else:
-                # DAILY mode: Mon–Thu match ONLY `daily_series` (KXGOLDD);
-                # Friday may match `weekly_series` (KXGOLDW) ONLY inside final 24h window (<= 28h to Fri 17:00 ET).
+                # DAILY mode: lock strictly onto 24h `17:00 ET` contracts (`KXBTCD-YYMMMDD17`),
+                # and block multi-day open Friday contracts (`> 28h` remaining) via `horizon_mismatch_use_weekly`.
                 daily_cands = [c for c in date_cands if c.get("series_ticker") == d_series]
-                weekly_cands_on_date = [c for c in date_cands if c.get("series_ticker") == w_series]
+                weekly_cands_on_date = (
+                    [c for c in date_cands if c.get("series_ticker") == w_series]
+                    if w_series != d_series
+                    else []
+                )
+                if not daily_cands and w_series != d_series:
+                    w_probe = _probe_direct_1700_event(w_series, target_date)
+                    if w_probe:
+                        weekly_cands_on_date.append(w_probe)
 
                 if daily_cands:
                     daily_cands.sort(key=lambda c: (0 if c.get("is_open") else 1, c["event_ticker"]))
-                    chosen_event_ticker = daily_cands[0]["event_ticker"]
-                    matched_target_date_exact = True
-                    market_board_status = "open_matched" if daily_cands[0].get("is_open") else "settled_matched"
+                    cand_d = daily_cands[0]
+                    is_cand_open = bool(cand_d.get("is_open") or cand_d["event_ticker"] in open_events_map)
+                    ok_daily, hrs_rem = self._is_daily_horizon_allowed(
+                        target_date=target_date,
+                        event_settlement_date=cand_d.get("settlement_date") or target_date,
+                        event_series=d_series,
+                        d_series=d_series,
+                        w_series=w_series,
+                        is_open_event=is_cand_open,
+                        now_utc=now_utc,
+                    )
+                    if ok_daily:
+                        chosen_event_ticker = cand_d["event_ticker"]
+                        matched_target_date_exact = True
+                        market_board_status = "open_matched" if is_cand_open else "settled_matched"
+                    else:
+                        market_board_status = "horizon_mismatch_use_weekly"
+                        blocked_hours_remaining = hrs_rem
+                        blocked_weekly_event = cand_d
                 elif weekly_cands_on_date:
                     weekly_cands_on_date.sort(key=lambda c: (0 if c.get("is_open") else 1, c["event_ticker"]))
                     cand_w = weekly_cands_on_date[0]
@@ -1350,7 +1717,7 @@ class KalshiTradingManager:
                         blocked_hours_remaining = hrs_rem
                         blocked_weekly_event = cand_w
                 else:
-                    # Check if target_date is Mon..Thu inside an active multi-day KXGOLDW week with no KXGOLDD listed
+                    # Check if target_date is Mon..Thu inside an active multi-day Friday week with no 24h daily contract open
                     try:
                         t_dt = datetime.date.fromisoformat(target_date)
                         fri_dt = t_dt + datetime.timedelta(days=(4 - t_dt.weekday())) if t_dt.weekday() < 4 else None
@@ -1361,7 +1728,7 @@ class KalshiTradingManager:
                             (
                                 oe
                                 for oe in all_open_events
-                                if oe.get("series_ticker") == w_series
+                                if oe.get("series_ticker") in (w_series, d_series)
                                 and oe.get("settlement_date") == fri_dt.isoformat()
                             ),
                             None,
@@ -1369,8 +1736,10 @@ class KalshiTradingManager:
                         if fri_dt is not None
                         else None
                     )
-                    any_open_daily = any(oe.get("series_ticker") == d_series for oe in all_open_events)
-                    if same_week_open_w and not any_open_daily:
+                    any_open_24h_daily = any(
+                        not oe_pill.get("requires_weekly_mode") for oe_pill in open_events
+                    )
+                    if same_week_open_w and not any_open_24h_daily:
                         _, hrs_rem = self.is_weekly_contract_allowed_in_daily_mode(
                             target_date, same_week_open_w.get("settlement_date"), now_utc=now_utc
                         )
@@ -1380,7 +1749,7 @@ class KalshiTradingManager:
                     else:
                         market_board_status = "unlisted_pending"
 
-        # Fetch full markets for chosen_event_ticker (`GET /events/{event_ticker}`) if not already in open_markets_by_event
+        # Fetch full markets for chosen_event_ticker (`GET /events/{event_ticker}`) if not already loaded
         active_event_meta: Optional[Dict[str, Any]] = None
         raw_norm_markets: List[Dict[str, Any]] = []
 
@@ -1396,49 +1765,58 @@ class KalshiTradingManager:
                     ev_obj.get("series_ticker")
                     or (chosen_event_ticker.split("-", 1)[0] if "-" in chosen_event_ticker else "")
                 )
-                ny_d, ny_t = extract_ny_settlement_date_and_time(ev_obj, event_ticker=chosen_event_ticker)
-                embedded_mkts = ev_detail.get("markets") or ev_obj.get("markets") or []
-                if embedded_mkts:
-                    raw_norm_markets = [
-                        self._normalize_market_dict(m, series_ticker=s_tkr) for m in embedded_mkts
-                    ]
-                elif chosen_event_ticker in open_markets_by_event:
-                    raw_norm_markets = list(open_markets_by_event[chosen_event_ticker])
+                if ev_obj and not is_1700_et_settlement_event(ev_obj, event_ticker=chosen_event_ticker):
+                    filtered_intraday_events.add(chosen_event_ticker)
+                    rejected_intraday_ticker = chosen_event_ticker
+                    chosen_event_ticker = None
+                    market_board_status = "intraday_hourly_filtered"
                 else:
-                    m_res = self._cached_public_get(
-                        cache_key=f"mkts_by_ev:{chosen_event_ticker}",
-                        endpoint_path="/markets",
-                        params={"event_ticker": chosen_event_ticker, "limit": 200},
-                        force_refresh=force_refresh,
-                    )
-                    raw_norm_markets = [
-                        self._normalize_market_dict(m, series_ticker=s_tkr)
-                        for m in (m_res.get("markets") or [])
-                    ]
+                    ny_d, ny_t = extract_ny_settlement_date_and_time(ev_obj, event_ticker=chosen_event_ticker)
+                    embedded_mkts = ev_detail.get("markets") or ev_obj.get("markets") or []
+                    if embedded_mkts:
+                        raw_norm_markets = [
+                            self._normalize_market_dict(m, series_ticker=s_tkr)
+                            for m in embedded_mkts
+                            if is_1700_et_settlement_event(m, event_ticker=chosen_event_ticker)
+                        ]
+                    elif chosen_event_ticker in open_markets_by_event:
+                        raw_norm_markets = list(open_markets_by_event[chosen_event_ticker])
+                    else:
+                        m_res = self._cached_public_get(
+                            cache_key=f"mkts_by_ev:{chosen_event_ticker}",
+                            endpoint_path="/markets",
+                            params={"event_ticker": chosen_event_ticker, "limit": 200},
+                            force_refresh=force_refresh,
+                        )
+                        raw_norm_markets = [
+                            self._normalize_market_dict(m, series_ticker=s_tkr)
+                            for m in (m_res.get("markets") or [])
+                            if is_1700_et_settlement_event(m, event_ticker=chosen_event_ticker)
+                        ]
 
-                any_open = any(m["is_tradable"] for m in raw_norm_markets)
-                if market_board_status == "selected_event":
-                    market_board_status = "open_selected" if any_open else "settled_selected"
-                elif market_board_status == "open_matched" and not any_open:
-                    market_board_status = "settled_matched"
+                    any_open = any(m["is_tradable"] for m in raw_norm_markets)
+                    if market_board_status == "selected_event":
+                        market_board_status = "open_selected" if any_open else "settled_selected"
+                    elif market_board_status == "open_matched" and not any_open:
+                        market_board_status = "settled_matched"
 
-                active_event_meta = {
-                    "event_ticker": chosen_event_ticker,
-                    "series_ticker": s_tkr,
-                    "title": str(ev_obj.get("title") or chosen_event_ticker),
-                    "sub_title": str(ev_obj.get("sub_title") or ""),
-                    "settlement_date": ny_d,
-                    "settlement_time_et": ny_t,
-                    "is_open": any_open,
-                    "matched_target_date": matched_target_date_exact,
-                    "markets_count": len(raw_norm_markets),
-                    "kalshi_url": f"https://kalshi.com/markets/{s_tkr.lower()}/{chosen_event_ticker.lower()}",
-                }
+                    active_event_meta = {
+                        "event_ticker": chosen_event_ticker,
+                        "series_ticker": s_tkr,
+                        "title": str(ev_obj.get("title") or chosen_event_ticker),
+                        "sub_title": str(ev_obj.get("sub_title") or ""),
+                        "settlement_date": ny_d,
+                        "settlement_time_et": ny_t,
+                        "is_open": any_open,
+                        "matched_target_date": matched_target_date_exact,
+                        "markets_count": len(raw_norm_markets),
+                        "kalshi_url": f"https://kalshi.com/markets/{s_tkr.lower()}/{chosen_event_ticker.lower()}",
+                    }
             except Exception as exc:
                 board_error = str(exc)
                 market_board_status = "offline"
 
-        # Compute implied live spot from chosen open event, OR from the nearest open event on Kalshi!
+        # Compute implied live spot from chosen open 17:00 ET event, OR from the nearest open 17:00 ET event on Kalshi!
         implied_spot_price = self._estimate_implied_spot_from_markets(
             [m for m in raw_norm_markets if m.get("is_tradable")]
         )
@@ -1448,6 +1826,23 @@ class KalshiTradingManager:
                 cand_ev = cand_oe["event_ticker"]
                 cand_mkts = open_markets_by_event.get(cand_ev) or []
                 est = self._estimate_implied_spot_from_markets(cand_mkts)
+                if est is None and not board_error:
+                    try:
+                        det_oe = self._cached_public_get(
+                            cache_key=f"event_detail:{cand_ev}",
+                            endpoint_path=f"/events/{cand_ev}",
+                            force_refresh=force_refresh,
+                        )
+                        det_mkts = [
+                            self._normalize_market_dict(m, series_ticker=str(cand_oe.get("series_ticker") or d_series))
+                            for m in (det_oe.get("markets") or (det_oe.get("event") or {}).get("markets") or [])
+                            if is_1700_et_settlement_event(m, event_ticker=cand_ev)
+                        ]
+                        if det_mkts:
+                            open_markets_by_event[cand_ev] = det_mkts
+                            est = self._estimate_implied_spot_from_markets(det_mkts)
+                    except Exception:
+                        est = None
                 if est is not None:
                     implied_spot_price = est
                     implied_spot_event = cand_ev
@@ -1503,6 +1898,7 @@ class KalshiTradingManager:
         tp3_price = (kalshi_targets.get("tp3") or {}).get("price")
         base_price = float(kalshi_targets.get("base_price") or 0.0)
         base_price_source = str(kalshi_targets.get("base_price_source") or "latest_settled_close")
+        eff_step_for_tags = float(kalshi_targets.get("strike_step") or (500.0 if tf == "weekly" else 250.0))
 
         enriched_markets: List[Dict[str, Any]] = []
         raw_norm_markets.sort(key=lambda m: m.get("sort_strike") or 0.0)
@@ -1534,10 +1930,15 @@ class KalshiTradingManager:
                 is_maker=False,
             )
 
-            # Proximity tags to P0 / TP1 / TP2 / TP3
+            # Proximity tags to P0 / TP1 / TP2 / TP3 scaled accurately for 5-digit BTC $250/$500 strike spacing
             k_val = float(m["sort_strike"] or 0.0)
             tags: List[str] = []
-            tol_tag = 12.0 if base_price >= 500 else max(1.0, base_price * 0.004)
+            if base_price >= 10000:
+                tol_tag = max(135.0, min(eff_step_for_tags * 0.55, 300.0))
+            elif base_price >= 500:
+                tol_tag = 12.0
+            else:
+                tol_tag = max(1.0, base_price * 0.004)
             if base_price > 0 and abs(k_val - base_price) <= tol_tag:
                 tags.append("P0")
             if tp1_price is not None and abs(k_val - float(tp1_price)) <= tol_tag:
@@ -1579,17 +1980,28 @@ class KalshiTradingManager:
         hrs_txt = f" ({blocked_hours_remaining:.0f} ساعت مانده به تسویه جمعه ۱۷:۰۰)" if blocked_hours_remaining else ""
         unit_lbl = "هفته" if tf == "weekly" else "روز"
         status_messages = {
-            "open_matched": f"تابلوی زنده کالشی ({chosen_event_ticker}) برای {unit_lbl} هدف {target_date} باز و آماده معامله است.",
-            "open_selected": f"تابلوی زنده رویداد انتخابی {chosen_event_ticker} باز و فعال است.",
-            "settled_matched": f"رویداد کالشی {unit_lbl} {target_date} ({chosen_event_ticker}) تسویه شده است. برای معامله زنده می‌توانید به تابلوی باز فعلی سوییچ کنید.",
-            "settled_selected": f"رویداد انتخابی {chosen_event_ticker} تسویه/بسته شده است.",
+            "open_matched": (
+                weekly_anchor_note
+                if (tf == "weekly" and weekly_anchor_note)
+                else f"تابلوی زنده کالشی ({chosen_event_ticker} · 17:00 ET) برای {unit_lbl} هدف {target_date} باز و آماده معامله است."
+            ),
+            "open_selected": f"تابلوی زنده رویداد انتخابی {chosen_event_ticker} (17:00 ET) باز و فعال است.",
+            "settled_matched": (
+                weekly_anchor_note
+                if (tf == "weekly" and weekly_anchor_note)
+                else f"رویداد کالشی {unit_lbl} {target_date} ({chosen_event_ticker} · 17:00 ET) تسویه شده است. برای معامله زنده می‌توانید به تابلوی باز فعلی سوییچ کنید."
+            ),
+            "settled_selected": f"رویداد انتخابی {chosen_event_ticker} (17:00 ET) تسویه/بسته شده است.",
             "horizon_mismatch_use_weekly": (
-                f"قرارداد هفتگی {blocked_tkr_lbl}{hrs_txt} دارای افق چندروزه است و در «حالت روزانه (DAILY — افق ۲۴ ساعته)» "
+                f"قرارداد چندروزه {blocked_tkr_lbl}{hrs_txt} دارای افق هفتگی است و در «حالت روزانه (DAILY — افق ۲۴ ساعته)» "
                 f"مطلقاً بازده ۱ روزه روی آن اعمال نمی‌شود. برای معامله دقیق با همزادهای هفتگی، روی دکمه «سوییچ به حالت هفتگی (WEEKLY)» کلیک کنید."
             ),
+            "intraday_hourly_filtered": (
+                f"قرارداد ساعتی میان‌روزی ({rejected_intraday_ticker}) فیلتر و رد شد؛ موتور بیت‌کوین اکیداً فقط روی قراردادهای تسویه ساعت ۱۷:۰۰ نیویورک (5:00 PM ET / پسوند 17) قفل است."
+            ),
             "unlisted_pending": (
-                f"برای {unit_lbl} {target_date} هنوز رویداد مستقیمی در سری {w_series if tf == 'weekly' else d_series} باز نشده است؛ "
-                f"می‌توانید از نردبان شبیه‌ساز اکسل استفاده کنید یا به تابلوی باز فعلی کالشی سوییچ نمایید."
+                f"برای {unit_lbl} {target_date} هنوز رویداد تسویه ساعت ۱۷:۰۰ نیویورک در سری {w_series if tf == 'weekly' else d_series} باز نشده است؛ "
+                f"می‌توانید از نردبان شبیه‌ساز اکسل استفاده کنید یا به تابلوی باز ۱۷:۰۰ فعلی کالشی سوییچ نمایید."
             ),
             "offline": f"عدم دسترسی موقت به تابلوی عمومی کالشی ({board_error})؛ نردبان شبیه‌ساز اکسل کاملاً فعال است.",
         }
@@ -1599,6 +2011,9 @@ class KalshiTradingManager:
             "target_date": target_date,
             "daily_series": d_series,
             "weekly_series": w_series,
+            "settlement_hour_filter": "17:00 ET",
+            "filtered_intraday_events_count": len(filtered_intraday_events),
+            "weekly_anchor_note": weekly_anchor_note,
             "market_board_status": market_board_status,
             "market_board_message": status_messages.get(market_board_status, ""),
             "suggest_switch_timeframe": "weekly" if market_board_status == "horizon_mismatch_use_weekly" else None,
@@ -1992,7 +2407,7 @@ class KalshiTradingManager:
         cfg = self._resolve_credentials_and_settings()
         paper_trades = self.reconcile_paper_trades_settlement(settled_close_by_date=settled_close_by_date)
         paper_summary = self._compute_paper_summary(cfg["paper_bankroll_usd"])
-        prefixes = [p.upper() for p in (gold_series_prefixes or ["KXGOLDD", "KXGOLDW"]) if p]
+        prefixes = [p.upper() for p in (gold_series_prefixes or ["KXBTCD", "KXBTC"]) if p]
 
         live_connected = cfg["has_credentials"]
         live_error: Optional[str] = None

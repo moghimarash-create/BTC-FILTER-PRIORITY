@@ -939,6 +939,9 @@ export interface KalshiLiveMarketsResponse {
   target_date: string;
   daily_series: string;
   weekly_series: string;
+  settlement_hour_filter?: string;
+  filtered_intraday_events_count?: number;
+  weekly_anchor_note?: string | null;
   market_board_status:
     | 'open_matched'
     | 'open_selected'
@@ -946,6 +949,7 @@ export interface KalshiLiveMarketsResponse {
     | 'settled_selected'
     | 'unlisted_pending'
     | 'horizon_mismatch_use_weekly'
+    | 'intraday_hourly_filtered'
     | 'offline'
     | string;
   market_board_message: string;
