@@ -4,28 +4,28 @@
 Golden Rules:
   1. Zero External Coupling & Zero Linear/Astronomical Formulas:
      Computes all 94 columns of WEEKLY rows strictly from the existing sheet WEEKLY cells
-     and the raw sum (NO 5/4 holiday multipliers) of that week's actual trading days (MONDAY..FRIDAY).
+     and the raw sum (NO holiday multipliers) of that week's actual trading days (MONDAY..SUNDAY 7D or 5D).
   2. Group 1 Preservation (Cols A..S / 1..19):
      Every non-empty cell already present in the sheet's WEEKLY row is preserved verbatim.
      Only empty Group 1 cells (such as DATE_B or GEO-FIG 4-bit parity of weekly ELE-PRIM-1..4) are filled.
   3. Calendar & Ruler (Cols T..AB / 20..28):
-     - `Date` (Col U / 21) = `week_end_date` (`YYYY-MM-DD`, typically Friday) to enforce strict Walk-Forward `Week_End_Date < Target`.
+     - `Date` (Col U / 21) = `week_end_date` (`YYYY-MM-DD`, Sunday for 7D BTC) to enforce strict Walk-Forward `Week_End_Date < Target`.
      - `Weekday` (Col V / 22) = `'WEEKLY'`.
-     - `Is_Same_Weekday` (Col W / 23) = `f"{trading_days_count}D"` (e.g. `'5D'`, `'4D'`, `'3D'`).
-     - `Ruler_Sync` (Col AB / 28) = exact integer count of `'SAME_POLE'` days in that week (`'0'..'5'`).
+     - `Is_Same_Weekday` (Col W / 23) = `f"{trading_days_count}D"` (e.g. `'7D'`, `'6D'`, `'5D'`, `'4D'`, `'3D'`).
+     - `Ruler_Sync` (Col AB / 28) = exact integer count of `'SAME_POLE'` days in that week (`'0'..'7'`).
      - Ruler columns (`X..AA`), if empty in sheet, inherit from the week's settlement day (last trading day of the week).
   4. Groups 3..6 Raw Sums & Derived Regimes (Cols AC..CI / 29..87):
-     - Pure integer raw sums for all `*_Count` columns (no decimals, no holiday scaling).
+     - Pure integer raw sums for all `*_Count` columns (no decimals, no scaling).
      - Pure algebraic raw sums for all `*_Score`, `*_Weight`, `Fast5_*`, `Outer5_Net`, `Astro_Power_Raw`.
      - Exact derived labels matching daily sheet conventions (`Dom_Elem_1/2`, `Elem_Pair`, `Polarity_Lock`,
        `Channel_B/C/D_Sign`, `BCD_Phase`, `Spread_C_vs_B`, `Spread_Regime`, `Same/Friend/Opposite_Pct`,
        `Harmony_Ratio`, `Interaction_Regime`, `Hard_Aspect_Pct`, `Hard_Soft_Regime`, `Fast5/Outer5_Polarity`,
        `Fast_Outer_Sync`, `Sun_Pol..Mars_Pol`, `Velocity_Regime`, leak-free expanding `Astro_Power_Pct`, `Astro_Power_Tier`).
-  5. Group 7 Friday 17:00 ET Settlement (Cols CJ..CP / 88..94 — Aligned with Kalshi `KXGOLDW`):
+  5. Group 7 Weekly Settlement (Cols CJ..CP / 88..94):
      - A week is settled (`UP` or `DOWN`) IF AND ONLY IF every trading day of that week up to the last day is settled.
-     - If any day in the week is `PENDING` (e.g. an in-progress week Mon..Wed settled, Thu..Fri `PENDING`),
-       the week is strictly marked `PENDING`, while `Open_Price` (`Week_Open_Price`) is populated from the
-       first trading day's `Open_Price` if already known (> 0)!
+     - Weekly price runs from start of week (`Monday Open_Price` or contiguous `prev_week_close`) to `Sunday Close_Price`.
+     - If any day in the week is `PENDING`, the week is strictly marked `PENDING`, while `Open_Price` (`Week_Open_Price`)
+       is preserved when known (> 0) from `Monday Open_Price` or contiguous settled `prev_week_close`.
 """
 from __future__ import annotations
 
@@ -161,6 +161,8 @@ def enrich_rows_with_raw_sum_weekly(
     out_rows: List[List[str]] = []
     out_meta: List[Dict[str, Any]] = []
     w_seq_idx = 0
+    prev_settled_week_close: Optional[float] = None
+    prev_settled_week_end: Optional[str] = None
 
     for wk in week_key_order:
         grp = week_groups_by_key[wk]
@@ -480,7 +482,7 @@ def enrich_rows_with_raw_sum_weekly(
         else:
             w_row[86] = "LOW"
 
-        # ---- Rule D: Group 7 (Cols 88..94 / CJ..CP) — Friday 17:00 ET Settlement (`KXGOLDW`) ----
+        # ---- Rule D: Group 7 (Cols 88..94 / CJ..CP) — Weekly Settlement (Monday Open / prev_week_close -> Sunday Close) ----
         w_row[87] = "N/A"  # Match_Score_Pct
         w_row[93] = "N/A"  # Twin_Result
 
@@ -488,36 +490,51 @@ def enrich_rows_with_raw_sum_weekly(
         last_close_val = clean_numeric_value(day_rows[-1][89])
         all_days_settled = all(dr[92].strip().upper() in ("UP", "DOWN") for dr in day_rows)
 
+        week_open_val: Optional[float] = first_open_val if (first_open_val is not None and first_open_val > 0) else None
+        if week_open_val is None and prev_settled_week_close is not None and prev_settled_week_close > 0 and prev_settled_week_end:
+            try:
+                gap_days = (
+                    datetime.date.fromisoformat(week_start) - datetime.date.fromisoformat(prev_settled_week_end)
+                ).days
+                if 0 <= gap_days <= 4:
+                    week_open_val = prev_settled_week_close
+            except ValueError:
+                pass
+
         if (
             all_days_settled
-            and first_open_val is not None
-            and first_open_val > 0
+            and week_open_val is not None
+            and week_open_val > 0
             and last_close_val is not None
             and last_close_val > 0
         ):
-            w_chg = last_close_val - first_open_val
-            w_ret = (w_chg / first_open_val) * 100.0
+            w_chg = last_close_val - week_open_val
+            w_ret = (w_chg / week_open_val) * 100.0
             w_dir = "UP" if w_chg >= 0 else "DOWN"
 
-            w_row[88] = _fmt_num(first_open_val, 3)
-            w_row[89] = _fmt_num(last_close_val, 3)
-            w_row[90] = _fmt_num(w_chg, 4)
+            w_row[88] = _fmt_num(week_open_val, 5)
+            w_row[89] = _fmt_num(last_close_val, 5)
+            w_row[90] = _fmt_num(w_chg, 5)
             w_row[91] = _fmt_num(w_ret, 4)
             w_row[92] = w_dir
             if not w_row[2].strip():
-                w_row[2] = _fmt_num(w_chg, 3)
+                w_row[2] = _fmt_num(w_chg, 5)
+            prev_settled_week_close = last_close_val
+            prev_settled_week_end = week_end
         else:
             # Incomplete in-progress week OR future PENDING week:
-            # Strictly PENDING, while preserving known Week_Open_Price from first trading day if available!
+            # Strictly PENDING, while preserving known Week_Open_Price (Monday Open or contiguous prev_week_close)!
             w_dir = "PENDING"
-            if first_open_val is not None and first_open_val > 0:
-                w_row[88] = _fmt_num(first_open_val, 3)
+            if week_open_val is not None and week_open_val > 0:
+                w_row[88] = _fmt_num(week_open_val, 5)
             else:
                 w_row[88] = "PENDING"
             w_row[89] = "PENDING"
             w_row[90] = "PENDING"
             w_row[91] = "PENDING"
             w_row[92] = "PENDING"
+            prev_settled_week_close = None
+            prev_settled_week_end = None
 
         out_rows.append(w_row)
         out_meta.append(

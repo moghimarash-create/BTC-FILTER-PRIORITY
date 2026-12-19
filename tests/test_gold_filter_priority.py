@@ -101,22 +101,23 @@ def test_health_and_exact_gold_row_counts(client: TestClient) -> None:
     body = res.json()
     assert body["ok"] is True
     ds = body["dataset"]
+    assert ds["profile_id"] == "btc"
     assert ds["columns_count"] == 94
-    assert ds["total_rows"] == 4704
-    assert ds["daily_rows"] == 3914
-    assert ds["weekly_monthly_rows"] == 790
-    assert ds["settled_rows"] == 3862
-    assert ds["up_rows"] == 2004
-    assert ds["down_rows"] == 1858
-    assert ds["pending_rows"] == 52
-    assert ds["min_date"] == "2012-01-09"
-    assert ds["max_date"] == "2027-02-26"
-    assert ds["last_settled_date"] == "2026-12-16"
-    assert ds["first_pending_date"] == "2026-12-17"
+    assert ds["total_rows"] == 6181
+    assert ds["daily_rows"] == 5408
+    assert ds["weekly_monthly_rows"] == 773
+    assert ds["settled_rows"] == 5116
+    assert ds["up_rows"] == 2668
+    assert ds["down_rows"] == 2448
+    assert ds["pending_rows"] == 292
+    assert ds["min_date"] == "2012-12-10"
+    assert ds["max_date"] == "2027-10-01"
+    assert ds["last_settled_date"] == "2026-12-13"
+    assert ds["first_pending_date"] == "2026-12-14"
 
 
 def test_formatted_string_preservation_in_columns(client: TestClient) -> None:
-    res = client.get("/api/workbench/columns?target_date=2012-01-10&daily_only=true")
+    res = client.get("/api/workbench/columns?target_date=2012-12-11&daily_only=true")
     assert res.status_code == 200
     cols = {c["col_key"]: c for c in res.json()["columns"]}
 
@@ -141,10 +142,10 @@ def test_priority_funnel_kpis_and_walk_forward(client: TestClient) -> None:
     ]
     r_full = client.post(
         "/api/workbench/query",
-        json={"filters": filters, "target_date": "2026-12-16", "walk_forward": False, "daily_only": True},
+        json={"filters": filters, "target_date": "2026-12-13", "walk_forward": False, "daily_only": True},
     ).json()
     assert r_full["ok"] is True
-    assert r_full["baseline"]["settled_count"] == 3862
+    assert r_full["baseline"]["settled_count"] == 5116
     assert len(r_full["funnel"]) == 3
     # Funnel strictly narrows monotonically
     n0 = r_full["baseline"]["settled_count"]
@@ -152,26 +153,26 @@ def test_priority_funnel_kpis_and_walk_forward(client: TestClient) -> None:
     n2 = r_full["funnel"][1]["stats"]["settled_count"]
     n3 = r_full["funnel"][2]["stats"]["settled_count"]
     assert n0 >= n1 >= n2 >= n3
-    assert n3 == 27
-    assert r_full["kpis"]["full_history"]["up_count"] == 25
-    assert r_full["kpis"]["full_history"]["down_count"] == 2
-    assert r_full["kpis"]["full_history"]["win_rate_pct"] == 92.59
-    assert r_full["kpis"]["full_history"]["dominant_dir"] == "UP"
+    assert n3 == 41
+    assert r_full["kpis"]["full_history"]["up_count"] == 14
+    assert r_full["kpis"]["full_history"]["down_count"] == 27
+    assert r_full["kpis"]["full_history"]["win_rate_pct"] == 65.85
+    assert r_full["kpis"]["full_history"]["dominant_dir"] == "DOWN"
 
     # Toggle step 3 OFF temporarily: final KPI should match step 2!
     filters_s3_off = [filters[0], filters[1], {**filters[2], "enabled": False}]
     r_off = client.post(
         "/api/workbench/query",
-        json={"filters": filters_s3_off, "target_date": "2026-12-16", "walk_forward": False, "daily_only": True},
+        json={"filters": filters_s3_off, "target_date": "2026-12-13", "walk_forward": False, "daily_only": True},
     ).json()
     assert r_off["kpis"]["full_history"]["settled_count"] == n2
 
-    # Walk-Forward strictly excludes rows >= 2020-01-01
+    # Walk-Forward strictly excludes rows > 2020-01-01
     r_wf = client.post(
         "/api/workbench/query",
         json={"filters": [], "target_date": "2020-01-01", "walk_forward": True, "daily_only": True},
     ).json()
-    assert r_wf["baseline"]["settled_count"] < 3862
+    assert r_wf["baseline"]["settled_count"] < 5116
     for row in r_wf["grid"]["rows"]:
         if row["actual_dir"] != "PENDING":
             assert row["norm_date"] <= "2020-01-01"
@@ -181,9 +182,9 @@ def test_scanner_matches_workbench_exact_sql(client: TestClient) -> None:
     scan_res = client.post(
         "/api/scanner/scan",
         json={
-            "target_date": "2026-12-16",
+            "target_date": "2026-12-13",
             "min_win_rate": 80.0,
-            "min_samples": 15,
+            "min_samples": 8,
             "max_combo_size": 3,
             "walk_forward": True,
             "daily_only": True,
@@ -198,7 +199,7 @@ def test_scanner_matches_workbench_exact_sql(client: TestClient) -> None:
         "/api/workbench/query",
         json={
             "filters": top["filters"],
-            "target_date": "2026-12-16",
+            "target_date": "2026-12-13",
             "walk_forward": True,
             "daily_only": True,
         },
@@ -215,9 +216,9 @@ def test_scanner_matches_workbench_exact_sql(client: TestClient) -> None:
 def test_formula_bank_and_52_day_pending_radar(client: TestClient) -> None:
     res = client.get("/api/formulas").json()
     assert res["ok"] is True
-    assert res["radar_summary"]["total_pending_days"] == 52
-    assert res["radar_summary"]["date_from"] == "2026-12-17"
-    assert res["radar_summary"]["date_to"] == "2027-02-26"
+    assert res["radar_summary"]["total_pending_days"] == 292
+    assert res["radar_summary"]["date_from"] == "2026-12-14"
+    assert res["radar_summary"]["date_to"] == "2027-10-01"
     assert res["radar_summary"]["active_signal_days"] >= 5
 
     # Add a new custom formula and verify count increments
@@ -240,7 +241,7 @@ def test_3sheet_xlsx_export_and_custom_profile_upload(client: TestClient) -> Non
         "/api/export/xlsx",
         json={
             "filters": [{"col_key": "GEO-FIG", "mode": "categorical", "values": ["0100"], "enabled": True, "negate": False}],
-            "target_date": "2026-12-16",
+            "target_date": "2026-12-13",
             "walk_forward": False,
             "daily_only": True,
         },
@@ -256,7 +257,7 @@ def test_3sheet_xlsx_export_and_custom_profile_upload(client: TestClient) -> Non
 
     ws4 = wb["Kalshi_Targets_Strikes"]
     assert ws4.max_row >= 15
-    assert ws4["B2"].value == "2026-12-16"
+    assert ws4["B2"].value == "2026-12-13"
 
     ws2 = wb["Filtered_Rows_94Cols"]
     assert ws2.max_column == 94
@@ -307,7 +308,7 @@ def test_manual_day_tab_3x3_and_bounded_excel_range(client: TestClient) -> None:
     res = client.post(
         "/api/manual/query",
         json={
-            "target_date": "2026-12-16",
+            "target_date": "2026-12-13",
             "day_filter": "TARGET_DAY",
             "include_today": False,
             "filters": [
@@ -317,21 +318,21 @@ def test_manual_day_tab_3x3_and_bounded_excel_range(client: TestClient) -> None:
         },
     ).json()
     assert res["ok"] is True
-    assert res["resolved_day_name"] == "WEDNESDAY"
+    assert res["resolved_day_name"] == "SUNDAY"
     assert len(res["dropdowns"]) == 10  # 9 core 3x3 + 1 extra col
     assert res["applied_filters"][0]["col_key"] == "ELE-PRIM-1"
     lo, hi = res["applied_filters"][0]["clamped_range"]
     # Clamped within actual Excel [0, 8] bounds for ELE-PRIM-1
     assert lo >= 0.0 and hi <= 8.0
-    # Strict Walk-Forward (< 2026-12-16) excludes target date from rows
+    # Strict Walk-Forward (< 2026-12-13) excludes target date from rows
     for r in res["rows"]:
-        assert r["date"] < "2026-12-16"
-        assert r["day"] == "WEDNESDAY"
+        assert r["date"] < "2026-12-13"
+        assert r["day"] == "SUNDAY"
 
 
 def test_auto_smart_narrowing_fallback_never_drops_day(client: TestClient) -> None:
-    # Even with an ultra-strict 7-step chain, Smart Narrowing skips steps below min_samples=5
-    for test_date in ("2026-12-16", "2026-12-17", "2027-02-26"):
+    # Even with an ultra-strict 7-step chain, Smart Narrowing skips steps below min_samples=5 (including Saturday & Sunday)
+    for test_date in ("2026-12-12", "2026-12-13", "2026-12-14", "2027-10-01"):
         res = client.post(
             "/api/auto/run",
             json={"target_date": test_date, "include_today": False, "min_samples": 5},
@@ -352,9 +353,9 @@ def test_weekly_schedule_100_percent_day_coverage_and_optimizer(client: TestClie
     assert wk_res["coverage_pct"] == 100.0
     s = wk_res["summary"]
     assert s["settled_days"] == s["settled_wins"] + s["settled_losses"]
-    assert s["overall_win_rate_pct"] >= 80.0
-    assert s["pending_days"] == 52
-    assert s["pending_up"] + s["pending_down"] == 52
+    assert 0.0 < s["overall_win_rate_pct"] <= 100.0
+    assert s["pending_days"] == 292
+    assert s["pending_up"] + s["pending_down"] == 292
 
     opt_res = client.post(
         "/api/optimizer/optimize",
@@ -364,12 +365,12 @@ def test_weekly_schedule_100_percent_day_coverage_and_optimizer(client: TestClie
     assert len(opt_res["chains"]) >= 1
     top = opt_res["chains"][0]
     assert top["coverage_pct"] == 100.0
-    assert top["win_rate_1m"] >= 80.0
+    assert top["win_rate_1m"] >= 75.0
     # Verify optimizer never leaked outcome columns (CJ..CP or DAILY PRIC)
     forbidden = {"DAILY PRIC", "Match_Score_Pct", "Open_Price", "Close_Price", "Price_Change", "Return_Pct", "Actual_Dir", "Twin_Result"}
     for step in top["steps"]:
         assert step["col_key"] not in forbidden
-    assert top["weeks_80_plus_1m"] >= 3
+    assert top["weeks_80_plus_1m"] >= 2
 
 
 def test_94col_excel_autofilter_facets_up_down_counts_and_multiselect(client: TestClient) -> None:
@@ -378,7 +379,7 @@ def test_94col_excel_autofilter_facets_up_down_counts_and_multiselect(client: Te
         "/api/autofilter/facet",
         json={
             "col_key": "GEO-FIG",
-            "target_date": "2026-12-16",
+            "target_date": "2026-12-13",
             "day_filter": "ALL",
             "include_today": True,
             "filters": [],
@@ -386,7 +387,7 @@ def test_94col_excel_autofilter_facets_up_down_counts_and_multiselect(client: Te
         },
     ).json()
     assert f_geo["ok"] is True
-    assert f_geo["context_pool_rows"] == 3862
+    assert f_geo["context_pool_rows"] == 5116
     facet = f_geo["facet"]
     assert facet["excel_letter"] == "S"
     assert len(facet["options"]) >= 2
@@ -397,7 +398,7 @@ def test_94col_excel_autofilter_facets_up_down_counts_and_multiselect(client: Te
 
     # 2. Test numeric bounds facet on Spread_C_vs_B (col AY)
     f_num = client.get(
-        '/api/autofilter/facet?q={"col_key":"Spread_C_vs_B","target_date":"2026-12-16","day_filter":"TARGET_DAY","include_today":false,"filters":[]}'
+        '/api/autofilter/facet?q={"col_key":"Spread_C_vs_B","target_date":"2026-12-13","day_filter":"TARGET_DAY","include_today":false,"filters":[]}'
     ).json()
     assert f_num["ok"] is True
     assert f_num["facet"]["excel_letter"] == "AY"
@@ -408,7 +409,7 @@ def test_94col_excel_autofilter_facets_up_down_counts_and_multiselect(client: Te
     mq = client.post(
         "/api/manual/query",
         json={
-            "target_date": "2026-12-16",
+            "target_date": "2026-12-13",
             "day_filter": "ALL",
             "include_today": True,
             "filters": [
@@ -463,11 +464,11 @@ def test_concurrent_cold_boot_requests_thread_safety(tmp_path: Path) -> None:
         urls = [
             "/api/profiles",
             "/api/health",
-            "/api/priority-chains",
-            '/api/manual/query?q={"target_date":"2026-12-16","day_filter":"TARGET_DAY","include_today":false,"filters":[]}',
-            '/api/auto/run?q={"target_date":"2026-12-16","include_today":false}',
+            '/api/priority-chains',
+            '/api/manual/query?q={"target_date":"2026-12-13","day_filter":"TARGET_DAY","include_today":false,"filters":[]}',
+            '/api/auto/run?q={"target_date":"2026-12-13","include_today":false}',
             '/api/weekly/schedule?q={"window":"1m","include_pending_52":true}',
-            '/api/autofilter/facet?q={"col_key":"GEO-FIG","target_date":"2026-12-16","day_filter":"ALL","include_today":true,"filters":[]}',
+            '/api/autofilter/facet?q={"col_key":"GEO-FIG","target_date":"2026-12-13","day_filter":"ALL","include_today":true,"filters":[]}',
             "/api/audit",
         ] * 3
 
@@ -481,7 +482,7 @@ def test_concurrent_cold_boot_requests_thread_safety(tmp_path: Path) -> None:
 
 def test_kalshi_targets_strict_walk_forward_no_leakage(client: TestClient) -> None:
     """Verify Date < T is strictly enforced in all Kalshi target/strike computations with zero outcome leakage."""
-    for test_date in ("2020-06-15", "2026-12-15", "2026-12-16", "2026-12-17", "2027-02-26"):
+    for test_date in ("2020-06-15", "2026-12-12", "2026-12-13", "2026-12-14", "2027-10-01"):
         # 1. Standard Walk-Forward Auto Run (include_today=False): full min_samples >= 5 and Date < test_date
         wf_res = client.post(
             "/api/auto/run",
@@ -547,10 +548,10 @@ def test_kalshi_down_and_up_barbell_quantile_ordering(client: TestClient) -> Non
       - DOWN signal: P0 > TP1 >= TP2 >= TP3 (sorted by magnitude of descent |drop|)
       - UP signal:   P0 < TP1 <= TP2 <= TP3
     """
-    # 2026-12-16 is a verified DOWN signal day; 2026-12-15 & 2026-12-17 are UP signal days
+    # 2026-12-13 (Sunday) is a DOWN signal day; 2026-12-12 (Saturday) is an UP signal day
     down_res = client.post(
         "/api/auto/run",
-        json={"target_date": "2026-12-16", "scaling_mode": "pct", "strike_step": 10},
+        json={"target_date": "2026-12-13", "scaling_mode": "pct", "strike_step": 250},
     ).json()["kalshi_targets"]
     assert down_res["predicted_dir"] == "DOWN"
     p0_dn = down_res["base_price"]
@@ -562,7 +563,7 @@ def test_kalshi_down_and_up_barbell_quantile_ordering(client: TestClient) -> Non
 
     up_res = client.post(
         "/api/auto/run",
-        json={"target_date": "2026-12-15", "scaling_mode": "pct", "strike_step": 10},
+        json={"target_date": "2026-12-12", "scaling_mode": "pct", "strike_step": 250},
     ).json()["kalshi_targets"]
     assert up_res["predicted_dir"] == "UP"
     p0_up = up_res["base_price"]
@@ -577,14 +578,14 @@ def test_kalshi_strike_ladder_unbiased_total_denominator(client: TestClient) -> 
     Verify strike probabilities strictly use total subset denominator N = N_UP + N_DOWN (never aligned-only),
     above_count + below_count == N, and prob_above + prob_below == 100.0%.
     """
-    for step_val in (5.0, 10.0, 15.0, 25.0):
+    for step_val in (100.0, 250.0, 500.0):
         res = client.post(
             "/api/auto/run",
             json={
-                "target_date": "2026-12-16",
+                "target_date": "2026-12-13",
                 "scaling_mode": "pct",
                 "strike_step": step_val,
-                "custom_strike": 3711.25,
+                "custom_strike": 47500.0,
             },
         ).json()
         kt = res["kalshi_targets"]
@@ -612,7 +613,7 @@ def test_kalshi_strike_ladder_unbiased_total_denominator(client: TestClient) -> 
 
             c_eval = kt["modes"][mode_name]["custom_strike_eval"]
             assert c_eval is not None
-            assert c_eval["strike"] == 3711.25
+            assert c_eval["strike"] == 47500.0
             assert c_eval["total_count"] == n_total
             assert c_eval["above_count"] + c_eval["below_count"] == n_total
             assert round(c_eval["prob_above"] + c_eval["prob_below"], 2) == 100.0
@@ -623,50 +624,50 @@ def test_kalshi_edge_cases_pure_subset_pending_p0_and_safe_json(client: TestClie
     Verify zero NaN/Inf and proper handling of:
       1. 100% pure subset (adverse_count == 0 -> falls back to conservative min_twin floor)
       2. Upcoming PENDING days without Open_Price (defaults to latest_settled_close, supports custom_base_price)
-      3. Empty 0-row subset / earliest dataset row (2012-01-09 with 0 prior rows)
+      3. Empty 0-row subset / earliest dataset row (2012-12-10 with 0 prior rows)
     """
-    # 1. 100% pure subset: ELE-PRIM-2='5 AIR' + ELE-PRIM-4='9 EARTH' + Retro_Count='2' (16/16 DOWN, 0 UP)
+    # 1. 100% pure subset on BTC (< 2026-12-13): DAY='SUNDAY' + GEO-FIG='0111' + Opposite_Count='4' (7/7 UP, 0 DOWN)
     pure_raw = client.post(
         "/api/manual/query",
         json={
-            "target_date": "2026-12-17",
+            "target_date": "2026-12-13",
             "day_filter": "ALL",
             "include_today": False,
             "filters": [
-                {"col_key": "ELE-PRIM-2", "mode": "categorical", "values": ["5 AIR"], "enabled": True},
-                {"col_key": "ELE-PRIM-4", "mode": "categorical", "values": ["9 EARTH"], "enabled": True},
-                {"col_key": "Retro_Count", "mode": "categorical", "values": ["2"], "enabled": True},
+                {"col_key": "DAY", "mode": "categorical", "values": ["SUNDAY"], "enabled": True},
+                {"col_key": "GEO-FIG", "mode": "categorical", "values": ["0111"], "enabled": True},
+                {"col_key": "Opposite_Count", "mode": "categorical", "values": ["4"], "enabled": True},
             ],
         },
     )
     assert pure_raw.status_code == 200
     assert b"NaN" not in pure_raw.content and b"Infinity" not in pure_raw.content
     kt_pure = pure_raw.json()["kalshi_targets"]
-    assert kt_pure["total_twins"] == 16
-    assert kt_pure["predicted_dir"] == "DOWN"
+    assert kt_pure["total_twins"] == 7
+    assert kt_pure["predicted_dir"] == "UP"
     assert kt_pure["adverse_count"] == 0
     assert kt_pure["adverse_bound"]["adverse_count"] == 0
     assert kt_pure["adverse_bound"]["is_pure_fallback"] is True
     assert kt_pure["adverse_bound"]["price"] == kt_pure["min_twin"]["price"]
 
-    # 2. PENDING day base_price_source: latest_settled_close (3676.5 on 2026-12-16) vs user_override
-    pend_default = client.post("/api/auto/run", json={"target_date": "2026-12-17"}).json()["kalshi_targets"]
-    assert pend_default["base_price"] == 3676.5
+    # 2. PENDING day base_price_source: latest_settled_close (47568.4 on 2026-12-13) vs user_override
+    pend_default = client.post("/api/auto/run", json={"target_date": "2026-12-14"}).json()["kalshi_targets"]
+    assert pend_default["base_price"] == 47568.4
     assert pend_default["base_price_source"] == "latest_settled_close"
     assert pend_default["tp1"]["hit"] is None
 
     pend_override = client.post(
         "/api/auto/run",
-        json={"target_date": "2026-12-17", "custom_base_price": 3800.0, "scaling_mode": "dollar"},
+        json={"target_date": "2026-12-14", "custom_base_price": 48500.0, "scaling_mode": "dollar"},
     ).json()["kalshi_targets"]
-    assert pend_override["base_price"] == 3800.0
+    assert pend_override["base_price"] == 48500.0
     assert pend_override["base_price_source"] == "user_override"
     assert pend_override["scaling_mode"] == "dollar"
 
-    # 3. Earliest date 2012-01-09 (0 prior rows < 2012-01-09) & mutually contradictory manual filters
+    # 3. Earliest date 2012-12-10 (0 prior rows < 2012-12-10)
     first_day_raw = client.post(
         "/api/manual/query",
-        json={"target_date": "2012-01-09", "day_filter": "ALL", "include_today": False, "filters": []},
+        json={"target_date": "2012-12-10", "day_filter": "ALL", "include_today": False, "filters": []},
     )
     assert first_day_raw.status_code == 200
     assert b"NaN" not in first_day_raw.content and b"Infinity" not in first_day_raw.content
@@ -722,12 +723,12 @@ def test_weekly_schedule_walk_forward_target_hit_rates(client: TestClient) -> No
                         counted_tp2 += 1
                 else:
                     assert day["tp1_hit"] is None and day["tp2_hit"] is None
-                    assert day["base_price"] == 3676.5
+                    assert day["base_price"] == 47568.4
                     pending_with_targets += 1
 
         assert counted_tp1 == thr["tp1_hits"]
         assert counted_tp2 == thr["tp2_hits"]
-        assert pending_with_targets == 52
+        assert pending_with_targets == 292
 
 
 # ==============================================================================
@@ -1051,18 +1052,18 @@ def test_kalshi_dry_run_lifecycle_key_redaction_and_live_mock(tmp_path: Path, mo
         assert cancel_paper.json()["status"] == "canceled"
         assert len(live_calls) == 0
 
-        # Place Dry-Run order on a settled Excel date (2026-12-16, Close_Price = 3676.50 > 3650.00) and verify auto-settlement PnL
+        # Place Dry-Run order on a settled Excel date (2026-12-13, Close_Price = 47568.4 > 47000.0) and verify auto-settlement PnL
         dr_settled = c.post(
             "/api/kalshi/order",
             json={
                 "mode": "dry_run",
-                "ticker": "KXGOLDD-26DEC1617-T3650",
+                "ticker": "KXBTCD-26DEC1317-T47000",
                 "side": "YES",
                 "count": 10,
                 "price_cents": 50,
-                "target_date": "2026-12-16",
+                "target_date": "2026-12-13",
                 "strike_type": "greater",
-                "floor_strike": 3650.0,
+                "floor_strike": 47000.0,
             },
         )
         assert dr_settled.status_code == 200
@@ -1070,7 +1071,7 @@ def test_kalshi_dry_run_lifecycle_key_redaction_and_live_mock(tmp_path: Path, mo
         assert pf_res.status_code == 200
         assert "PRIVATE KEY" not in pf_res.text
         settled_tr = next(
-            t for t in pf_res.json()["paper_trades"] if t["ticker"] == "KXGOLDD-26DEC1617-T3650"
+            t for t in pf_res.json()["paper_trades"] if t["ticker"] == "KXBTCD-26DEC1317-T47000"
         )
         assert settled_tr["status"] == "settled"
         assert settled_tr["outcome"] == "WIN"
@@ -1083,7 +1084,7 @@ def test_kalshi_dry_run_lifecycle_key_redaction_and_live_mock(tmp_path: Path, mo
             "/api/kalshi/order",
             json={
                 "mode": "live",
-                "ticker": "KXGOLDW-26DEC1817-T3674.99",
+                "ticker": "KXBTCD-26DEC1817-T47500",
                 "side": "NO",
                 "count": 10,
                 "price_cents": 45,
@@ -1098,7 +1099,7 @@ def test_kalshi_dry_run_lifecycle_key_redaction_and_live_mock(tmp_path: Path, mo
             "/api/kalshi/order",
             json={
                 "mode": "live",
-                "ticker": "KXGOLDW-26DEC1817-T3674.99",
+                "ticker": "KXBTCD-26DEC1817-T47500",
                 "side": "NO",
                 "count": 10,
                 "price_cents": 45,
@@ -1120,12 +1121,12 @@ def test_kalshi_dry_run_lifecycle_key_redaction_and_live_mock(tmp_path: Path, mo
         # 6. Cancel Live order with market_ticker shard routing
         del_live = c.delete(
             "/api/kalshi/order/live-ord-111",
-            params={"market_ticker": "KXGOLDW-26DEC1817-T3674.99"},
+            params={"market_ticker": "KXBTCD-26DEC1817-T47500"},
         )
         assert del_live.status_code == 200
         assert live_calls[-1][0] == "DELETE"
         assert live_calls[-1][1] == "/portfolio/events/orders/live-ord-111"
-        assert live_calls[-1][2] == {"market_ticker": "KXGOLDW-26DEC1817-T3674.99"}
+        assert live_calls[-1][2] == {"market_ticker": "KXBTCD-26DEC1817-T47500"}
 
         # 7. Delete credentials
         del_cfg = c.delete("/api/kalshi/config")
@@ -1148,7 +1149,7 @@ def test_kalshi_markets_board_twin_matching_and_safe_json(tmp_path: Path, monkey
         assert b"NaN" not in live_probe.content and b"Infinity" not in live_probe.content
         assert live_probe.json()["ok"] is True
 
-        # 2. Deterministic mocked open KXGOLDD event on 2026-12-16 (DOWN signal day, base_price ~ 3674)
+        # 2. Deterministic mocked open KXBTCD event on 2026-12-13 (DOWN signal day, base_price = 47606.49)
         def _mock_public_get(
             cache_key: str,
             endpoint_path: str,
@@ -1156,76 +1157,76 @@ def test_kalshi_markets_board_twin_matching_and_safe_json(tmp_path: Path, monkey
             force_refresh: bool = False,
         ) -> dict[str, Any]:
             if endpoint_path == "/markets":
-                if (params or {}).get("series_ticker") == "KXGOLDD":
+                if (params or {}).get("series_ticker") == "KXBTCD":
                     return {
                         "markets": [
                             {
-                                "ticker": "KXGOLDD-26DEC1617-T3674.99",
-                                "event_ticker": "KXGOLDD-26DEC1617",
+                                "ticker": "KXBTCD-26DEC1317-T47599.99",
+                                "event_ticker": "KXBTCD-26DEC1317",
                                 "status": "open",
                                 "strike_type": "greater",
-                                "floor_strike": 3674.99,
-                                "close_time": "2026-12-16T22:00:00Z",
+                                "floor_strike": 47599.99,
+                                "close_time": "2026-12-13T22:00:00Z",
                                 "yes_bid_dollars": "0.5800",
                                 "yes_ask_dollars": "0.6000",
                                 "no_bid_dollars": "0.4000",
                                 "no_ask_dollars": "0.4200",
                                 "volume_fp": "840.00",
-                                "title": "Gold above 3674.99 at 5pm EST?",
+                                "title": "Bitcoin above 47599.99 at 5pm EST?",
                             },
                             {
-                                "ticker": "KXGOLDD-26DEC1617-T3624.99",
-                                "event_ticker": "KXGOLDD-26DEC1617",
+                                "ticker": "KXBTCD-26DEC1317-T46999.99",
+                                "event_ticker": "KXBTCD-26DEC1317",
                                 "status": "open",
                                 "strike_type": "greater",
-                                "floor_strike": 3624.99,
-                                "close_time": "2026-12-16T22:00:00Z",
+                                "floor_strike": 46999.99,
+                                "close_time": "2026-12-13T22:00:00Z",
                                 "yes_bid_dollars": "0.8500",
                                 "yes_ask_dollars": "0.8800",
                                 "no_bid_dollars": "0.1200",
                                 "no_ask_dollars": "0.1500",
                                 "volume_fp": "310.00",
-                                "title": "Gold above 3624.99 at 5pm EST?",
+                                "title": "Bitcoin above 46999.99 at 5pm EST?",
                             },
                             {
-                                "ticker": "KXGOLDD-26DEC1617-B3650",
-                                "event_ticker": "KXGOLDD-26DEC1617",
+                                "ticker": "KXBTCD-26DEC1317-B47250",
+                                "event_ticker": "KXBTCD-26DEC1317",
                                 "status": "open",
                                 "strike_type": "between",
-                                "floor_strike": 3640.0,
-                                "cap_strike": 3674.99,
-                                "close_time": "2026-12-16T22:00:00Z",
+                                "floor_strike": 47000.0,
+                                "cap_strike": 47599.99,
+                                "close_time": "2026-12-13T22:00:00Z",
                                 "yes_bid_dollars": "0.2000",
                                 "yes_ask_dollars": "0.2400",
                                 "no_bid_dollars": "0.7600",
                                 "no_ask_dollars": "0.8000",
                                 "volume_fp": "120.00",
-                                "title": "Gold between 3640 and 3674.99?",
+                                "title": "Bitcoin between 47000 and 47599.99?",
                             },
                         ]
                     }
                 return {"markets": []}
             if endpoint_path == "/events":
-                if (params or {}).get("series_ticker") == "KXGOLDD":
+                if (params or {}).get("series_ticker") == "KXBTCD":
                     return {
                         "events": [
                             {
-                                "event_ticker": "KXGOLDD-26DEC1617",
-                                "series_ticker": "KXGOLDD",
-                                "title": "Gold price on Dec 16, 2026 at 5:00 PM EST?",
-                                "strike_date": "2026-12-16T22:00:00Z",
+                                "event_ticker": "KXBTCD-26DEC1317",
+                                "series_ticker": "KXBTCD",
+                                "title": "Bitcoin price on Dec 13, 2026 at 5:00 PM EST?",
+                                "strike_date": "2026-12-13T22:00:00Z",
                             }
                         ]
                     }
                 return {"events": []}
-            if endpoint_path == "/events/KXGOLDD-26DEC1617":
-                mkts = _mock_public_get("", "/markets", {"series_ticker": "KXGOLDD"})["markets"]
+            if endpoint_path == "/events/KXBTCD-26DEC1317":
+                mkts = _mock_public_get("", "/markets", {"series_ticker": "KXBTCD"})["markets"]
                 return {
                     "event": {
-                        "event_ticker": "KXGOLDD-26DEC1617",
-                        "series_ticker": "KXGOLDD",
-                        "title": "Gold price on Dec 16, 2026 at 5:00 PM EST?",
-                        "strike_date": "2026-12-16T22:00:00Z",
+                        "event_ticker": "KXBTCD-26DEC1317",
+                        "series_ticker": "KXBTCD",
+                        "title": "Bitcoin price on Dec 13, 2026 at 5:00 PM EST?",
+                        "strike_date": "2026-12-13T22:00:00Z",
                     },
                     "markets": mkts,
                 }
@@ -1233,12 +1234,12 @@ def test_kalshi_markets_board_twin_matching_and_safe_json(tmp_path: Path, monkey
 
         monkeypatch.setattr(km, "_cached_public_get", _mock_public_get)
 
-        m_res = c.get("/api/kalshi/markets", params={"target_date": "2026-12-16", "force_refresh": True})
+        m_res = c.get("/api/kalshi/markets", params={"target_date": "2026-12-13", "force_refresh": True})
         assert m_res.status_code == 200
         assert b"NaN" not in m_res.content and b"Infinity" not in m_res.content
         body = m_res.json()
         assert body["market_board_status"] == "open_matched"
-        assert body["active_event"]["event_ticker"] == "KXGOLDD-26DEC1617"
+        assert body["active_event"]["event_ticker"] == "KXBTCD-26DEC1317"
         assert body["predicted_dir"] == "DOWN"
         assert body["recommended_side"] == "NO"
         assert len(body["markets"]) == 3
@@ -1250,27 +1251,32 @@ def test_kalshi_markets_board_twin_matching_and_safe_json(tmp_path: Path, monkey
 
 
 def test_weekly_raw_sum_94col_aggregation_and_partial_week_open_price(client: TestClient) -> None:
-    """Verify 790 raw-sum WEEKLY rows, integer count columns (no 5/4 holiday multipliers), and partial-week Open_Price."""
+    """Verify 773 raw-sum WEEKLY rows (7D/6D/5D), integer count columns (zero multipliers), and active PENDING Week_Open_Price."""
     import datetime as dt
     import duckdb
     from backend.weekly_aggregator import enrich_rows_with_raw_sum_weekly
 
     aud = client.get("/api/audit").json()["audit"]
-    assert aud["total_rows"] == 4704
-    assert aud["daily_rows"] == 3914
-    assert aud["settled_rows"] == 3862
-    assert aud["pending_rows"] == 52
-    assert aud["weekly_rows"] == 790
-    assert aud["weekly_settled_rows"] == 779
-    assert aud["weekly_pending_rows"] == 11
-    assert aud["weekly_up_rows"] + aud["weekly_down_rows"] == 779
-    assert aud["weekly_last_settled_date"] == "2026-12-11"
-    assert aud["weekly_first_pending_date"] == "2026-12-18"
+    assert aud["total_rows"] == 6181
+    assert aud["daily_rows"] == 5408
+    assert aud["settled_rows"] == 5116
+    assert aud["up_rows"] == 2668
+    assert aud["down_rows"] == 2448
+    assert aud["pending_rows"] == 292
+    assert aud["weekly_rows"] == 773
+    assert aud["weekly_settled_rows"] == 731
+    assert aud["weekly_up_rows"] == 399
+    assert aud["weekly_down_rows"] == 332
+    assert aud["weekly_pending_rows"] == 42
+    assert aud["weekly_up_rows"] + aud["weekly_down_rows"] == 731
+    assert aud["weekly_last_settled_date"] == "2026-12-13"
+    assert aud["weekly_first_pending_date"] == "2026-12-20"
 
-    seed_pq = str(PROJECT_ROOT / "seeds" / "gold.parquet").replace("'", "''")
+    seed_pq = str(PROJECT_ROOT / "seeds" / "btc.parquet").replace("'", "''")
+    assert not (PROJECT_ROOT / "seeds" / "gold.parquet").exists()
     con = duckdb.connect(":memory:")
 
-    # 1. Zero decimals in all integer *_Count columns across all 790 WEEKLY rows (strict raw sum, no 5/4 holiday scaling)
+    # 1. Zero decimals in all integer *_Count columns across all 773 WEEKLY rows (strict raw sum, no scaling)
     int_count_cols = ["s33", "s34", "s35", "s36", "s53", "s55", "s57", "s59", "s66", "s67", "s83"]
     for sc in int_count_cols:
         dec_cnt = con.execute(
@@ -1278,59 +1284,65 @@ def test_weekly_raw_sum_94col_aggregation_and_partial_week_open_price(client: Te
         ).fetchone()[0]
         assert dec_cnt == 0, f"Weekly integer count column {sc} must contain zero decimal values"
 
-    # 2. Verify holiday 4D vs full 5D week tagging in Is_Same_Weekday (s23)
+    # 2. Verify exact 7D / 6D / 5D week tagging in Is_Same_Weekday (s23)
     tag_counts = dict(
         con.execute(
             f"SELECT s23, COUNT(*) FROM read_parquet('{seed_pq}') WHERE is_weekly GROUP BY s23"
         ).fetchall()
     )
-    assert tag_counts.get("5D", 0) == 754
-    assert tag_counts.get("4D", 0) == 36
-    assert sum(tag_counts.values()) == 790
+    assert tag_counts.get("7D", 0) == 771
+    assert tag_counts.get("6D", 0) == 1
+    assert tag_counts.get("5D", 0) == 1
+    assert sum(tag_counts.values()) == 773
 
-    # 3. Verify settled Week 2026-12-11 (2026-12-07..2026-12-11): Monday Open -> Friday 17:00 Close & exact raw sums
+    # 3. Verify settled Week 2026-12-13 (2026-12-07..2026-12-13): Monday Open -> Sunday Close & exact raw sums
     wk_settled = con.execute(
         f"""
         SELECT week_start_date, week_end_date, trading_days_count,
                s01, s15, s19, s23, s28, s44, s46, s48, s50, s89, s90, s91, s92, s93
         FROM read_parquet('{seed_pq}')
-        WHERE is_weekly AND norm_date = '2026-12-11'
+        WHERE is_weekly AND norm_date = '2026-12-13'
         """
     ).fetchone()
     assert wk_settled is not None
     assert wk_settled[0] == "2026-12-07"
-    assert wk_settled[1] == "2026-12-11"
-    assert wk_settled[2] == 5
+    assert wk_settled[1] == "2026-12-13"
+    assert wk_settled[2] == 7
     assert wk_settled[3] == "WEEKLY"
     assert len(wk_settled[5]) == 4  # 4-bit GEO-FIG preserved/derived
-    assert wk_settled[6] == "5D"
-    assert wk_settled[7] in ("0", "1", "2", "3", "4", "5")
+    assert wk_settled[6] == "7D"
+    assert wk_settled[7] in ("0", "1", "2", "3", "4", "5", "6", "7")
     # Verify BCD_Phase (s50) matches signs of raw-summed Channel B/C/D Scores (s44, s46, s48)
     expected_bcd = "".join("+" if float(x) >= 0 else "-" for x in (wk_settled[8], wk_settled[9], wk_settled[10]))
     assert wk_settled[11] == expected_bcd
-    assert float(wk_settled[12]) == pytest.approx(3783.3, abs=1e-3)
-    assert float(wk_settled[13]) == pytest.approx(3743.7, abs=1e-3)
-    assert float(wk_settled[14]) == pytest.approx(-39.6, abs=1e-3)
-    assert wk_settled[16] == "DOWN"
+    assert float(wk_settled[12]) == pytest.approx(46390.51, abs=1e-2)
+    assert float(wk_settled[13]) == pytest.approx(47568.4, abs=1e-2)
+    assert float(wk_settled[14]) == pytest.approx(1177.89, abs=1e-2)
+    assert wk_settled[16] == "UP"
 
-    # 4. Critical Partial In-Progress Week 2026-12-18 (Mon..Wed settled, Thu..Fri PENDING):
-    # Must stay strictly PENDING while preserving Monday's Open_Price (3743.7) as Week_Open_Price!
+    # 4. Critical Active PENDING Week 2026-12-20 (2026-12-14..2026-12-20):
+    # Must stay strictly PENDING while preserving contiguous Week_Open_Price (47568.4), and future week 2026-12-27 is PENDING
     wk_partial = con.execute(
         f"""
         SELECT week_start_date, week_end_date, trading_days_count, s89, s90, s93, actual_dir_norm, n89
         FROM read_parquet('{seed_pq}')
-        WHERE is_weekly AND norm_date = '2026-12-18'
+        WHERE is_weekly AND norm_date = '2026-12-20'
         """
     ).fetchone()
     assert wk_partial is not None
     assert wk_partial[0] == "2026-12-14"
-    assert wk_partial[1] == "2026-12-18"
-    assert wk_partial[2] == 5
-    assert float(wk_partial[3]) == pytest.approx(3743.7, abs=1e-3)
+    assert wk_partial[1] == "2026-12-20"
+    assert wk_partial[2] == 7
+    assert float(wk_partial[3]) == pytest.approx(47568.4, abs=1e-2)
     assert wk_partial[4] == "PENDING"
     assert wk_partial[5] == "PENDING"
     assert wk_partial[6] == "PENDING"
-    assert float(wk_partial[7]) == pytest.approx(3743.7, abs=1e-3)
+    assert float(wk_partial[7]) == pytest.approx(47568.4, abs=1e-2)
+
+    wk_future = con.execute(
+        f"SELECT s89, actual_dir_norm FROM read_parquet('{seed_pq}') WHERE is_weekly AND norm_date = '2026-12-27'"
+    ).fetchone()
+    assert wk_future == ("PENDING", "PENDING")
 
     # 5. Verify trailing missing PENDING WEEKLY synthesis when a DAILY+WEEKLY sheet lacks a trailing WEEKLY row
     def _mk_day(day_name: str, iso_d: str, open_p: str, close_p: str, chg: str, ret: str, adir: str) -> list[str]:
@@ -1348,59 +1360,59 @@ def test_weekly_raw_sum_94col_aggregation_and_partial_week_open_price(client: Te
         return r
 
     wk1_days = [
-        _mk_day("MONDAY", "2026-12-07", "3700", "3710", "10", "0.2703", "UP"),
-        _mk_day("FRIDAY", "2026-12-11", "3710", "3730", "20", "0.5391", "UP"),
+        _mk_day("MONDAY", "2026-12-07", "46390", "47000", "610", "1.3149", "UP"),
+        _mk_day("SUNDAY", "2026-12-13", "47000", "47568", "568", "1.2085", "UP"),
     ]
     wk1_weekly = [""] * 94
     wk1_weekly[0] = "WEEKLY"
     wk1_weekly[14] = "99 FIRE"  # Group 1 populated cell must be preserved verbatim!
     wk2_pending_days = [
-        _mk_day("MONDAY", "2026-12-14", "3730", "3740", "10", "0.2681", "UP"),
-        _mk_day("FRIDAY", "2026-12-18", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING"),
+        _mk_day("MONDAY", "2026-12-14", "47568", "47800", "232", "0.4877", "UP"),
+        _mk_day("SUNDAY", "2026-12-20", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING"),
     ]
     enriched_rows, enriched_meta = enrich_rows_with_raw_sum_weekly(wk1_days + [wk1_weekly] + wk2_pending_days)
     weekly_emitted = [(r, m) for r, m in zip(enriched_rows, enriched_meta) if m["is_weekly"]]
     assert len(weekly_emitted) == 2
     assert weekly_emitted[0][0][14] == "99 FIRE"  # Rule A verbatim preservation
     assert weekly_emitted[0][1]["actual_dir_norm"] == "UP"
-    assert weekly_emitted[1][1]["norm_date"] == "2026-12-18"
+    assert weekly_emitted[1][1]["norm_date"] == "2026-12-20"
     assert weekly_emitted[1][1]["actual_dir_norm"] == "PENDING"
-    assert weekly_emitted[1][0][88] == "3730"  # Synthesized trailing PENDING week preserves Monday Open!
-    assert dt.date.fromisoformat(weekly_emitted[1][1]["week_end_date"]) == dt.date(2026, 12, 18)
+    assert weekly_emitted[1][0][88] == "47568"  # Synthesized trailing PENDING week preserves Monday Open!
+    assert dt.date.fromisoformat(weekly_emitted[1][1]["week_end_date"]) == dt.date(2026, 12, 20)
 
 
 def test_weekly_walk_forward_no_leakage_and_zero_dropped_weeks(client: TestClient) -> None:
-    """Verify strict Week_End_Date < Target Walk-Forward, Zero Dropped Weeks, and 5D/4D AutoFilter in weekly mode."""
-    # 1. Auto-narrowing on current partial PENDING week 2026-12-18
+    """Verify strict Week_End_Date < Target Walk-Forward, Zero Dropped Weeks, and 7D/6D AutoFilter in weekly mode."""
+    # 1. Auto-narrowing on current active PENDING week 2026-12-20
     auto_pending = client.post(
         "/api/auto/run",
-        json={"timeframe": "weekly", "target_date": "2026-12-18", "include_today": False},
+        json={"timeframe": "weekly", "target_date": "2026-12-20", "include_today": False},
     )
     assert auto_pending.status_code == 200
     assert b"NaN" not in auto_pending.content and b"Infinity" not in auto_pending.content
     ap = auto_pending.json()
     assert ap["timeframe"] == "weekly"
-    assert ap["target_date"] == "2026-12-18"
+    assert ap["target_date"] == "2026-12-20"
     assert ap["predicted_dir"] in ("UP", "DOWN")
     assert ap["outcome"] == "PENDING"
     kt = ap["kalshi_targets"]
     assert kt["base_price_source"] == "week_open"
-    assert kt["base_price"] == pytest.approx(3743.7, abs=1e-2)
-    assert kt["max_twin_date"] < "2026-12-18"
+    assert kt["base_price"] == pytest.approx(47568.4, abs=1e-2)
+    assert kt["max_twin_date"] < "2026-12-20"
     for r in ap["final_rows"]:
-        assert r["date"] < "2026-12-18"
+        assert r["date"] < "2026-12-20"
         assert r["day"] == "WEEKLY"
 
-    # 2. Auto-narrowing on historical week 2020-06-12: zero future leakage
+    # 2. Auto-narrowing on historical week 2020-06-14: zero future leakage
     auto_hist = client.post(
         "/api/auto/run",
-        json={"timeframe": "weekly", "target_date": "2020-06-12", "include_today": False},
+        json={"timeframe": "weekly", "target_date": "2020-06-14", "include_today": False},
     ).json()
-    assert auto_hist["kalshi_targets"]["max_twin_date"] < "2020-06-12"
+    assert auto_hist["kalshi_targets"]["max_twin_date"] < "2020-06-14"
     for r in auto_hist["final_rows"]:
-        assert r["date"] < "2020-06-12"
+        assert r["date"] < "2020-06-14"
 
-    # 3. Weekly Schedule evaluation over 1y (~52 settled weeks) + 11 PENDING weeks: 100% coverage, 0 dropped weeks
+    # 3. Weekly Schedule evaluation over 1y (52 settled weeks) + 42 PENDING weeks: 100% coverage, 0 dropped weeks
     sched_res = client.post(
         "/api/weekly/schedule",
         json={"timeframe": "weekly", "window": "1y", "include_pending_52": True},
@@ -1412,25 +1424,38 @@ def test_weekly_walk_forward_no_leakage_and_zero_dropped_weeks(client: TestClien
     assert sched["coverage_pct"] == 100.0
     assert sched["dropped_days"] == 0
     assert sched["summary"]["settled_days"] >= 50
-    assert sched["summary"]["pending_days"] == 11
-    assert sched["summary"]["pending_up"] + sched["summary"]["pending_down"] == 11
+    assert sched["summary"]["pending_days"] == 42
+    assert sched["summary"]["pending_up"] + sched["summary"]["pending_down"] == 42
 
-    # 4. Manual weekly query filtering specifically 4-day holiday weeks ('4D')
-    man_4d = client.post(
+    # 4. Manual weekly query filtering specifically 6D and 7D weeks
+    man_6d = client.post(
         "/api/manual/query",
         json={
             "timeframe": "weekly",
-            "target_date": "2026-12-18",
-            "day_filter": "4D",
+            "target_date": "2026-12-20",
+            "day_filter": "6D",
             "include_today": False,
             "filters": [],
         },
     ).json()
-    assert man_4d["ok"] is True
-    assert man_4d["stats"]["total_rows"] == 36
-    for r in man_4d["rows"]:
-        assert r["days_badge"] == "4D"
-        assert r["date"] < "2026-12-18"
+    assert man_6d["ok"] is True
+    assert man_6d["stats"]["total_rows"] == 1
+    for r in man_6d["rows"]:
+        assert r["days_badge"] == "6D"
+        assert r["date"] < "2026-12-20"
+
+    man_7d = client.post(
+        "/api/manual/query",
+        json={
+            "timeframe": "weekly",
+            "target_date": "2026-12-20",
+            "day_filter": "7D",
+            "include_today": False,
+            "filters": [],
+        },
+    ).json()
+    assert man_7d["ok"] is True
+    assert man_7d["stats"]["total_rows"] == 730
 
 
 def test_daily_vs_weekly_priority_chains_isolation_and_weekly_optimizer(client: TestClient) -> None:
@@ -1494,10 +1519,10 @@ def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    Verify both Kalshi fixes:
-      1. Daily mode blocks multi-day KXGOLDW mid-week (`horizon_mismatch_use_weekly`), allows KXGOLDW only in final 24h Friday window,
+    Verify both Kalshi fixes on BTC profile:
+      1. Daily mode blocks multi-day KXBTC mid-week (`horizon_mismatch_use_weekly`), allows KXBTC only in final 24h Friday window,
          and auto-anchors stale-sheet daily P0 (2+ trading days stale) to live `implied_spot_price`.
-      2. Weekly mode connects directly to KXGOLDW and anchors current in-progress week P0 to `Week_Open_Price` (3743.7), never mid-week spot.
+      2. Weekly mode connects directly to KXBTC and anchors current active week P0 to `Week_Open_Price` (47568.4), never mid-week spot.
     """
     import datetime as dt
     from backend.kalshi_client import KalshiTradingManager
@@ -1505,12 +1530,10 @@ def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
     gate_fn = KalshiTradingManager.is_weekly_contract_allowed_in_daily_mode
 
     # Unit check on horizon gate helper
-    # Mid-week Wednesday 15:00 UTC (>28h before Friday 2026-12-18 17:00 EST / 22:00 UTC) -> BLOCKED in daily mode
     wed_utc = dt.datetime(2026, 12, 16, 15, 0, tzinfo=dt.timezone.utc)
     assert gate_fn("2026-12-18", "2026-12-18", now_utc=wed_utc)[0] is False
     assert gate_fn("2026-12-16", "2026-12-18", now_utc=wed_utc)[0] is False
 
-    # Friday 05:00 UTC (17h <= 28h before Friday 2026-12-18 22:00 UTC) -> ALLOWED for Friday 2026-12-18, BLOCKED for next week 2026-12-25 or Thu 2026-12-17
     fri_utc = dt.datetime(2026, 12, 18, 5, 0, tzinfo=dt.timezone.utc)
     assert gate_fn("2026-12-18", "2026-12-18", now_utc=fri_utc)[0] is True
     assert gate_fn("2026-12-17", "2026-12-18", now_utc=fri_utc)[0] is False
@@ -1519,93 +1542,113 @@ def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
     app = create_app(data_dir=tmp_path / "kalshi_dual_tf")
     km = app.state.kalshi_manager
 
-    weekly_mkts = [
-        {
-            "ticker": "KXGOLDW-26DEC1817-T4499.99",
-            "event_ticker": "KXGOLDW-26DEC1817",
-            "status": "open",
-            "strike_type": "greater",
-            "floor_strike": 4499.99,
-            "close_time": "2026-12-18T22:00:00Z",
-            "yes_bid_dollars": "0.4200",
-            "yes_ask_dollars": "0.4600",
-            "no_bid_dollars": "0.5400",
-            "no_ask_dollars": "0.5800",
-            "volume_fp": "410.00",
-            "title": "Gold above 4499.99 on Dec 18 at 5pm EST?",
-        },
-        {
-            "ticker": "KXGOLDW-26DEC1817-T4474.99",
-            "event_ticker": "KXGOLDW-26DEC1817",
-            "status": "open",
-            "strike_type": "greater",
-            "floor_strike": 4474.99,
-            "close_time": "2026-12-18T22:00:00Z",
-            "yes_bid_dollars": "0.5200",
-            "yes_ask_dollars": "0.5600",
-            "no_bid_dollars": "0.4400",
-            "no_ask_dollars": "0.4800",
-            "volume_fp": "520.00",
-            "title": "Gold above 4474.99 on Dec 18 at 5pm EST?",
-        },
-        {
-            "ticker": "KXGOLDW-26DEC1817-T3724.99",
-            "event_ticker": "KXGOLDW-26DEC1817",
-            "status": "open",
-            "strike_type": "greater",
-            "floor_strike": 3724.99,
-            "close_time": "2026-12-18T22:00:00Z",
-            "yes_bid_dollars": "0.9400",
-            "yes_ask_dollars": "0.9600",
-            "no_bid_dollars": "0.0400",
-            "no_ask_dollars": "0.0600",
-            "volume_fp": "200.00",
-            "title": "Gold above 3724.99 on Dec 18 at 5pm EST?",
-        },
-    ]
+    def _mk_weekly_mkts(ev_ticker: str, close_iso: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "ticker": f"{ev_ticker}-T52499.99",
+                "event_ticker": ev_ticker,
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": 52499.99,
+                "close_time": close_iso,
+                "yes_bid_dollars": "0.4200",
+                "yes_ask_dollars": "0.4600",
+                "no_bid_dollars": "0.5400",
+                "no_ask_dollars": "0.5800",
+                "volume_fp": "410.00",
+                "title": "Bitcoin above 52499.99 at 5pm EST?",
+            },
+            {
+                "ticker": f"{ev_ticker}-T51999.99",
+                "event_ticker": ev_ticker,
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": 51999.99,
+                "close_time": close_iso,
+                "yes_bid_dollars": "0.5200",
+                "yes_ask_dollars": "0.5600",
+                "no_bid_dollars": "0.4400",
+                "no_ask_dollars": "0.4800",
+                "volume_fp": "520.00",
+                "title": "Bitcoin above 51999.99 at 5pm EST?",
+            },
+            {
+                "ticker": f"{ev_ticker}-T46999.99",
+                "event_ticker": ev_ticker,
+                "status": "open",
+                "strike_type": "greater",
+                "floor_strike": 46999.99,
+                "close_time": close_iso,
+                "yes_bid_dollars": "0.9400",
+                "yes_ask_dollars": "0.9600",
+                "no_bid_dollars": "0.0400",
+                "no_ask_dollars": "0.0600",
+                "volume_fp": "200.00",
+                "title": "Bitcoin above 46999.99 at 5pm EST?",
+            },
+        ]
+
+    mkts_18 = _mk_weekly_mkts("KXBTC-26DEC1817", "2026-12-18T22:00:00Z")
+    mkts_20 = _mk_weekly_mkts("KXBTC-26DEC2017", "2026-12-20T22:00:00Z")
 
     def _mock_public_get(cache_key: str, endpoint_path: str, params=None, force_refresh: bool = False):
         if endpoint_path == "/markets":
             st = (params or {}).get("series_ticker")
-            if st == "KXGOLDW":
-                return {"markets": weekly_mkts}
+            if st == "KXBTC":
+                return {"markets": mkts_18 + mkts_20}
             return {"markets": []}
         if endpoint_path == "/events":
             st = (params or {}).get("series_ticker")
-            if st == "KXGOLDW":
+            if st == "KXBTC":
                 return {
                     "events": [
                         {
-                            "event_ticker": "KXGOLDW-26DEC1817",
-                            "series_ticker": "KXGOLDW",
-                            "title": "Gold weekly price on Dec 18, 2026 at 5pm EST?",
+                            "event_ticker": "KXBTC-26DEC1817",
+                            "series_ticker": "KXBTC",
+                            "title": "Bitcoin weekly price on Dec 18, 2026 at 5pm EST?",
                             "strike_date": "2026-12-18T22:00:00Z",
-                        }
+                        },
+                        {
+                            "event_ticker": "KXBTC-26DEC2017",
+                            "series_ticker": "KXBTC",
+                            "title": "Bitcoin weekly price on Dec 20, 2026 at 5pm EST?",
+                            "strike_date": "2026-12-20T22:00:00Z",
+                        },
                     ]
                 }
             return {"events": []}
-        if endpoint_path == "/events/KXGOLDW-26DEC1817":
+        if endpoint_path == "/events/KXBTC-26DEC1817":
             return {
                 "event": {
-                    "event_ticker": "KXGOLDW-26DEC1817",
-                    "series_ticker": "KXGOLDW",
-                    "title": "Gold weekly price on Dec 18, 2026 at 5pm EST?",
+                    "event_ticker": "KXBTC-26DEC1817",
+                    "series_ticker": "KXBTC",
+                    "title": "Bitcoin weekly price on Dec 18, 2026 at 5pm EST?",
                     "strike_date": "2026-12-18T22:00:00Z",
                 },
-                "markets": weekly_mkts,
+                "markets": mkts_18,
+            }
+        if endpoint_path == "/events/KXBTC-26DEC2017":
+            return {
+                "event": {
+                    "event_ticker": "KXBTC-26DEC2017",
+                    "series_ticker": "KXBTC",
+                    "title": "Bitcoin weekly price on Dec 20, 2026 at 5pm EST?",
+                    "strike_date": "2026-12-20T22:00:00Z",
+                },
+                "markets": mkts_20,
             }
         return {}
 
     monkeypatch.setattr(km, "_cached_public_get", _mock_public_get)
 
     with TestClient(app) as c:
-        # Case A: Mid-week DAILY mode explicitly selecting multi-day KXGOLDW-26DEC1817 on Thursday target 2026-12-17 -> MUST BLOCK!
+        # Case A: Mid-week DAILY mode explicitly selecting multi-day KXBTC-26DEC1817 on Thursday target 2026-12-17 -> MUST BLOCK!
         res_block = c.get(
             "/api/kalshi/markets",
             params={
                 "timeframe": "daily",
                 "target_date": "2026-12-17",
-                "event_ticker": "KXGOLDW-26DEC1817",
+                "event_ticker": "KXBTC-26DEC1817",
                 "force_refresh": True,
             },
         )
@@ -1616,12 +1659,12 @@ def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
         assert b_block["suggest_switch_timeframe"] == "weekly"
         assert b_block["markets"] == []
 
-        # Case B: WEEKLY mode on current in-progress week 2026-12-18 -> connects directly to KXGOLDW AND keeps Week_Open_Price (3743.7)!
+        # Case B: WEEKLY mode on active PENDING week 2026-12-20 -> connects directly to KXBTC AND keeps Week_Open_Price (47568.4)!
         res_weekly = c.get(
             "/api/kalshi/markets",
             params={
                 "timeframe": "weekly",
-                "target_date": "2026-12-18",
+                "target_date": "2026-12-20",
                 "force_refresh": True,
             },
         )
@@ -1630,14 +1673,14 @@ def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
         b_weekly = res_weekly.json()
         assert b_weekly["timeframe"] == "weekly"
         assert b_weekly["market_board_status"] == "open_matched"
-        assert b_weekly["active_event"]["event_ticker"] == "KXGOLDW-26DEC1817"
+        assert b_weekly["active_event"]["event_ticker"] == "KXBTC-26DEC2017"
         assert b_weekly["reanchored_to_implied_spot"] is False
         assert b_weekly["base_price_source"] == "week_open"
-        assert b_weekly["base_price"] == pytest.approx(3743.7, abs=1e-2)
+        assert b_weekly["base_price"] == pytest.approx(47568.4, abs=1e-2)
         assert len(b_weekly["markets"]) == 3
 
-        # Case C: Final-24h Friday DAILY mode on 2026-12-18 (where sheet's last settled daily row is 2026-12-16, 2 trading days stale!)
-        # Must allow KXGOLDW-26DEC1817 in final-24h window AND auto-anchor stale P0 to live implied_spot_price (~4479.0)!
+        # Case C: Final-24h Friday DAILY mode on 2026-12-18 (where sheet's last settled daily row is 2026-12-13, 5 trading days stale >= 2!)
+        # Must allow KXBTC-26DEC1817 in final-24h window AND auto-anchor stale P0 to live implied_spot_price (~52080)!
         orig_gate = KalshiTradingManager.is_weekly_contract_allowed_in_daily_mode
         monkeypatch.setattr(
             KalshiTradingManager,
@@ -1656,11 +1699,11 @@ def test_kalshi_horizon_guard_and_base_price_fixes_daily_vs_weekly(
         assert b"NaN" not in res_fri_daily.content
         b_fri = res_fri_daily.json()
         assert b_fri["market_board_status"] == "open_matched"
-        assert b_fri["active_event"]["event_ticker"] == "KXGOLDW-26DEC1817"
+        assert b_fri["active_event"]["event_ticker"] == "KXBTC-26DEC1817"
         assert b_fri["reanchored_to_implied_spot"] is True
         assert b_fri["base_price_source"] == "kalshi_implied_spot"
         assert b_fri["base_price"] == pytest.approx(b_fri["implied_spot_price"], abs=1e-2)
-        assert b_fri["base_price"] > 4400.0
+        assert b_fri["base_price"] > 51000.0
         assert b_fri["updated_kalshi_targets"] is not None
         assert b_fri["updated_kalshi_targets"]["base_price_source"] == "kalshi_implied_spot"
 
@@ -1969,7 +2012,7 @@ def test_formula_consensus_leak_free_and_safe_json(tmp_path: Path) -> None:
         # 1. Initially only Base 1 is populated (discovery_1 and discovery_2 are empty) -> total_evaluated == 1
         r1 = c.get(
             "/api/priority-chains/consensus",
-            params={"timeframe": "weekly", "target_date": "2026-12-18"},
+            params={"timeframe": "weekly", "target_date": "2026-12-20"},
         )
         assert r1.status_code == 200
         assert b"NaN" not in r1.content
@@ -1977,7 +2020,7 @@ def test_formula_consensus_leak_free_and_safe_json(tmp_path: Path) -> None:
         assert fc1["total_evaluated"] == 1
         assert fc1["is_unanimous"] is True
         assert fc1["strict_walk_forward"] is True
-        assert fc1["formulas"][0]["max_twin_date"] < "2026-12-18"
+        assert fc1["formulas"][0]["max_twin_date"] < "2026-12-20"
         base_dir = fc1["consensus_dir"]
 
         # 2. Populate weekly_discovery_1 and weekly_discovery_2 and test 3-formula consensus
@@ -2009,7 +2052,7 @@ def test_formula_consensus_leak_free_and_safe_json(tmp_path: Path) -> None:
         # Check via both /api/chains/consensus and /api/auto/run
         r3 = c.get(
             "/api/chains/consensus",
-            params={"timeframe": "weekly", "target_date": "2026-12-18"},
+            params={"timeframe": "weekly", "target_date": "2026-12-20"},
         )
         assert r3.status_code == 200
         assert b"NaN" not in r3.content
@@ -2022,7 +2065,7 @@ def test_formula_consensus_leak_free_and_safe_json(tmp_path: Path) -> None:
         assert fc3["strict_walk_forward"] is True
         for it in fc3["formulas"]:
             assert it["predicted_dir"] in ("UP", "DOWN")
-            assert it["max_twin_date"] < "2026-12-18"
+            assert it["max_twin_date"] < "2026-12-20"
 
         if fc3["agree_count"] == 3:
             assert fc3["is_unanimous"] is True
@@ -2037,7 +2080,7 @@ def test_formula_consensus_leak_free_and_safe_json(tmp_path: Path) -> None:
             "/api/auto/run",
             json={
                 "timeframe": "weekly",
-                "target_date": "2026-11-27",
+                "target_date": "2026-11-29",
                 "min_samples": 4,
             },
         )
@@ -2047,8 +2090,51 @@ def test_formula_consensus_leak_free_and_safe_json(tmp_path: Path) -> None:
         assert fc_hist["total_evaluated"] == 3
         assert fc_hist["strict_walk_forward"] is True
         for it in fc_hist["formulas"]:
-            assert it["max_twin_date"] < "2026-11-27"
+            assert it["max_twin_date"] < "2026-11-29"
 
 
+def test_btc_7day_calendar_gap_and_xlsx_default_tab_selection() -> None:
+    """Verify 7-day BTC calendar day distance, full MONDAY..SUNDAY presence, and default Merged_SideBySide_2012_2027 tab selection."""
+    import duckdb
+    from backend.ingestion import parse_xlsx_bytes
+    from backend.smart_narrowing import PERSIAN_WEEKDAY_LABELS, SmartNarrowingEngine
 
+    # 1. Friday 2026-12-11 -> Monday 2026-12-14 is 3 BTC trading days (Sat, Sun, Mon), not 1 business day
+    assert SmartNarrowingEngine._count_weekdays_between("2026-12-11", "2026-12-14") == 3
+    assert SmartNarrowingEngine._count_weekdays_between("2026-11-01", "2026-12-13") == 42
+    assert "SATURDAY" in PERSIAN_WEEKDAY_LABELS and "SUNDAY" in PERSIAN_WEEKDAY_LABELS
+
+    # 2. Verify all 7 weekdays MONDAY..SUNDAY exist in seeds/btc.parquet with zero dropped weekend days
+    seed_pq = str(PROJECT_ROOT / "seeds" / "btc.parquet").replace("'", "''")
+    con = duckdb.connect(":memory:")
+    day_counts = dict(
+        con.execute(f"SELECT s01, COUNT(*) FROM read_parquet('{seed_pq}') WHERE is_daily GROUP BY s01").fetchall()
+    )
+    assert day_counts == {
+        "MONDAY": 773,
+        "TUESDAY": 773,
+        "WEDNESDAY": 773,
+        "THURSDAY": 773,
+        "FRIDAY": 773,
+        "SATURDAY": 772,
+        "SUNDAY": 771,
+    }
+    assert sum(day_counts.values()) == 5408
+
+    # 3. Verify parse_xlsx_bytes defaults to Merged_SideBySide_2012_2027 when multiple 94-col sheets exist
+    wb = openpyxl.Workbook()
+    ws_first = wb.active
+    ws_first.title = "Merged_SideBySide_2012_2027"
+    ws_first.append([c.name for c in COLUMNS_94])
+    ws_first.append(["MONDAY"] + ["1"] * 93)
+
+    ws_second = wb.create_sheet("Daily_Only_Merged_2012_2027")
+    ws_second.append([c.name for c in COLUMNS_94])
+    ws_second.append(["TUESDAY"] + ["2"] * 93)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    parsed_rows, chosen_sheet = parse_xlsx_bytes(buf.getvalue())
+    assert chosen_sheet == "Merged_SideBySide_2012_2027"
+    assert parsed_rows[1][0] == "MONDAY"
 

@@ -34,7 +34,7 @@ from .schema import BY_INDEX, COLUMNS_94, CORE_3X3_COLUMNS, KEY_GRID_COLUMNS, Co
 # Predictive column indices eligible for Walk-Forward Priority Optimization
 # Strictly excludes raw dates, row IDs, blank separators (D, I, N), and Group 7 outcome/settlement columns (88..94)
 NON_PREDICTIVE_INDICES = {2, 3, 4, 9, 14, 20, 21, 23} | set(range(88, 95))
-# In WEEKLY mode, DAY (1) and Weekday (22) are constant 'WEEKLY', whereas Is_Same_Weekday (23) holds '5D'/'4D' trading days
+# In WEEKLY mode, DAY (1) and Weekday (22) are constant 'WEEKLY', whereas Is_Same_Weekday (23) holds '7D'/'6D'/'5D'/'4D'/'3D' trading days
 NON_PREDICTIVE_INDICES_WEEKLY = {1, 2, 3, 4, 9, 14, 20, 21, 22} | set(range(88, 95))
 
 PERSIAN_WEEKDAY_LABELS: Dict[str, str] = {
@@ -43,12 +43,16 @@ PERSIAN_WEEKDAY_LABELS: Dict[str, str] = {
     "WEDNESDAY": "چهارشنبه (Wed)",
     "THURSDAY": "پنجشنبه (Thu)",
     "FRIDAY": "جمعه (Fri)",
+    "SATURDAY": "شنبه (Sat)",
+    "SUNDAY": "یکشنبه (Sun)",
     "WEEKLY": "هفتگی (Weekly)",
 }
 
 PERSIAN_WEEKLY_DAYS_LABELS: Dict[str, str] = {
-    "5D": "هفته کامل ۵ روزه (5D)",
-    "4D": "هفته تعطیل ۴ روزه (4D)",
+    "7D": "هفته کامل ۷ روزه (7D)",
+    "6D": "هفته ۶ روزه (6D)",
+    "5D": "هفته ۵ روزه (5D)",
+    "4D": "هفته ۴ روزه (4D)",
     "3D": "هفته ۳ روزه (3D)",
 }
 
@@ -444,7 +448,7 @@ class _IndexedDataset:
             self.actual_dirs.append(r[2] or "")
             self.week_start_dates.append(r[3] or nd)
             self.week_end_dates.append(r[4] or nd)
-            self.trading_days_counts.append(int(r[5] or (5 if self.timeframe == "weekly" else 1)))
+            self.trading_days_counts.append(int(r[5] or (7 if self.timeframe == "weekly" else 1)))
             for idx_0, c in enumerate(COLUMNS_94):
                 self.str_by_col[c.index].append(r[str_offset + idx_0] or "")
             for n_i, c in enumerate(num_specs):
@@ -1269,7 +1273,7 @@ class SmartNarrowingEngine:
     # ---- Kalshi 17:00 ET Empirical Barbell Target & Strike Fair-Value Engine ----
     @staticmethod
     def _count_weekdays_between(earlier_iso: Optional[str], later_iso: Optional[str]) -> int:
-        """Count Mon..Fri business weekdays strictly in `(earlier_iso, later_iso]`."""
+        """Count 7-day BTC trading days strictly in `(earlier_iso, later_iso]`."""
         if not earlier_iso or not later_iso or later_iso <= earlier_iso:
             return 0
         try:
@@ -1277,16 +1281,7 @@ class SmartNarrowingEngine:
             d1 = datetime.date.fromisoformat(later_iso)
         except ValueError:
             return 0
-        total_days = (d1 - d0).days
-        if total_days <= 0:
-            return 0
-        if total_days > 30:
-            return total_days * 5 // 7
-        cnt = 0
-        for step_d in range(1, total_days + 1):
-            if (d0 + datetime.timedelta(days=step_d)).weekday() < 5:
-                cnt += 1
-        return cnt
+        return max(0, (d1 - d0).days)
 
     def _compute_kalshi_empirical_targets(
         self,
@@ -2035,7 +2030,7 @@ class SmartNarrowingEngine:
 
         base_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=include_today)
         if tf == "weekly":
-            if day_filter in ("5D", "4D", "3D"):
+            if day_filter in ("7D", "6D", "5D", "4D", "3D"):
                 base_mask &= idx_ds.cat_masks.get(23, {}).get(day_filter, 0)
             elif day_filter == "TARGET_DAYS_COUNT":
                 t_badge = idx_ds.str_by_col[23][t_pos]
@@ -2086,7 +2081,7 @@ class SmartNarrowingEngine:
         conn: duckdb.DuckDBPyConnection,
         tbl: str,
         target_date: Optional[str] = None,
-        day_filter: str = "TARGET_DAY",  # daily: 'TARGET_DAY'|'ALL'|'MONDAY'..'FRIDAY'; weekly: 'ALL'|'5D'|'4D'|'TARGET_DAYS_COUNT'
+        day_filter: str = "TARGET_DAY",  # daily: 'TARGET_DAY'|'ALL'|'MONDAY'..'SUNDAY'; weekly: 'ALL'|'7D'|'6D'|'5D'|'4D'|'3D'|'TARGET_DAYS_COUNT'
         include_today: bool = True,
         filters: Sequence[Dict[str, Any]] = (),
         date_search: str = "",
@@ -2117,7 +2112,7 @@ class SmartNarrowingEngine:
 
         resolved_day_name = ""
         if tf == "weekly":
-            if day_filter in ("5D", "4D", "3D"):
+            if day_filter in ("7D", "6D", "5D", "4D", "3D"):
                 resolved_day_name = day_filter
             elif day_filter == "TARGET_DAYS_COUNT":
                 resolved_day_name = idx_ds.str_by_col[23][t_pos]
@@ -2311,7 +2306,7 @@ class SmartNarrowingEngine:
             rows_out.append(row_dict)
 
         if tf == "weekly":
-            t_day_persian = f"هفتگی · {target_row.get('days_badge') or '5D'} ({target_row['week_start_date']} تا {target_row['week_end_date']})"
+            t_day_persian = f"هفتگی · {target_row.get('days_badge') or '7D'} ({target_row['week_start_date']} تا {target_row['week_end_date']})"
         else:
             t_day_persian = PERSIAN_WEEKDAY_LABELS.get(target_day_name, target_day_name)
 

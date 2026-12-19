@@ -34,21 +34,22 @@ def resolve_data_dir() -> Path:
     return p
 
 
-DEFAULT_GOLD_PROFILE: Dict[str, Any] = {
-    "id": "gold",
-    "name": "GOLD (XAUUSD · 94 Cols)",
-    "symbol": "XAUUSD",
-    "spreadsheet_url": "https://docs.google.com/spreadsheets/d/1G83p-Ar9YnrrQmVcXiG_uQxvpM__hFg5CMoyzA44QHU/edit?gid=192258515#gid=192258515",
-    "spreadsheet_id": "1G83p-Ar9YnrrQmVcXiG_uQxvpM__hFg5CMoyzA44QHU",
-    "sheet_tab": "GOLD_TAB3_MERGED_2012_2027",
-    "gid": "192258515",
-    "kalshi_daily_series": "KXGOLDD",
-    "kalshi_weekly_series": "KXGOLDW",
+DEFAULT_BTC_PROFILE: Dict[str, Any] = {
+    "id": "btc",
+    "name": "BTC (BTCUSD · 94 Cols · 7D)",
+    "symbol": "BTCUSD",
+    "spreadsheet_url": "",
+    "spreadsheet_id": "",
+    "sheet_tab": "Merged_SideBySide_2012_2027",
+    "gid": None,
+    "kalshi_daily_series": "KXBTCD",
+    "kalshi_weekly_series": "KXBTC",
     "is_default": True,
-    "created_at": "2026-12-17T00:00:00+00:00",
-    "last_synced_at": "2026-12-17T05:30:00+00:00",
+    "created_at": "2026-12-19T00:00:00+00:00",
+    "last_synced_at": "2026-12-19T04:08:00+00:00",
     "last_sync_source": "seed_parquet",
 }
+DEFAULT_GOLD_PROFILE = DEFAULT_BTC_PROFILE
 
 
 # Authentic 80%+ - 100% Gold formulas discovered directly from GOLD_TAB3_MERGED_2012_2027 (3,862 settled rows)
@@ -182,46 +183,46 @@ class StorageManager:
     def ensure_initialized(self) -> None:
         self.datasets_dir.mkdir(parents=True, exist_ok=True)
 
-        # Seed or schema-upgrade gold.parquet (and any custom profile Parquet) with raw-sum WEEKLY columns
-        gold_parquet = self.parquet_path("gold")
-        seed_parquet = SEEDS_DIR / "gold.parquet"
+        # Seed or schema-upgrade btc.parquet (and any custom profile Parquet) with raw-sum WEEKLY columns
+        btc_parquet = self.parquet_path("btc")
+        seed_parquet = SEEDS_DIR / "btc.parquet"
         required_pq_cols = {"n05", "n15", "n28", "is_weekly", "week_start_date", "week_end_date", "trading_days_count"}
 
-        last_gold_source = "seed_parquet"
+        last_btc_source = "seed_parquet"
         if self.profiles_file.exists():
             try:
                 with open(self.profiles_file, "r", encoding="utf-8") as pf:
                     p_state = json.load(pf)
                 for p_item in p_state.get("profiles") or []:
-                    if p_item.get("id") == "gold":
-                        last_gold_source = str(p_item.get("last_sync_source") or "seed_parquet")
+                    if p_item.get("id") == "btc":
+                        last_btc_source = str(p_item.get("last_sync_source") or "seed_parquet")
                         break
             except Exception:
-                last_gold_source = "seed_parquet"
+                last_btc_source = "seed_parquet"
 
         if seed_parquet.exists():
-            if not gold_parquet.exists():
-                shutil.copy2(seed_parquet, gold_parquet)
+            if not btc_parquet.exists():
+                shutil.copy2(seed_parquet, btc_parquet)
             else:
                 try:
                     import pyarrow.parquet as pq
-                    existing_cols = set(pq.read_schema(gold_parquet).names)
+                    existing_cols = set(pq.read_schema(btc_parquet).names)
                     missing_cols = required_pq_cols - existing_cols
                 except Exception:
                     missing_cols = required_pq_cols
                 if missing_cols:
-                    if last_gold_source == "seed_parquet":
-                        shutil.copy2(seed_parquet, gold_parquet)
+                    if last_btc_source == "seed_parquet":
+                        shutil.copy2(seed_parquet, btc_parquet)
                     else:
                         try:
                             from .weekly_aggregator import upgrade_parquet_weekly_in_place
-                            upgrade_parquet_weekly_in_place(gold_parquet, source_label=last_gold_source)
+                            upgrade_parquet_weekly_in_place(btc_parquet, source_label=last_btc_source)
                         except Exception:
-                            shutil.copy2(seed_parquet, gold_parquet)
+                            shutil.copy2(seed_parquet, btc_parquet)
 
         # Auto-upgrade any other custom profile Parquet files in datasets_dir missing WEEKLY columns
         for pq_file in self.datasets_dir.glob("*.parquet"):
-            if pq_file.name == "gold.parquet":
+            if pq_file.name == "btc.parquet":
                 continue
             try:
                 import pyarrow.parquet as pq
@@ -237,8 +238,8 @@ class StorageManager:
             self._write_json_atomic(
                 self.profiles_file,
                 {
-                    "active_profile_id": "gold",
-                    "profiles": [DEFAULT_GOLD_PROFILE],
+                    "active_profile_id": "btc",
+                    "profiles": [DEFAULT_BTC_PROFILE],
                 },
             )
 
@@ -324,7 +325,7 @@ class StorageManager:
         self.ensure_initialized()
         with open(self.profiles_file, "r", encoding="utf-8") as f:
             state = json.load(f)
-        profiles = state.get("profiles") or [DEFAULT_GOLD_PROFILE]
+        profiles = state.get("profiles") or [DEFAULT_BTC_PROFILE]
         active_id = state.get("active_profile_id") or profiles[0]["id"]
         if not any(p["id"] == active_id for p in profiles):
             active_id = profiles[0]["id"]
@@ -334,17 +335,13 @@ class StorageManager:
             if "kalshi_daily_series" not in p or p["kalshi_daily_series"] is None:
                 if p.get("id") == "gold" or "XAU" in sym_up or "GOLD" in sym_up:
                     p["kalshi_daily_series"] = "KXGOLDD"
-                elif "BTC" in sym_up:
-                    p["kalshi_daily_series"] = "KXBTCD"
                 else:
-                    p["kalshi_daily_series"] = "KXGOLDD"
+                    p["kalshi_daily_series"] = "KXBTCD"
             if "kalshi_weekly_series" not in p or p["kalshi_weekly_series"] is None:
                 if p.get("id") == "gold" or "XAU" in sym_up or "GOLD" in sym_up:
                     p["kalshi_weekly_series"] = "KXGOLDW"
-                elif "BTC" in sym_up:
-                    p["kalshi_weekly_series"] = "KXBTC"
                 else:
-                    p["kalshi_weekly_series"] = "KXGOLDW"
+                    p["kalshi_weekly_series"] = "KXBTC"
         return {"active_profile_id": active_id, "profiles": profiles}
 
     def get_profile(self, profile_id: Optional[str] = None) -> Dict[str, Any]:
@@ -376,7 +373,7 @@ class StorageManager:
     ) -> Dict[str, Any]:
         from .ingestion import parse_spreadsheet_id_and_gid
 
-        spreadsheet_id, resolved_gid = parse_spreadsheet_id_and_gid(spreadsheet_url, gid)
+        spreadsheet_id, resolved_gid = parse_spreadsheet_id_and_gid(spreadsheet_url, gid) if spreadsheet_url.strip() else ("", gid)
         state = self.load_profiles_state()
         profiles = state["profiles"]
 
@@ -393,8 +390,9 @@ class StorageManager:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         existing = next((p for p in profiles if p["id"] == slug), None)
         sym_clean = (symbol or (existing.get("symbol") if existing else None) or slug.upper()).strip()
-        default_daily = "KXBTCD" if "BTC" in sym_clean.upper() else "KXGOLDD"
-        default_weekly = "KXBTC" if "BTC" in sym_clean.upper() else "KXGOLDW"
+        is_gold_sym = "XAU" in sym_clean.upper() or "GOLD" in sym_clean.upper()
+        default_daily = "KXGOLDD" if is_gold_sym else "KXBTCD"
+        default_weekly = "KXGOLDW" if is_gold_sym else "KXBTC"
 
         if existing:
             existing["name"] = name.strip()
@@ -441,12 +439,12 @@ class StorageManager:
         self._write_json_atomic(self.profiles_file, state)
 
     def delete_profile(self, profile_id: str) -> Dict[str, Any]:
-        if profile_id == "gold":
-            raise ValueError("پروفایل پیش‌فرض GOLD قابل حذف نیست.")
+        if profile_id == "btc":
+            raise ValueError("پروفایل پیش‌فرض BTC قابل حذف نیست.")
         state = self.load_profiles_state()
         state["profiles"] = [p for p in state["profiles"] if p["id"] != profile_id]
         if state["active_profile_id"] == profile_id:
-            state["active_profile_id"] = "gold"
+            state["active_profile_id"] = "btc"
         self._write_json_atomic(self.profiles_file, state)
         pq_path = self.parquet_path(profile_id)
         if pq_path.exists():

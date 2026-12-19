@@ -121,7 +121,7 @@ function formatCentsQuote(val: number | null | undefined): string {
 
 export const KalshiTargetLadderPanel: React.FC<Props> = ({
   kalshi,
-  profileId = 'gold',
+  profileId = 'btc',
   timeframe = 'daily',
   onSwitchTimeframe,
   sourceMode = 'auto',

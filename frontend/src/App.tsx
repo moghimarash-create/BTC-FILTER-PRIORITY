@@ -38,13 +38,13 @@ export const App: React.FC = () => {
   const [allColumns, setAllColumns] = useState<ColumnSchemaItem[]>([]);
 
   const [profiles, setProfiles] = useState<DatasetProfile[]>([]);
-  const [activeProfileId, setActiveProfileId] = useState<string>('gold');
+  const [activeProfileId, setActiveProfileId] = useState<string>('btc');
   const [audit, setAudit] = useState<DatasetAudit | null>(null);
   const [hasServiceAccountEnv, setHasServiceAccountEnv] = useState<boolean>(false);
 
   // Header switch: شمول تاریخ خودِ روز / هفته (controls Manual grid pool; Auto, Weekly & Kalshi Targets are always leak-safe Date < Target)
   const [includeToday, setIncludeToday] = useState<boolean>(false);
-  const [targetDate, setTargetDate] = useState<string>('2026-12-16');
+  const [targetDate, setTargetDate] = useState<string>('2026-12-13');
 
   // Shared Kalshi 17:00 ET Barbell Target & Strike Ladder controls (instant 0ms sync across Sticky Bar, Auto, Manual & Export)
   const [customBasePrice, setCustomBasePrice] = useState<number | null>(null);

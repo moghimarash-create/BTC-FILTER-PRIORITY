@@ -194,18 +194,26 @@ def _format_openpyxl_cell(val: object, col_idx_0based: int, number_format: Optio
     return str(val)
 
 
+DEFAULT_MERGED_SHEET_TAB = "Merged_SideBySide_2012_2027"
+
+
 def parse_xlsx_bytes(file_bytes: bytes, preferred_sheet: Optional[str] = None) -> Tuple[List[List[str]], str]:
-    """Read an uploaded .xlsx workbook into a 2D list of strings, choosing preferred_sheet or widest sheet."""
+    """Read an uploaded .xlsx workbook into a 2D list of strings, choosing preferred_sheet or first 94-col sheet."""
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=False)
     chosen_name = wb.sheetnames[0]
     if preferred_sheet and preferred_sheet in wb.sheetnames:
         chosen_name = preferred_sheet
+    elif DEFAULT_MERGED_SHEET_TAB in wb.sheetnames:
+        chosen_name = DEFAULT_MERGED_SHEET_TAB
     else:
-        # Pick the first sheet that has ~94 columns if preferred_sheet isn't present
+        # Pick the first sheet that has >= 94 columns (or widest sheet if < 94)
         best_cols = -1
         for name in wb.sheetnames:
             ws_candidate = wb[name]
             mc = ws_candidate.max_column or 0
+            if mc >= 94:
+                chosen_name = name
+                break
             if mc > best_cols:
                 best_cols = mc
                 chosen_name = name
