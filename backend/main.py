@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -10,7 +12,7 @@ from typing import Any, Dict, List, Optional
 import duckdb
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
@@ -30,6 +32,376 @@ from .kalshi_client import KalshiTradingManager
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+
+AUTH_COOKIE_NAME = "btc_fp_auth"
+AUTH_COOKIE_MAX_AGE = 2592000  # 30 days in seconds (30 * 24 * 60 * 60)
+_AUTH_HMAC_CONTEXT = b"btc-filter-priority:app-password-session:v1"
+
+
+def _get_app_password() -> str:
+    """Dynamically read APP_PASSWORD from environment on every request (never cached or logged)."""
+    return os.environ.get("APP_PASSWORD", "").strip()
+
+
+def _derive_auth_cookie_token(app_password: str) -> str:
+    """Derive deterministic HMAC-SHA256 session token from APP_PASSWORD so rotating APP_PASSWORD invalidates all sessions."""
+    return hmac.new(
+        app_password.encode("utf-8"),
+        _AUTH_HMAC_CONTEXT,
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _is_https_request(request: Request) -> bool:
+    """Detect HTTPS either directly or behind Railway / reverse-proxy X-Forwarded-Proto."""
+    if request.url.scheme.lower() == "https":
+        return True
+    fwd_proto = request.headers.get("x-forwarded-proto", "")
+    if fwd_proto:
+        first_hop = fwd_proto.split(",")[0].strip().lower()
+        if first_hop == "https":
+            return True
+    return False
+
+
+def _is_request_authenticated(request: Request, app_password: str) -> bool:
+    """Validate either btc_fp_auth HMAC-SHA256 cookie or Authorization: Bearer <APP_PASSWORD> in constant time."""
+    if not app_password:
+        return True
+
+    expected_token = _derive_auth_cookie_token(app_password)
+    cookie_token = request.cookies.get(AUTH_COOKIE_NAME, "")
+    if cookie_token and hmac.compare_digest(
+        cookie_token.encode("utf-8"),
+        expected_token.encode("utf-8"),
+    ):
+        return True
+
+    auth_header = request.headers.get("authorization", "")
+    if len(auth_header) > 7 and auth_header[:7].lower() == "bearer ":
+        bearer_secret = auth_header[7:].strip()
+        if bearer_secret and hmac.compare_digest(
+            bearer_secret.encode("utf-8"),
+            app_password.encode("utf-8"),
+        ):
+            return True
+
+    return False
+
+
+_LOGIN_PAGE_HTML = """<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>ورود امن · BTC-FILTER-PRIORITY</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.25rem;
+      font-family: 'Vazirmatn', 'IRANSansX', 'Segoe UI', Tahoma, sans-serif;
+      background:
+        radial-gradient(circle at 15% 15%, rgba(14, 165, 233, 0.10), transparent 42%),
+        radial-gradient(circle at 85% 85%, rgba(245, 158, 11, 0.12), transparent 42%),
+        #f8fafc;
+      color: #0f172a;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 18px;
+      box-shadow: 0 14px 34px -12px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.04);
+      overflow: hidden;
+    }
+    .top-accent {
+      height: 5px;
+      background: linear-gradient(90deg, #0284c7 0%, #0f172a 50%, #f59e0b 100%);
+    }
+    .card-body {
+      padding: 1.75rem 1.65rem 1.5rem;
+    }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 1.1rem;
+    }
+    .brand-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      direction: ltr;
+    }
+    .brand-title {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.98rem;
+      font-weight: 800;
+      color: #0f172a;
+      letter-spacing: -0.02em;
+    }
+    .ticker-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.68rem;
+      font-weight: 800;
+      background: #0f172a;
+      color: #fbbf24;
+      padding: 0.22rem 0.52rem;
+      border-radius: 6px;
+      direction: ltr;
+    }
+    h1 {
+      margin: 0 0 0.4rem;
+      font-size: 1.12rem;
+      font-weight: 800;
+      color: #0f172a;
+    }
+    .subtitle {
+      margin: 0 0 1.25rem;
+      font-size: 0.80rem;
+      line-height: 1.65;
+      color: #475569;
+    }
+    .field-label {
+      display: block;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: #334155;
+      margin-bottom: 0.45rem;
+    }
+    .input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .pw-input {
+      width: 100%;
+      height: 44px;
+      padding: 0 2.85rem 0 0.9rem;
+      border: 1.5px solid #cbd5e1;
+      border-radius: 11px;
+      font-size: 0.95rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color: #0f172a;
+      background: #f8fafc;
+      direction: ltr;
+      text-align: left;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+    }
+    .pw-input::placeholder {
+      font-family: 'Vazirmatn', 'IRANSansX', 'Segoe UI', Tahoma, sans-serif;
+      font-size: 0.80rem;
+      color: #94a3b8;
+    }
+    .pw-input:focus {
+      outline: none;
+      background: #ffffff;
+      border-color: #0284c7;
+      box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.16);
+    }
+    .toggle-btn {
+      position: absolute;
+      right: 0.45rem;
+      height: 32px;
+      padding: 0 0.55rem;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      background: #ffffff;
+      color: #475569;
+      font-family: inherit;
+      font-size: 0.72rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .toggle-btn:hover {
+      background: #f1f5f9;
+      color: #0f172a;
+    }
+    .error-box {
+      display: none;
+      margin-top: 0.75rem;
+      padding: 0.6rem 0.75rem;
+      border-radius: 10px;
+      border: 1px solid #fecdd3;
+      background: #fff1f2;
+      color: #be123c;
+      font-size: 0.78rem;
+      font-weight: 700;
+      line-height: 1.5;
+    }
+    .error-box.visible {
+      display: block;
+    }
+    .submit-btn {
+      margin-top: 1.1rem;
+      width: 100%;
+      height: 44px;
+      border: none;
+      border-radius: 11px;
+      background: #0369a1;
+      color: #ffffff;
+      font-family: inherit;
+      font-size: 0.88rem;
+      font-weight: 800;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45rem;
+      box-shadow: 0 2px 6px rgba(3, 105, 161, 0.25);
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+    .submit-btn:hover:not(:disabled) {
+      background: #075985;
+    }
+    .submit-btn:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+    .footer-note {
+      margin-top: 1.1rem;
+      padding-top: 0.85rem;
+      border-top: 1px solid #f1f5f9;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.71rem;
+      color: #64748b;
+    }
+  </style>
+</head>
+<body>
+  <main class="card" data-testid="btc-auth-login-card">
+    <div class="top-accent"></div>
+    <div class="card-body">
+      <div class="brand-row">
+        <div class="brand-badge">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+            <rect x="1" y="1" width="26" height="26" rx="6" fill="rgba(2,132,199,0.10)" stroke="rgba(2,132,199,0.45)" stroke-width="1.2"/>
+            <path d="M5 7h18l-6.5 7.5v5.5l-5 2v-7.5L5 7z" stroke="#0369a1" fill="rgba(2,132,199,0.16)" stroke-width="1.6" stroke-linejoin="round"/>
+            <circle cx="20.5" cy="19.5" r="2.3" fill="#f59e0b"/>
+          </svg>
+          <span class="brand-title">BTC-FILTER-PRIORITY</span>
+        </div>
+        <span class="ticker-pill">KXBTCD · 17:00 ET</span>
+      </div>
+
+      <h1>قفل امنیتی ورود به داشبورد</h1>
+      <p class="subtitle">
+        دسترسی به موتور ۹۴ ستونی بیت‌کوین و پنل معاملاتی کالشی محافظت شده است. لطفاً رمز عبور سیستم را وارد نمایید.
+      </p>
+
+      <form id="btc-login-form" autocomplete="on" novalidate>
+        <label class="field-label" for="app-password-input">رمز عبور دسترسی</label>
+        <div class="input-wrap">
+          <input
+            id="app-password-input"
+            name="password"
+            type="password"
+            class="pw-input"
+            placeholder="Password..."
+            autocomplete="current-password"
+            autofocus
+            required
+          />
+          <button
+            id="toggle-password-visibility"
+            type="button"
+            class="toggle-btn"
+            aria-label="نمایش یا مخفی کردن رمز عبور"
+          >
+            نمایش
+          </button>
+        </div>
+
+        <div id="login-error-msg" class="error-box" role="alert"></div>
+
+        <button id="login-submit-btn" type="submit" class="submit-btn">
+          <span>🔒 ورود به داشبورد</span>
+        </button>
+      </form>
+
+      <div class="footer-note">
+        <span>نشست امن ۳۰ روزه · HttpOnly</span>
+        <span dir="ltr">HMAC-SHA256</span>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      var form = document.getElementById('btc-login-form');
+      var input = document.getElementById('app-password-input');
+      var toggleBtn = document.getElementById('toggle-password-visibility');
+      var errBox = document.getElementById('login-error-msg');
+      var submitBtn = document.getElementById('login-submit-btn');
+
+      function showError(msg) {
+        errBox.textContent = msg;
+        errBox.classList.add('visible');
+      }
+
+      toggleBtn.addEventListener('click', function () {
+        var isPw = input.type === 'password';
+        input.type = isPw ? 'text' : 'password';
+        toggleBtn.textContent = isPw ? 'مخفی' : 'نمایش';
+        input.focus();
+      });
+
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        errBox.classList.remove('visible');
+        var pw = input.value || '';
+        if (!pw.trim()) {
+          showError('لطفاً رمز عبور را وارد کنید.');
+          input.focus();
+          return;
+        }
+        submitBtn.disabled = true;
+        fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          cache: 'no-store',
+          body: JSON.stringify({ password: pw })
+        })
+          .then(function (res) {
+            return res.json().catch(function () { return {}; }).then(function (body) {
+              return { ok: res.ok, status: res.status, body: body };
+            });
+          })
+          .then(function (result) {
+            if (result.ok) {
+              window.location.reload();
+              return;
+            }
+            submitBtn.disabled = false;
+            showError((result.body && result.body.detail) || 'رمز عبور واردشده نادرست است. لطفاً دوباره تلاش کنید.');
+            input.select();
+            input.focus();
+          })
+          .catch(function () {
+            submitBtn.disabled = false;
+            showError('خطا در برقراری ارتباط با سرور. لطفاً دوباره تلاش کنید.');
+          });
+      });
+    })();
+  </script>
+</body>
+</html>
+"""
 
 
 def _normalize_scale_mode_alias(data: Any) -> Any:
@@ -295,6 +667,39 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     app.state.smart_engine = smart_engine
     app.state.kalshi_manager = kalshi_manager
 
+    @app.middleware("http")
+    async def app_password_auth_middleware(request: Request, call_next: Any) -> Response:
+        app_password = _get_app_password()
+        if not app_password or request.method == "OPTIONS":
+            return await call_next(request)
+
+        path = request.url.path
+        if (path == "/api/health" and request.method in ("GET", "HEAD")) or path in (
+            "/api/auth/login",
+            "/api/auth/logout",
+            "/api/auth/status",
+        ):
+            return await call_next(request)
+
+        if _is_request_authenticated(request, app_password):
+            return await call_next(request)
+
+        if path == "/api" or path.startswith("/api/"):
+            return SafeJSONResponse(
+                status_code=401,
+                content={
+                    "ok": False,
+                    "detail": "احراز هویت الزامی است. لطفاً رمز عبور سیستم را وارد کنید.",
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
+        return HTMLResponse(
+            content=_LOGIN_PAGE_HTML,
+            status_code=200,
+            headers={"Cache-Control": "no-store"},
+        )
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -327,6 +732,95 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 ),
             )
         return prof, pq_path
+
+    # ---- Optional Dynamic APP_PASSWORD Authentication Endpoints ----
+    @app.get("/api/auth/status")
+    def api_auth_status(request: Request) -> Response:
+        app_password = _get_app_password()
+        auth_enabled = bool(app_password)
+        authenticated = _is_request_authenticated(request, app_password) if auth_enabled else True
+        return SafeJSONResponse(
+            status_code=200,
+            content={"auth_enabled": auth_enabled, "authenticated": authenticated},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/auth/login")
+    async def api_auth_login(request: Request) -> Response:
+        app_password = _get_app_password()
+        no_store = {"Cache-Control": "no-store"}
+        if not app_password:
+            return SafeJSONResponse(
+                status_code=200,
+                content={"ok": True, "auth_enabled": False, "authenticated": True},
+                headers=no_store,
+            )
+
+        submitted_pw = ""
+        ctype = request.headers.get("content-type", "").lower()
+        try:
+            if "application/json" in ctype:
+                body = await request.json()
+                if isinstance(body, dict):
+                    submitted_pw = str(body.get("password") or "")
+            elif "application/x-www-form-urlencoded" in ctype or "multipart/form-data" in ctype:
+                form_data = await request.form()
+                submitted_pw = str(form_data.get("password") or "")
+            else:
+                raw_bytes = await request.body()
+                if raw_bytes:
+                    parsed = json.loads(raw_bytes.decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        submitted_pw = str(parsed.get("password") or "")
+        except Exception:
+            submitted_pw = ""
+
+        if not submitted_pw or not hmac.compare_digest(
+            submitted_pw.encode("utf-8"),
+            app_password.encode("utf-8"),
+        ):
+            return SafeJSONResponse(
+                status_code=401,
+                content={
+                    "ok": False,
+                    "authenticated": False,
+                    "detail": "رمز عبور واردشده نادرست است. لطفاً دوباره تلاش کنید.",
+                },
+                headers=no_store,
+            )
+
+        token = _derive_auth_cookie_token(app_password)
+        resp = SafeJSONResponse(
+            status_code=200,
+            content={"ok": True, "auth_enabled": True, "authenticated": True},
+            headers=no_store,
+        )
+        resp.set_cookie(
+            key=AUTH_COOKIE_NAME,
+            value=token,
+            max_age=AUTH_COOKIE_MAX_AGE,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            path="/",
+        )
+        return resp
+
+    @app.post("/api/auth/logout")
+    def api_auth_logout(request: Request) -> Response:
+        resp = SafeJSONResponse(
+            status_code=200,
+            content={"ok": True, "authenticated": False},
+            headers={"Cache-Control": "no-store"},
+        )
+        resp.delete_cookie(
+            key=AUTH_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+        )
+        return resp
 
     # ---- Health & Schema ----
     @app.get("/api/health")
@@ -1294,12 +1788,13 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         async def serve_spa(full_path: str) -> Response:
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="Not Found")
+            spa_headers = {"Cache-Control": "no-store"} if _get_app_password() else None
             candidate = (FRONTEND_DIST / full_path).resolve()
             if full_path and candidate.is_file() and str(candidate).startswith(str(FRONTEND_DIST.resolve())):
-                return FileResponse(str(candidate))
+                return FileResponse(str(candidate), headers=spa_headers)
             index_html = FRONTEND_DIST / "index.html"
             if index_html.exists():
-                return FileResponse(str(index_html))
+                return FileResponse(str(index_html), headers=spa_headers)
             return SafeJSONResponse({"ok": True, "service": "BTC-FILTER-PRIORITY API"})
 
     return app

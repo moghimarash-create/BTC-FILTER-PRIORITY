@@ -442,5 +442,22 @@ export const api = {
       method: 'DELETE',
     });
   },
+
+  getAuthStatus(): Promise<{
+    auth_enabled: boolean;
+    authenticated: boolean;
+  }> {
+    return requestJson('/api/auth/status', { cache: 'no-store' });
+  },
+
+  logout(): Promise<{
+    ok: boolean;
+    authenticated: boolean;
+  }> {
+    return requestJson('/api/auth/logout', {
+      method: 'POST',
+      cache: 'no-store',
+    });
+  },
 };
 

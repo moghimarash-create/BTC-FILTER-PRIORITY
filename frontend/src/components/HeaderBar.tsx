@@ -31,6 +31,8 @@ interface Props {
   activeProfile: DatasetProfile | null;
   audit: DatasetAudit | null;
   activeChain: PriorityChain | null;
+  authEnabled?: boolean;
+  onLogout?: () => void;
 }
 
 const PriorityFunnelLogo: React.FC = () => (
@@ -56,6 +58,8 @@ export const HeaderBar: React.FC<Props> = ({
   activeProfile,
   audit,
   activeChain,
+  authEnabled = false,
+  onLogout,
 }) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const { allExpanded, toggleAllBoxes } = useCollapsibleGlobal();
@@ -324,6 +328,20 @@ export const HeaderBar: React.FC<Props> = ({
               </span>
               <ExternalLink className="h-3 w-3 text-emerald-600" />
             </a>
+          )}
+
+          {/* Logout Button (Only Visible When APP_PASSWORD Lock Is Enabled) */}
+          {authEnabled && onLogout && (
+            <button
+              id="logout-header-btn"
+              data-testid="logout-header-btn"
+              type="button"
+              onClick={onLogout}
+              title="خروج از نشست امن و بازگشت به قفل ورود"
+              className="h-8 px-2.5 rounded-md text-xs font-bold border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 flex items-center gap-1 transition whitespace-nowrap"
+            >
+              <span>🔒 خروج</span>
+            </button>
           )}
         </div>
 

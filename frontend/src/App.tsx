@@ -118,7 +118,17 @@ export const App: React.FC = () => {
   const [isUploading, setIsUploading] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [authEnabled, setAuthEnabled] = useState(false);
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await api.logout();
+    } catch {
+      // ignore network error and reload to lock screen
+    }
+    window.location.replace('/');
+  }, []);
 
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -207,12 +217,14 @@ export const App: React.FC = () => {
 
   const loadInitial = useCallback(async () => {
     try {
-      const [schemaRes, profRes, dailyChainRes, weeklyChainRes] = await Promise.all([
+      const [schemaRes, profRes, dailyChainRes, weeklyChainRes, authRes] = await Promise.all([
         api.getSchema(),
         api.getProfiles(),
         api.getPriorityChains('daily'),
         api.getPriorityChains('weekly'),
+        api.getAuthStatus().catch(() => ({ auth_enabled: false, authenticated: true })),
       ]);
+      setAuthEnabled(Boolean(authRes.auth_enabled));
       setAllColumns(schemaRes.columns);
       setProfiles(profRes.profiles);
       setActiveProfileId(profRes.active_profile_id);
@@ -614,6 +626,8 @@ export const App: React.FC = () => {
           activeProfile={activeProfile}
           audit={audit}
           activeChain={effectiveActiveChain}
+          authEnabled={authEnabled}
+          onLogout={handleLogout}
         />
 
         <main className="flex-1 max-w-[1640px] mx-auto w-full px-4 py-3 flex flex-col gap-3">

@@ -3387,3 +3387,160 @@ def test_kalshi_3of3_entry_lock_default_no_autotp_and_duplicate_position_guard(
     ):
         assert expected_testid in bundle_js, f"Expected UI testid missing from compiled frontend/dist: {expected_testid}"
 
+
+def test_app_password_auth_lock_cookie_bearer_rotation_and_logout(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """
+    Verify dynamic APP_PASSWORD security lock:
+      1) Disabled when APP_PASSWORD is unset or whitespace-only.
+      2) When APP_PASSWORD is set:
+         - GET /api/health and /api/auth/{status,login,logout} stay open (Railway healthcheck safe, zero secret leak).
+         - /api/auth/status returns strictly `{"auth_enabled": ..., "authenticated": ...}` with zero APP_PASSWORD leak.
+         - All other /api/* routes return 401 without valid cookie or `Authorization: Bearer <APP_PASSWORD>`.
+         - `/` and `/assets/*` return the RTL Persian login page (`Cache-Control: no-store`) instead of the app bundle.
+         - Wrong password on POST /api/auth/login returns 401 with Persian error message.
+         - Correct password sets 30-day (`Max-Age=2592000`) `HttpOnly`, `SameSite=lax` HMAC-SHA256 cookie `btc_fp_auth`
+           (with `Secure` flag on HTTPS / `X-Forwarded-Proto: https`), survives container restarts, invalidates
+           immediately when `APP_PASSWORD` changes, and clears cleanly on POST /api/auth/logout.
+    """
+    import uuid
+
+    frontend_dist = PROJECT_ROOT / "frontend" / "dist"
+    js_asset_files = list((frontend_dist / "assets").glob("*.js"))
+    assert len(js_asset_files) >= 1
+    asset_rel_path = f"/assets/{js_asset_files[0].name}"
+
+    app = create_app(data_dir=tmp_path / "auth_lock_data")
+
+    # ---- 1. Disabled mode (unset & whitespace-only APP_PASSWORD) ----
+    monkeypatch.delenv("APP_PASSWORD", raising=False)
+    with TestClient(app) as c_open:
+        st_off = c_open.get("/api/auth/status")
+        assert st_off.status_code == 200
+        assert st_off.json() == {"auth_enabled": False, "authenticated": True}
+        assert set(st_off.json().keys()) == {"auth_enabled", "authenticated"}
+
+        monkeypatch.setenv("APP_PASSWORD", "   ")
+        st_ws = c_open.get("/api/auth/status")
+        assert st_ws.json() == {"auth_enabled": False, "authenticated": True}
+        assert c_open.get("/api/schema").status_code == 200
+        root_off = c_open.get("/")
+        assert root_off.status_code == 200
+        assert '<div id="root">' in root_off.text
+
+    # ---- 2. Enabled mode with runtime-generated secret (zero hardcoded password in repo) ----
+    runtime_secret = f"dyn-btc-lock-{uuid.uuid4().hex}"
+    monkeypatch.setenv("APP_PASSWORD", f"  {runtime_secret}  ")
+
+    with TestClient(app) as c:
+        # Healthcheck MUST remain 200 OK for Railway and MUST NEVER leak APP_PASSWORD
+        hlth = c.get("/api/health")
+        assert hlth.status_code == 200
+        assert hlth.json()["ok"] is True
+        assert runtime_secret not in hlth.text
+
+        # /api/auth/status MUST remain 200 OK with strictly {auth_enabled, authenticated} and zero secret leak
+        st_unauth = c.get("/api/auth/status")
+        assert st_unauth.status_code == 200
+        assert st_unauth.json() == {"auth_enabled": True, "authenticated": False}
+        assert set(st_unauth.json().keys()) == {"auth_enabled", "authenticated"}
+        assert runtime_secret not in st_unauth.text
+        assert "no-store" in st_unauth.headers.get("cache-control", "").lower()
+
+        # Protected /api/* endpoints MUST return 401 when unauthenticated
+        for blocked_ep in ("/api/schema", "/api/profiles", "/api/kalshi/status", "/api/kalshi/markets"):
+            r_blk = c.get(blocked_ep)
+            assert r_blk.status_code == 401, f"Expected 401 on {blocked_ep}"
+            assert "no-store" in r_blk.headers.get("cache-control", "").lower()
+            assert runtime_secret not in r_blk.text
+        assert c.post("/api/auto/run", json={"timeframe": "daily"}).status_code == 401
+
+        # Authorization: Bearer <APP_PASSWORD> header grants API access; wrong Bearer token returns 401
+        r_bad_bearer = c.get("/api/schema", headers={"Authorization": "Bearer wrong-token"})
+        assert r_bad_bearer.status_code == 401
+        r_ok_bearer = c.get("/api/schema", headers={"Authorization": f"Bearer {runtime_secret}"})
+        assert r_ok_bearer.status_code == 200
+        assert r_ok_bearer.json()["columns_count"] == 94
+
+        # Web root `/` and static bundle `/assets/*.js` MUST serve RTL Persian login page with Cache-Control: no-store
+        for web_path in ("/", "/manual", asset_rel_path):
+            r_login_html = c.get(web_path)
+            assert r_login_html.status_code == 200
+            assert "no-store" in r_login_html.headers.get("cache-control", "").lower()
+            assert 'dir="rtl"' in r_login_html.text
+            assert "قفل امنیتی ورود به داشبورد" in r_login_html.text
+            assert 'id="app-password-input"' in r_login_html.text
+            assert 'id="toggle-password-visibility"' in r_login_html.text
+            assert "/api/auth/login" in r_login_html.text
+            assert '<div id="root">' not in r_login_html.text
+            assert runtime_secret not in r_login_html.text
+
+        # Wrong password on POST /api/auth/login -> 401 + Persian error + no auth cookie
+        bad_login = c.post("/api/auth/login", json={"password": "wrong-password-123"})
+        assert bad_login.status_code == 401
+        assert bad_login.json()["authenticated"] is False
+        assert "رمز عبور" in bad_login.json()["detail"]
+        assert "btc_fp_auth" not in bad_login.cookies
+        assert runtime_secret not in bad_login.text
+
+        # Correct password on POST /api/auth/login (with X-Forwarded-Proto: https to verify Secure + 30d HttpOnly cookie)
+        ok_login = c.post(
+            "/api/auth/login",
+            json={"password": runtime_secret},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert ok_login.status_code == 200
+        assert ok_login.json()["authenticated"] is True
+        assert "no-store" in ok_login.headers.get("cache-control", "").lower()
+        assert runtime_secret not in ok_login.text
+
+        set_cookie_hdr = ok_login.headers.get("set-cookie", "")
+        assert "btc_fp_auth=" in set_cookie_hdr
+        assert "Max-Age=2592000" in set_cookie_hdr
+        assert "HttpOnly" in set_cookie_hdr
+        assert "SameSite=lax" in set_cookie_hdr
+        assert "Secure" in set_cookie_hdr
+        cookie_token = ok_login.cookies.get("btc_fp_auth")
+        assert cookie_token and runtime_secret not in cookie_token
+
+        # Now test authenticated session over plain HTTP TestClient cookie jar
+        ok_login_http = c.post("/api/auth/login", json={"password": runtime_secret})
+        assert ok_login_http.status_code == 200
+        assert c.get("/api/auth/status").json() == {"auth_enabled": True, "authenticated": True}
+        assert c.get("/api/schema").status_code == 200
+
+        # `/` and `/assets/*.js` now serve the real compiled React SPA & JS bundle (including `logout-header-btn`)
+        authed_root = c.get("/")
+        assert authed_root.status_code == 200
+        assert '<div id="root">' in authed_root.text
+        authed_js = c.get(asset_rel_path)
+        assert authed_js.status_code == 200
+        assert "logout-header-btn" in authed_js.text
+
+        # ---- 3. Container Restart Persistence: brand-new app instance accepts existing HMAC cookie ----
+        restarted_app = create_app(data_dir=tmp_path / "auth_lock_restarted")
+        with TestClient(restarted_app) as c_restarted:
+            c_restarted.cookies.set("btc_fp_auth", cookie_token)
+            assert c_restarted.get("/api/auth/status").json() == {"auth_enabled": True, "authenticated": True}
+            assert c_restarted.get("/api/schema").status_code == 200
+
+        # ---- 4. Rotating APP_PASSWORD immediately invalidates all previous session cookies ----
+        rotated_secret = f"rotated-btc-lock-{uuid.uuid4().hex}"
+        monkeypatch.setenv("APP_PASSWORD", rotated_secret)
+        assert c.get("/api/auth/status").json() == {"auth_enabled": True, "authenticated": False}
+        assert c.get("/api/schema").status_code == 401
+        assert "قفل امنیتی ورود به داشبورد" in c.get("/").text
+
+        # Re-login with rotated_secret -> works again, then POST /api/auth/logout clears session
+        assert c.post("/api/auth/login", json={"password": rotated_secret}).status_code == 200
+        assert c.get("/api/schema").status_code == 200
+
+        out_res = c.post("/api/auth/logout")
+        assert out_res.status_code == 200
+        assert out_res.json()["authenticated"] is False
+        assert c.get("/api/auth/status").json() == {"auth_enabled": True, "authenticated": False}
+        assert c.get("/api/schema").status_code == 401
+        assert "قفل امنیتی ورود به داشبورد" in c.get("/").text
+
+
