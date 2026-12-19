@@ -7,4 +7,10 @@ frontend/node_modules/
 frontend/dist/
 data/
 .env
+.env.*
+kalshi_auth.json
+kalshi_paper_trades.json
+*.pem
+*.key
+.railway/
 *.tmp

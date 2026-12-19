@@ -5,5 +5,13 @@ __pycache__
 *.pyc
 .pytest_cache
 data/
+.venv
+venv
 .git
+.railway
 .env
+.env.*
+kalshi_auth.json
+kalshi_paper_trades.json
+*.pem
+*.key

@@ -1,15 +1,15 @@
-# Stage 1: Build RTL React 18 + TypeScript + Vite + Tailwind Frontend
-FROM node:20-slim AS frontend-builder
+# Stage 1: Build RTL React 18 + TypeScript + Vite + Tailwind Frontend (BTC-FILTER-PRIORITY)
+FROM node:22-slim AS frontend-builder
 WORKDIR /build/frontend
 
-COPY frontend/package.json ./
+COPY frontend/package*.json ./
 RUN npm install --no-audit --no-fund
 
 COPY frontend/ ./
 RUN npm run build
 
-# Stage 2: Python 3.11 + FastAPI + DuckDB + PyArrow/Parquet Production Runtime
-FROM python:3.11-slim AS runtime
+# Stage 2: Python 3.12 + FastAPI + DuckDB + PyArrow/Parquet Production Runtime
+FROM python:3.12-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DATA_DIR=/app/data \

@@ -1,4 +1,4 @@
-"""Comprehensive Pytest suite for GOLD-FILTER-PRIORITY (94-Col 100% Database-Driven Engine)."""
+"""Comprehensive Pytest suite for BTC-FILTER-PRIORITY (94-Col 100% Database-Driven Bitcoin & KXBTCD 17:00 ET Engine)."""
 from __future__ import annotations
 
 import decimal
@@ -95,11 +95,12 @@ def test_safe_json_response_nan_inf_protection() -> None:
     assert b"Infinity" not in resp.body
 
 
-def test_health_and_exact_gold_row_counts(client: TestClient) -> None:
+def test_health_and_exact_btc_row_counts(client: TestClient) -> None:
     res = client.get("/api/health")
     assert res.status_code == 200
     body = res.json()
     assert body["ok"] is True
+    assert body["service"] == "BTC-FILTER-PRIORITY"
     ds = body["dataset"]
     assert ds["profile_id"] == "btc"
     assert ds["columns_count"] == 94
