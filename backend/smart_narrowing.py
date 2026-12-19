@@ -58,6 +58,10 @@ PERSIAN_WEEKLY_DAYS_LABELS: Dict[str, str] = {
 
 PRIORITY_CHAINS_SCHEMA_VERSION = 4
 
+DEFAULT_KALSHI_SCALING_MODE = "pct"
+DEFAULT_BTC_DAILY_STRIKE_STEP = 250.0
+DEFAULT_BTC_WEEKLY_STRIKE_STEP = 500.0
+
 # Verified Walk-Forward (`Date < Target`) Daily Priority Formulas on GOLD_TAB3_MERGED_2012_2027 (100% Day Coverage)
 DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
@@ -1290,8 +1294,8 @@ class SmartNarrowingEngine:
         pool_mask: int,
         predicted_dir: str,
         custom_base_price: Optional[float] = None,
-        scaling_mode: str = "pct",
-        strike_step: float = 10.0,
+        scaling_mode: str = DEFAULT_KALSHI_SCALING_MODE,
+        strike_step: Optional[float] = None,
         custom_strike: Optional[float] = None,
         include_ladder: bool = True,
         include_twins: bool = True,
@@ -1302,6 +1306,7 @@ class SmartNarrowingEngine:
         - Strictly enforces Walk-Forward `Date < Target` and valid settled price/return fields (zero leakage).
         - Zero linear regression, zero normal distribution assumptions — 100% empirical Excel row quantiles & counts.
         - Unbiased total denominator `N = N_UP + N_DOWN` for all strike probabilities (`0..100¢`).
+        - Locked default `scaling_mode = "pct"` (`P0 * (1 + Return_Pct_i / 100)`) and BTC strike step (`$250` daily / `$500` weekly).
         """
         t_date = idx_ds.dates[target_pos]
         actual_dir = idx_ds.actual_dirs[target_pos]
@@ -1346,8 +1351,8 @@ class SmartNarrowingEngine:
 
         if idx_ds.timeframe == "weekly":
             # Weekly P0 Rule:
-            # Weekly Return_Pct measures Monday Week_Open_Price -> Friday 17:00 ET Close.
-            # For settled weeks AND in-progress PENDING weeks (e.g. 2026-12-18 with Mon Open = 3743.7),
+            # Weekly Return_Pct measures Monday Week_Open_Price -> Sunday Close.
+            # For settled weeks AND in-progress PENDING weeks with known Week_Open_Price,
             # P0 MUST default to Week_Open_Price (NEVER mid-week spot!).
             # Only unstarted future PENDING weeks without Week_Open_Price fall back to live spot / latest settled close.
             if has_actual_open:
@@ -1396,13 +1401,16 @@ class SmartNarrowingEngine:
             base_price_source = "user_override"
 
         price_dec = 2 if base_price >= 50.0 else 4
-        clean_mode = "dollar" if str(scaling_mode).strip().lower() == "dollar" else "pct"
+        clean_mode = "dollar" if str(scaling_mode or DEFAULT_KALSHI_SCALING_MODE).strip().lower() == "dollar" else "pct"
+        default_tf_step = (
+            DEFAULT_BTC_WEEKLY_STRIKE_STEP if idx_ds.timeframe == "weekly" else DEFAULT_BTC_DAILY_STRIKE_STEP
+        )
         try:
-            clean_step = float(strike_step) if strike_step is not None else (25.0 if idx_ds.timeframe == "weekly" else 10.0)
+            clean_step = float(strike_step) if strike_step is not None else default_tf_step
             if math.isnan(clean_step) or math.isinf(clean_step) or clean_step <= 0:
-                clean_step = 25.0 if idx_ds.timeframe == "weekly" else 10.0
+                clean_step = default_tf_step
         except (TypeError, ValueError):
-            clean_step = 25.0 if idx_ds.timeframe == "weekly" else 10.0
+            clean_step = default_tf_step
         clean_step = max(0.01, round(clean_step, 4))
 
         # Strictly enforce Walk-Forward Date < Target & valid settled price/return mask
@@ -1690,6 +1698,7 @@ class SmartNarrowingEngine:
                         "close_price": round(float(idx_ds.settled_closes[sb] or 0.0), 2),
                         "price_change": round(chg_v, 2),
                         "return_pct": round(ret_v, 4),
+                        "projected_close": p_cl_usd if clean_mode == "dollar" else p_cl_pct,
                         "projected_close_pct": p_cl_pct,
                         "projected_close_dollar": p_cl_usd,
                     }
@@ -1749,8 +1758,8 @@ class SmartNarrowingEngine:
         method_badge: str = "GOLD-WEEKLY-90+",
         order_mode: str = "priority",
         custom_base_price: Optional[float] = None,
-        scaling_mode: str = "pct",
-        strike_step: float = 10.0,
+        scaling_mode: str = DEFAULT_KALSHI_SCALING_MODE,
+        strike_step: Optional[float] = None,
         custom_strike: Optional[float] = None,
         timeframe: str = "daily",
         live_implied_spot: Optional[float] = None,
@@ -2090,8 +2099,8 @@ class SmartNarrowingEngine:
         full_columns: bool = False,
         extra_dropdown_cols: Sequence[str] = (),
         custom_base_price: Optional[float] = None,
-        scaling_mode: str = "pct",
-        strike_step: float = 10.0,
+        scaling_mode: str = DEFAULT_KALSHI_SCALING_MODE,
+        strike_step: Optional[float] = None,
         custom_strike: Optional[float] = None,
         timeframe: str = "daily",
         live_implied_spot: Optional[float] = None,

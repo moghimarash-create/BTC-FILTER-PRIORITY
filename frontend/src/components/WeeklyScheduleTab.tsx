@@ -57,10 +57,11 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
   onJumpToManualWithDay,
   scalingMode = 'pct',
   onChangeScalingMode,
-  strikeStep = 10,
+  strikeStep,
   onChangeStrikeStep,
 }) => {
   const isWeekly = timeframe === 'weekly';
+  const resolvedStrikeStep = strikeStep ?? (isWeekly ? 500 : 250);
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
   const [drillCache, setDrillCache] = useState<Record<string, AutoRunResponse>>({});
   const [loadingDay, setLoadingDay] = useState<string | null>(null);
@@ -86,7 +87,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
         steps: activeChain?.steps,
         method_badge: activeChain?.method_badge,
         scaling_mode: scalingMode,
-        strike_step: strikeStep,
+        strike_step: resolvedStrikeStep,
       });
       setDrillCache((prev) => ({ ...prev, [dateStr]: res }));
     } finally {
@@ -400,7 +401,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                                 sourceMode="auto"
                                 scalingMode={scalingMode}
                                 onChangeScalingMode={onChangeScalingMode}
-                                strikeStep={strikeStep}
+                                strikeStep={resolvedStrikeStep}
                                 onChangeStrikeStep={onChangeStrikeStep}
                                 storageKeyPrefix={`tab3_inline_${d.date}`}
                                 titlePrefix={isWeekly ? `هفته ${d.date}` : `روز ${d.date}`}

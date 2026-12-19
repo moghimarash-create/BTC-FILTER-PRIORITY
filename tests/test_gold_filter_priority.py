@@ -2138,3 +2138,104 @@ def test_btc_7day_calendar_gap_and_xlsx_default_tab_selection() -> None:
     assert chosen_sheet == "Merged_SideBySide_2012_2027"
     assert parsed_rows[1][0] == "MONDAY"
 
+
+def test_phase3_btc_pct_lock_250_500_strike_steps_and_sheet4_projected_close(client: TestClient) -> None:
+    """
+    Phase 3 Verification:
+      1. Default scaling_mode is strictly locked to 'pct' (`P0 * (1 + Return_Pct_i / 100)`), with 'dollar' & `scale_mode` alias supported manually.
+      2. Default strike_step automatically resolves to $250.0 in daily mode and $500.0 in weekly mode (and accepts custom user overrides).
+      3. DOWN signal enforces strict `P0 > TP1 >= TP2 >= TP3 >= Best_Twin` sorted by |drop| with unbiased N = N_UP + N_DOWN.
+      4. 4-Sheet Excel export (`Kalshi_Targets_Strikes`) formats 5-digit BTC prices (`#,##0.00`), writes `Projected_Close` twins table, and sets wide column widths.
+    """
+    # 1. Daily default (omitting scaling_mode and strike_step): must lock to 'pct' and strike_step=250.0
+    d_auto = client.post("/api/auto/run", json={"timeframe": "daily", "target_date": "2026-12-13"}).json()
+    assert d_auto["ok"] is True
+    kt_d = d_auto["kalshi_targets"]
+    assert kt_d["scaling_mode"] == "pct"
+    assert kt_d["strike_step"] == 250.0
+    assert kt_d["predicted_dir"] == "DOWN"
+    p0_d = kt_d["base_price"]
+    assert p0_d > 40000.0  # 5-digit BTC price (47606.49)
+    assert p0_d > kt_d["tp1"]["price"] >= kt_d["tp2"]["price"] >= kt_d["tp3"]["price"] >= kt_d["best_twin"]["price"]
+    assert kt_d["tp1"]["ref_date"] < "2026-12-13"
+    assert kt_d["adverse_bound"] is not None
+
+    # Verify adjacent ladder strikes differ by exact $250.0 and use unbiased N = N_UP + N_DOWN
+    d_ladder = kt_d["strike_ladder"]
+    assert len(d_ladder) == 10
+    for i in range(1, len(d_ladder)):
+        assert d_ladder[i]["strike"] - d_ladder[i - 1]["strike"] == pytest.approx(250.0, abs=1e-6)
+        assert d_ladder[i]["total_count"] == kt_d["total_twins"] == kt_d["up_twins"] + kt_d["down_twins"]
+
+    # Verify every twin's default projected_close equals P0 * (1 + return_pct / 100), not raw dollar addition
+    for tw in kt_d["twins"]:
+        expected_pct_close = round(p0_d * (1.0 + tw["return_pct"] / 100.0), 2)
+        assert tw["projected_close"] == pytest.approx(expected_pct_close, abs=1e-2)
+        assert tw["projected_close"] == tw["projected_close_pct"]
+    for fr in d_auto["final_rows"]:
+        assert fr["projected_close"] == fr["projected_close_pct"]
+
+    # 2. Weekly default (omitting scaling_mode and strike_step): must lock to 'pct' and strike_step=500.0
+    w_auto = client.post("/api/auto/run", json={"timeframe": "weekly", "target_date": "2026-12-20"}).json()
+    assert w_auto["ok"] is True
+    kt_w = w_auto["kalshi_targets"]
+    assert kt_w["scaling_mode"] == "pct"
+    assert kt_w["strike_step"] == 500.0
+    w_ladder = kt_w["strike_ladder"]
+    assert len(w_ladder) == 10
+    for i in range(1, len(w_ladder)):
+        assert w_ladder[i]["strike"] - w_ladder[i - 1]["strike"] == pytest.approx(500.0, abs=1e-6)
+
+    # Also verify /api/manual/query defaults to 'pct' & $250 (daily) / $500 (weekly), and accepts scale_mode='dollar' + custom strike_step=1000
+    m_daily = client.post("/api/manual/query", json={"timeframe": "daily", "target_date": "2026-12-13"}).json()["kalshi_targets"]
+    assert m_daily["scaling_mode"] == "pct"
+    assert m_daily["strike_step"] == 250.0
+
+    m_weekly = client.post("/api/manual/query", json={"timeframe": "weekly", "target_date": "2026-12-20"}).json()["kalshi_targets"]
+    assert m_weekly["scaling_mode"] == "pct"
+    assert m_weekly["strike_step"] == 500.0
+
+    m_dollar_custom = client.post(
+        "/api/manual/query",
+        json={"timeframe": "daily", "target_date": "2026-12-13", "scale_mode": "dollar", "strike_step": 1000.0},
+    ).json()["kalshi_targets"]
+    assert m_dollar_custom["scaling_mode"] == "dollar"
+    assert m_dollar_custom["strike_step"] == 1000.0
+    assert m_dollar_custom["twins"][0]["projected_close"] == m_dollar_custom["twins"][0]["projected_close_dollar"]
+
+    # 3. Verify 4-Sheet Excel Export (`Kalshi_Targets_Strikes`) in both daily ($250) and weekly ($500) modes
+    for tf_mode, target_dt, exp_step in (("daily", "2026-12-13", 250.0), ("weekly", "2026-12-20", 500.0)):
+        exp_res = client.post(
+            "/api/export/xlsx",
+            json={
+                "timeframe": tf_mode,
+                "target_date": target_dt,
+                "walk_forward": True,
+                "filters": [{"col_key": "GEO-FIG", "mode": "categorical", "values": ["0111"], "enabled": True, "negate": False}],
+            },
+        )
+        assert exp_res.status_code == 200
+        wb_exp = openpyxl.load_workbook(io.BytesIO(exp_res.content), data_only=True)
+        ws4 = wb_exp["Kalshi_Targets_Strikes"]
+        assert ws4["B3"].value == "pct"
+        assert ws4["D3"].value == exp_step
+        assert ws4["F2"].number_format == "#,##0.00"
+        assert ws4["B6"].number_format == "#,##0.00"  # TP1 Target_Price_USD 5-digit formatting
+        assert ws4.column_dimensions["B"].width >= 16
+
+        # Locate Projected_Close column in Sheet 4 twins projection table and verify leak-free 5-digit values
+        proj_header_row = None
+        for r_i in range(1, ws4.max_row + 1):
+            if ws4.cell(row=r_i, column=1).value == "Twin_Date" and ws4.cell(row=r_i, column=7).value == "Projected_Close":
+                proj_header_row = r_i
+                break
+        assert proj_header_row is not None
+        first_twin_date = ws4.cell(row=proj_header_row + 1, column=1).value
+        first_proj_close = ws4.cell(row=proj_header_row + 1, column=7)
+        first_proj_pct = ws4.cell(row=proj_header_row + 1, column=8)
+        assert str(first_twin_date) < target_dt
+        assert isinstance(first_proj_close.value, (int, float)) and first_proj_close.value > 20000.0
+        assert first_proj_close.value == pytest.approx(first_proj_pct.value, abs=1e-2)
+        assert first_proj_close.number_format == "#,##0.00"
+
+

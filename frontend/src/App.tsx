@@ -49,7 +49,17 @@ export const App: React.FC = () => {
   // Shared Kalshi 17:00 ET Barbell Target & Strike Ladder controls (instant 0ms sync across Sticky Bar, Auto, Manual & Export)
   const [customBasePrice, setCustomBasePrice] = useState<number | null>(null);
   const [kalshiScalingMode, setKalshiScalingMode] = useState<KalshiScalingMode>('pct');
-  const [kalshiStrikeStep, setKalshiStrikeStep] = useState<number>(10);
+  const [kalshiStrikeStep, setKalshiStrikeStep] = useState<number>(250);
+  const [userLockedStrikeStep, setUserLockedStrikeStep] = useState<boolean>(false);
+
+  const handleChangeStrikeStep = useCallback(
+    (nextStep: number) => {
+      const tfDefault = timeframe === 'weekly' ? 500 : 250;
+      setKalshiStrikeStep(nextStep);
+      setUserLockedStrikeStep(Math.abs(nextStep - tfDefault) > 1e-6);
+    },
+    [timeframe]
+  );
 
   // Tab 1: فیلتر دستی و Excel AutoFilter states
   const [dayFilter, setDayFilter] = useState<string>('TARGET_DAY');
@@ -140,8 +150,8 @@ export const App: React.FC = () => {
             ? audit?.weekly_first_pending_date ||
               audit?.weekly_last_settled_date ||
               audit?.weekly_max_date ||
-              '2026-12-18'
-            : audit?.last_settled_date || audit?.max_date || '2026-12-16');
+              '2026-12-20'
+            : audit?.last_settled_date || audit?.max_date || '2026-12-13');
 
         setWorkingDraft(null);
         setTimeframe(nextTf);
@@ -153,7 +163,9 @@ export const App: React.FC = () => {
         setIncludeToday(false);
         setPage(1);
         setDayFilter(nextTf === 'weekly' ? 'ALL' : 'TARGET_DAY');
-        setKalshiStrikeStep(nextTf === 'weekly' ? 25 : 10);
+        if (!userLockedStrikeStep) {
+          setKalshiStrikeStep(nextTf === 'weekly' ? 500 : 250);
+        }
         setWeeklyWindow((prev) => {
           if (nextTf === 'weekly' && prev === '1m') return '3m';
           if (nextTf === 'daily' && prev === '2y') return '1m';
@@ -164,7 +176,15 @@ export const App: React.FC = () => {
         notify(err instanceof Error ? err.message : 'خطا در تغییر افق زمانی', true);
       }
     },
-    [timeframe, audit, chainsByTf, activeChainIdByTf, handleSelectTargetDate, notify]
+    [
+      timeframe,
+      audit,
+      chainsByTf,
+      activeChainIdByTf,
+      userLockedStrikeStep,
+      handleSelectTargetDate,
+      notify,
+    ]
   );
 
   const loadInitial = useCallback(async () => {
@@ -668,7 +688,7 @@ export const App: React.FC = () => {
               scalingMode={kalshiScalingMode}
               onChangeScalingMode={setKalshiScalingMode}
               strikeStep={kalshiStrikeStep}
-              onChangeStrikeStep={setKalshiStrikeStep}
+              onChangeStrikeStep={handleChangeStrikeStep}
             />
           )}
 
@@ -685,7 +705,7 @@ export const App: React.FC = () => {
               scalingMode={kalshiScalingMode}
               onChangeScalingMode={setKalshiScalingMode}
               strikeStep={kalshiStrikeStep}
-              onChangeStrikeStep={setKalshiStrikeStep}
+              onChangeStrikeStep={handleChangeStrikeStep}
             />
           )}
 
@@ -708,7 +728,7 @@ export const App: React.FC = () => {
               scalingMode={kalshiScalingMode}
               onChangeScalingMode={setKalshiScalingMode}
               strikeStep={kalshiStrikeStep}
-              onChangeStrikeStep={setKalshiStrikeStep}
+              onChangeStrikeStep={handleChangeStrikeStep}
             />
           )}
 

@@ -30,10 +30,11 @@ export const AutoRunTab: React.FC<Props> = ({
   onChangeCustomBasePrice,
   scalingMode = 'pct',
   onChangeScalingMode,
-  strikeStep = 10,
+  strikeStep,
   onChangeStrikeStep,
 }) => {
   const isWeekly = timeframe === 'weekly';
+  const resolvedStrikeStep = strikeStep ?? (isWeekly ? 500 : 250);
   const effectiveP0 = useMemo(() => {
     if (customBasePrice !== null && customBasePrice !== undefined && customBasePrice > 0) {
       return customBasePrice;
@@ -250,7 +251,7 @@ export const AutoRunTab: React.FC<Props> = ({
         onChangeCustomBasePrice={onChangeCustomBasePrice}
         scalingMode={scalingMode}
         onChangeScalingMode={onChangeScalingMode}
-        strikeStep={strikeStep}
+        strikeStep={resolvedStrikeStep}
         onChangeStrikeStep={onChangeStrikeStep}
         onSelectRefDate={onChangeTargetDate}
       />
@@ -343,7 +344,7 @@ export const AutoRunTab: React.FC<Props> = ({
                       }`}
                     >
                       {row.price_change !== null
-                        ? `${row.price_change >= 0 ? '+' : ''}${row.price_change.toFixed(2)}`
+                        ? `${row.price_change >= 0 ? '+' : '-'}${formatPrice(Math.abs(row.price_change))}`
                         : '—'}
                     </td>
                     <td

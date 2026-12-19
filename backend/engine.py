@@ -13,7 +13,7 @@ import duckdb
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from .schema import BY_INDEX, COLUMNS_94, KEY_GRID_COLUMNS, ColumnSpec, resolve_column
+from .schema import BY_INDEX, COLUMNS_94, KEY_GRID_COLUMNS, ColumnSpec, index_to_excel_letter, resolve_column
 
 
 def _natural_sort_key(val: str) -> Tuple[int, Any]:
@@ -1555,7 +1555,12 @@ class DuckDBEngine:
         ws4 = wb.create_sheet(title="Kalshi_Targets_Strikes")
         ws4.append(["Kalshi 17:00 ET Settlement 3-Tier Barbell Targets & Empirical Strike Fair-Value Ladder"])
         ws4["A1"].font = Font(bold=True, size=13)
+        usd_fmt = "#,##0.00"
+        pct_fmt = "0.000"
+
         if kalshi_targets:
+            active_mode = str(kalshi_targets.get("scaling_mode") or "pct").lower()
+            default_step_val = 500.0 if weekly_only else 250.0
             ws4.append(
                 [
                     "Target_Date",
@@ -1568,18 +1573,24 @@ class DuckDBEngine:
                     kalshi_targets.get("base_price_source", ""),
                 ]
             )
+            if isinstance(ws4["F2"].value, (int, float)):
+                ws4["F2"].number_format = usd_fmt
+
             ws4.append(
                 [
                     "Scaling_Mode",
-                    kalshi_targets.get("scaling_mode", "pct"),
+                    active_mode,
                     "Strike_Step_USD",
-                    kalshi_targets.get("strike_step", 10.0),
+                    kalshi_targets.get("strike_step", default_step_val),
                     "Total_LeakFree_Twins_N",
                     kalshi_targets.get("total_twins", 0),
                     "Aligned_vs_Adverse",
                     f"{kalshi_targets.get('aligned_count', 0)} / {kalshi_targets.get('adverse_count', 0)}",
                 ]
             )
+            if isinstance(ws4["D3"].value, (int, float)):
+                ws4["D3"].number_format = usd_fmt
+
             ws4.append([])
             ws4.append(
                 [
@@ -1622,8 +1633,17 @@ class DuckDBEngine:
                         hit_str,
                     ]
                 )
+                r_cur = ws4.max_row
+                for col_u in (2, 4, 7):
+                    c_u = ws4.cell(row=r_cur, column=col_u)
+                    if isinstance(c_u.value, (int, float)):
+                        c_u.number_format = usd_fmt
+                for col_p in (3, 6):
+                    c_p = ws4.cell(row=r_cur, column=col_p)
+                    if isinstance(c_p.value, (int, float)):
+                        c_p.number_format = pct_fmt
                 if "TP2" in lbl:
-                    for cell in ws4[ws4.max_row]:
+                    for cell in ws4[r_cur]:
                         cell.fill = gold_fill
                         cell.font = bold_font
 
@@ -1649,9 +1669,16 @@ class DuckDBEngine:
                 cell.font = header_font
 
             for st_row in kalshi_targets.get("strike_ladder") or []:
+                k_num = st_row.get("strike")
+                ku_num = st_row.get("bracket_upper")
+                br_str = (
+                    f"[${k_num:,.2f}, ${ku_num:,.2f})"
+                    if isinstance(k_num, (int, float)) and isinstance(ku_num, (int, float))
+                    else f"[{k_num}, {ku_num})"
+                )
                 ws4.append(
                     [
-                        st_row.get("strike"),
+                        k_num,
                         st_row.get("offset_from_p0"),
                         st_row.get("offset_pct"),
                         st_row.get("above_count"),
@@ -1659,15 +1686,85 @@ class DuckDBEngine:
                         st_row.get("fair_yes_cents"),
                         st_row.get("below_count"),
                         st_row.get("fair_no_cents"),
-                        f"[{st_row.get('strike')}, {st_row.get('bracket_upper')})",
+                        br_str,
                         st_row.get("bracket_count"),
                         st_row.get("fair_bracket_cents"),
                         ", ".join(st_row.get("tags") or []),
                     ]
                 )
+                r_cur = ws4.max_row
+                for col_u in (1, 2):
+                    c_u = ws4.cell(row=r_cur, column=col_u)
+                    if isinstance(c_u.value, (int, float)):
+                        c_u.number_format = usd_fmt
                 if "TP2" in (st_row.get("tags") or []):
-                    for cell in ws4[ws4.max_row]:
+                    for cell in ws4[r_cur]:
                         cell.fill = green_fill
+
+            # Leak-Free Surviving Twins & Projected_Close Table (5-digit BTC safe)
+            twins_rows = kalshi_targets.get("twins") or []
+            if twins_rows:
+                ws4.append([])
+                ws4.append(
+                    [
+                        "Twin_Date",
+                        "Actual_Dir",
+                        "Historical_Open_USD",
+                        "Historical_Close_USD",
+                        "Historical_Change_USD",
+                        "Historical_Return_Pct",
+                        "Projected_Close",
+                        "Projected_Close_Pct_USD",
+                        "Projected_Close_Dollar_USD",
+                    ]
+                )
+                for cell in ws4[ws4.max_row]:
+                    cell.fill = header_fill
+                    cell.font = header_font
+
+                for tw in twins_rows:
+                    proj_pct_v = tw.get("projected_close_pct")
+                    proj_usd_v = tw.get("projected_close_dollar")
+                    proj_active_v = (
+                        tw.get("projected_close")
+                        if tw.get("projected_close") is not None
+                        else (proj_usd_v if active_mode == "dollar" else proj_pct_v)
+                    )
+                    ws4.append(
+                        [
+                            tw.get("date", ""),
+                            tw.get("actual_dir", ""),
+                            tw.get("open_price"),
+                            tw.get("close_price"),
+                            tw.get("price_change"),
+                            tw.get("return_pct"),
+                            proj_active_v,
+                            proj_pct_v,
+                            proj_usd_v,
+                        ]
+                    )
+                    r_cur = ws4.max_row
+                    for col_u in (3, 4, 5, 7, 8, 9):
+                        c_u = ws4.cell(row=r_cur, column=col_u)
+                        if isinstance(c_u.value, (int, float)):
+                            c_u.number_format = usd_fmt
+                    c_ret = ws4.cell(row=r_cur, column=6)
+                    if isinstance(c_ret.value, (int, float)):
+                        c_ret.number_format = "0.0000"
+
+        # Auto-size columns on Summary (ws1), Radar (ws3), and Kalshi Targets (ws4) so 5-digit BTC numbers never overflow
+        for ws_auto in (ws1, ws3, ws4):
+            max_col_idx = ws_auto.max_column or 1
+            for ci in range(1, max_col_idx + 1):
+                col_letter = index_to_excel_letter(ci)
+                best_w = 16
+                for ri in range(2, min((ws_auto.max_row or 2) + 1, 250)):
+                    val = ws_auto.cell(row=ri, column=ci).value
+                    if val is not None:
+                        s_len = len(f"{val:,.2f}") if isinstance(val, float) else len(str(val))
+                        if s_len + 4 > best_w:
+                            best_w = s_len + 4
+                ws_auto.column_dimensions[col_letter].width = min(44, best_w)
 
         buf = io.BytesIO()
         wb.save(buf)

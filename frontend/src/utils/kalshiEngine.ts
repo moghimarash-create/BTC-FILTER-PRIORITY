@@ -8,6 +8,15 @@ import {
   KalshiTwinPoint,
 } from '../types';
 
+export const DEFAULT_KALSHI_SCALING_MODE: KalshiScalingMode = 'pct';
+export const DEFAULT_BTC_DAILY_STRIKE_STEP = 250;
+export const DEFAULT_BTC_WEEKLY_STRIKE_STEP = 500;
+export const BTC_STRIKE_STEP_PRESETS = [100, 250, 500, 1000, 2500] as const;
+
+export function getDefaultBtcStrikeStep(timeframe?: string | null): number {
+  return timeframe === 'weekly' ? DEFAULT_BTC_WEEKLY_STRIKE_STEP : DEFAULT_BTC_DAILY_STRIKE_STEP;
+}
+
 function roundTo(val: number, decimals: number): number {
   const factor = Math.pow(10, decimals);
   return Math.round((val + Number.EPSILON) * factor) / factor;
@@ -46,8 +55,8 @@ export function recomputeKalshiEmpiricalView(
   kalshi: KalshiTargetsPayload | null | undefined,
   opts: {
     customBasePrice?: number | null;
-    scalingMode: KalshiScalingMode;
-    strikeStep: number;
+    scalingMode?: KalshiScalingMode;
+    strikeStep?: number;
     customStrike?: number | null;
   }
 ): RecomputedKalshiView | null {
@@ -67,10 +76,11 @@ export function recomputeKalshiEmpiricalView(
     : kalshi.default_base_price_source;
 
   const cleanMode: KalshiScalingMode = opts.scalingMode === 'dollar' ? 'dollar' : 'pct';
+  const fallbackStep = getDefaultBtcStrikeStep(kalshi.timeframe);
   const cleanStep =
-    Number.isFinite(opts.strikeStep) && opts.strikeStep > 0
+    opts.strikeStep !== undefined && Number.isFinite(opts.strikeStep) && opts.strikeStep > 0
       ? Math.max(0.01, roundTo(opts.strikeStep, 4))
-      : 10;
+      : fallbackStep;
 
   // Fast path: if parameters match backend's precomputed payload and no custom strike is requested
   const preMode = kalshi.modes?.[cleanMode];

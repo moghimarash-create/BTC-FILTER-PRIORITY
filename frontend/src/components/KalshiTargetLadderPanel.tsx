@@ -75,7 +75,7 @@ interface Props {
   onNotify?: (msg: string, isError?: boolean) => void;
 }
 
-const PRESET_STEPS = [5, 10, 15, 20, 25];
+const PRESET_STEPS = [100, 250, 500, 1000, 2500];
 
 const SOURCE_LABELS: Record<KalshiBasePriceSource, { text: string; badgeClass: string }> = {
   actual_open: {
@@ -179,7 +179,14 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   // Support both controlled (shared across App) and uncontrolled (inline per-day Weekly drilldown) modes
   const [localBaseOverride, setLocalBaseOverride] = useState<number | null>(null);
   const [localScalingMode, setLocalScalingMode] = useState<KalshiScalingMode>('pct');
-  const [localStrikeStep, setLocalStrikeStep] = useState<number>(isWeekly ? 25 : 10);
+  const [localStrikeStep, setLocalStrikeStep] = useState<number>(isWeekly ? 500 : 250);
+  const [localStepLocked, setLocalStepLocked] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (controlledStrikeStep === undefined && !localStepLocked) {
+      setLocalStrikeStep(isWeekly ? 500 : 250);
+    }
+  }, [isWeekly, controlledStrikeStep, localStepLocked]);
 
   const effCustomBase = customBasePrice !== undefined ? customBasePrice : localBaseOverride;
   const setEffCustomBase = onChangeCustomBasePrice || setLocalBaseOverride;
@@ -188,7 +195,18 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   const setEffScalingMode = onChangeScalingMode || setLocalScalingMode;
 
   const effStrikeStep = controlledStrikeStep ?? localStrikeStep;
-  const setEffStrikeStep = onChangeStrikeStep || setLocalStrikeStep;
+  const setEffStrikeStep = useCallback(
+    (nextStep: number) => {
+      if (onChangeStrikeStep) {
+        onChangeStrikeStep(nextStep);
+      } else {
+        const tfDef = isWeekly ? 500 : 250;
+        setLocalStrikeStep(nextStep);
+        setLocalStepLocked(Math.abs(nextStep - tfDef) > 1e-6);
+      }
+    },
+    [onChangeStrikeStep, isWeekly]
+  );
 
   const [p0Draft, setP0Draft] = useState<string>('');
   const [customStepDraft, setCustomStepDraft] = useState<string>('');
@@ -1237,7 +1255,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                       : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
                   }`}
                 >
-                  ${st}
+                    ${st.toLocaleString('en-US')}
                 </button>
               ))}
               <input
@@ -2181,7 +2199,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                         N = {kalshi.total_twins} ({kalshi.up_twins} UP + {kalshi.down_twins} DOWN)
                       </span>
                       <span className="rounded bg-sky-50 border border-sky-200 px-2 py-0.5 font-mono text-[10px] font-bold text-sky-900 ltr-num">
-                        گام ${view.strike_step}
+                        گام ${view.strike_step.toLocaleString('en-US')}
                       </span>
                     </>
                   }
@@ -2262,7 +2280,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                             ارزش منصفانه NO زیر K (¢ / %)
                           </th>
                           <th className="px-2.5 py-2 text-center">
-                            داخل براکت [K , K+{view.strike_step}) (¢ / %)
+                            داخل براکت [K , K+{view.strike_step.toLocaleString('en-US')}) (¢ / %)
                           </th>
                           <th className="px-2.5 py-2 text-center">
                             قیمت بازار کالشی ({edgeSide} ¢)

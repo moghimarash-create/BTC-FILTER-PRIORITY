@@ -113,10 +113,11 @@ export const ManualDayTab: React.FC<Props> = ({
   onChangeCustomBasePrice,
   scalingMode = 'pct',
   onChangeScalingMode,
-  strikeStep = 10,
+  strikeStep,
   onChangeStrikeStep,
 }) => {
   const isWeekly = timeframe === 'weekly';
+  const resolvedStrikeStep = strikeStep ?? (isWeekly ? 500 : 250);
   const [checkedRows, setCheckedRows] = useState<Record<number, boolean>>({});
   const [colSearch94, setColSearch94] = useState<string>('');
   const [selectedGroupView, setSelectedGroupView] = useState<number>(0); // 0 = compact key cols, 99 = all 94, 1..7 = group
@@ -775,7 +776,7 @@ export const ManualDayTab: React.FC<Props> = ({
         onChangeCustomBasePrice={onChangeCustomBasePrice}
         scalingMode={scalingMode}
         onChangeScalingMode={onChangeScalingMode}
-        strikeStep={strikeStep}
+        strikeStep={resolvedStrikeStep}
         onChangeStrikeStep={onChangeStrikeStep}
         collapsible
         defaultExpanded={false}

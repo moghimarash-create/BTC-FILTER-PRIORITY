@@ -12,7 +12,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from . import __version__
 from .engine import DuckDBEngine
@@ -30,6 +30,12 @@ from .kalshi_client import KalshiTradingManager
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+
+
+def _normalize_scale_mode_alias(data: Any) -> Any:
+    if isinstance(data, dict) and "scale_mode" in data and "scaling_mode" not in data:
+        return {**data, "scaling_mode": data["scale_mode"]}
+    return data
 
 
 # ---- Pydantic Request Models ----
@@ -92,9 +98,11 @@ class ManualDayQueryRequest(BaseModel):
     extra_dropdown_cols: List[str] = Field(default_factory=list)
     custom_base_price: Optional[float] = None
     scaling_mode: str = "pct"
-    strike_step: float = 10.0
+    strike_step: Optional[float] = None
     custom_strike: Optional[float] = None
     timeframe: str = "daily"
+
+    _alias_scale = model_validator(mode="before")(_normalize_scale_mode_alias)
 
 
 class AutoRunRequest(BaseModel):
@@ -108,9 +116,11 @@ class AutoRunRequest(BaseModel):
     steps: Optional[List[ChainStepModel]] = None
     custom_base_price: Optional[float] = None
     scaling_mode: str = "pct"
-    strike_step: float = 10.0
+    strike_step: Optional[float] = None
     custom_strike: Optional[float] = None
     timeframe: str = "daily"
+
+    _alias_scale = model_validator(mode="before")(_normalize_scale_mode_alias)
 
 
 class WeeklyScheduleRequest(BaseModel):
@@ -125,6 +135,8 @@ class WeeklyScheduleRequest(BaseModel):
     steps: Optional[List[ChainStepModel]] = None
     scaling_mode: str = "pct"
     timeframe: str = "daily"
+
+    _alias_scale = model_validator(mode="before")(_normalize_scale_mode_alias)
 
 
 class OptimizerRequest(BaseModel):
@@ -152,9 +164,11 @@ class WorkbenchQueryRequest(BaseModel):
     day_filter: Optional[str] = None
     custom_base_price: Optional[float] = None
     scaling_mode: str = "pct"
-    strike_step: float = 10.0
+    strike_step: Optional[float] = None
     custom_strike: Optional[float] = None
     timeframe: str = "daily"
+
+    _alias_scale = model_validator(mode="before")(_normalize_scale_mode_alias)
 
 
 class ScannerRequest(BaseModel):

@@ -25,6 +25,8 @@ const DAY_FA: Record<string, string> = {
   WEDNESDAY: 'چهارشنبه (WED)',
   THURSDAY: 'پنجشنبه (THU)',
   FRIDAY: 'جمعه (FRI)',
+  SATURDAY: 'شنبه (SAT)',
+  SUNDAY: 'یکشنبه (SUN)',
   WEEKLY: 'هفتگی جمع خام (WEEKLY)',
 };
 
@@ -39,11 +41,12 @@ export const StickyTargetNavBar: React.FC<Props> = ({
   customBasePrice = null,
   onChangeCustomBasePrice,
   scalingMode = 'pct',
-  strikeStep = 10,
+  strikeStep,
 }) => {
   const [jumpQuery, setJumpQuery] = useState<string>('');
   const [p0Text, setP0Text] = useState<string>('');
   const isWeekly = timeframe === 'weekly';
+  const resolvedStrikeStep = strikeStep ?? (isWeekly ? 500 : 250);
 
   const dates = useMemo(() => {
     if (isWeekly) {
@@ -63,9 +66,9 @@ export const StickyTargetNavBar: React.FC<Props> = ({
       recomputeKalshiEmpiricalView(liveAuto?.kalshi_targets, {
         customBasePrice,
         scalingMode,
-        strikeStep,
+        strikeStep: resolvedStrikeStep,
       }),
-    [liveAuto?.kalshi_targets, customBasePrice, scalingMode, strikeStep]
+    [liveAuto?.kalshi_targets, customBasePrice, scalingMode, resolvedStrikeStep]
   );
 
   useEffect(() => {
