@@ -108,7 +108,7 @@ def strip_query_for_kalshi_signature(full_url_or_path: str) -> str:
     Example:
       'https://external-api.kalshi.com/trade-api/v2/portfolio/positions?limit=100'
       -> '/trade-api/v2/portfolio/positions'
-      '/portfolio/events/orders/123?market_ticker=KXGOLDD-26DEC1717-T3700'
+      '/portfolio/events/orders/123?market_ticker=KXBTCD-26DEC1917-T47000'
       -> '/trade-api/v2/portfolio/events/orders/123'
     """
     raw = (full_url_or_path or "").strip()
@@ -369,7 +369,7 @@ def build_v2_event_order_payload(
     if yes_basis_cents < 1 or yes_basis_cents > 99:
         raise ValueError("قیمت تبدیل‌شده پایه YES خارج از محدوده ۰.۰۱ تا ۰.۹۹ دلار است.")
 
-    cid = (client_order_id or "").strip() or f"gfp-{uuid.uuid4().hex[:16]}"
+    cid = (client_order_id or "").strip() or f"bfp-{uuid.uuid4().hex[:16]}"
     payload: Dict[str, Any] = {
         "ticker": clean_ticker,
         "client_order_id": cid,

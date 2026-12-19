@@ -129,8 +129,8 @@ export const StickyTargetNavBar: React.FC<Props> = ({
 
   const lastSettled = isWeekly ? audit?.weekly_last_settled_date : audit?.last_settled_date;
   const firstPending = isWeekly ? audit?.weekly_first_pending_date : audit?.first_pending_date;
-  const minDate = (isWeekly ? audit?.weekly_min_date : audit?.min_date) || '2012-01-09';
-  const maxDate = (isWeekly ? audit?.weekly_max_date : audit?.max_date) || '2027-02-26';
+  const minDate = (isWeekly ? audit?.weekly_min_date : audit?.min_date) || '2012-12-10';
+  const maxDate = (isWeekly ? audit?.weekly_max_date : audit?.max_date) || '2027-10-01';
 
   return (
     <section
@@ -148,10 +148,10 @@ export const StickyTargetNavBar: React.FC<Props> = ({
           <button
             id="btn-step-prev-week"
             type="button"
-            onClick={() => stepBy(isWeekly ? -4 : -5)}
+            onClick={() => stepBy(isWeekly ? -4 : -7)}
             disabled={curIdx <= 0}
             className="h-7 px-2 rounded text-[11px] font-bold text-slate-200 hover:bg-slate-700 hover:text-amber-300 disabled:opacity-35 whitespace-nowrap"
-            title={isWeekly ? '۴ هفته معاملاتی قبل' : '۵ روز معاملاتی قبل (هفته قبل)'}
+            title={isWeekly ? '۴ هفته معاملاتی قبل' : '۷ روز معاملاتی قبل (هفته قبل)'}
           >
             {isWeekly ? '⏪ ۴ هفته قبل' : '⏪ هفته قبل'}
           </button>
@@ -179,10 +179,10 @@ export const StickyTargetNavBar: React.FC<Props> = ({
           <button
             id="btn-step-next-week"
             type="button"
-            onClick={() => stepBy(isWeekly ? 4 : 5)}
+            onClick={() => stepBy(isWeekly ? 4 : 7)}
             disabled={curIdx === -1 || curIdx >= dates.length - 1}
             className="h-7 px-2 rounded text-[11px] font-bold text-slate-200 hover:bg-slate-700 hover:text-amber-300 disabled:opacity-35 whitespace-nowrap"
-            title={isWeekly ? '۴ هفته معاملاتی بعد' : '۵ روز معاملاتی بعد (هفته بعد)'}
+            title={isWeekly ? '۴ هفته معاملاتی بعد' : '۷ روز معاملاتی بعد (هفته بعد)'}
           >
             {isWeekly ? '۴ هفته بعد ⏩' : 'هفته بعد ⏩'}
           </button>
@@ -232,7 +232,7 @@ export const StickyTargetNavBar: React.FC<Props> = ({
         <div className="flex items-center gap-1">
           <span className="text-[11px] font-bold text-amber-300 flex items-center gap-0.5">
             <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
-            <span>{isWeekly ? 'جمعه هدف:' : 'هدف:'}</span>
+            <span>{isWeekly ? 'یکشنبه هدف:' : 'هدف:'}</span>
           </span>
           <input
             id="global-target-date-picker"
@@ -247,7 +247,7 @@ export const StickyTargetNavBar: React.FC<Props> = ({
         </div>
 
         {/* Quick Date Jump Search */}
-        <div className="relative w-[160px] sm:w-[185px]">
+        <div className="relative w-[180px] sm:w-[205px]">
           <Search className="h-3 w-3 text-amber-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             id="input-target-quick-jump"
@@ -302,7 +302,7 @@ export const StickyTargetNavBar: React.FC<Props> = ({
               <span
                 dir="ltr"
                 className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold border ${
-                  daysBadge === '5D'
+                  daysBadge === '7D' || daysBadge === '5D'
                     ? 'bg-emerald-950 border-emerald-500/50 text-emerald-200'
                     : 'bg-amber-950 border-amber-500/50 text-amber-200'
                 }`}
@@ -363,7 +363,7 @@ export const StickyTargetNavBar: React.FC<Props> = ({
               >
                 <Target className="h-3 w-3 text-amber-400 shrink-0" />
                 <span className="font-sans font-bold text-[10px] text-amber-300">
-                  {isWeekly ? 'تارگت میانه جمعه ۱۷:۰۰ (TP2):' : 'تارگت میانه ۱۷:۰۰ (TP2):'}
+                  {isWeekly ? 'تارگت میانه پایان هفته ۱۷:۰۰ (TP2):' : 'تارگت میانه ۱۷:۰۰ (TP2):'}
                 </span>
                 <span dir="ltr" className="font-extrabold text-white tabular-nums">
                   ${formatPrice(kalshiView.tp2.price)}
@@ -401,11 +401,11 @@ export const StickyTargetNavBar: React.FC<Props> = ({
                   data-testid="sticky-p0-quick-input"
                   dir="ltr"
                   type="number"
-                  step="0.1"
+                  step="1"
                   min={0.01}
                   value={p0Text}
                   onChange={(e) => handleQuickP0Change(e.target.value)}
-                  className="h-5 w-20 rounded bg-slate-900 border border-slate-600 px-1.5 font-mono text-[11px] font-extrabold text-amber-200 focus:outline-none focus:border-amber-400"
+                  className="h-5 w-24 rounded bg-slate-900 border border-slate-600 px-1.5 font-mono text-[11px] font-extrabold text-amber-200 tabular-nums focus:outline-none focus:border-amber-400"
                 />
                 {kalshiView.base_price_source === 'user_override' && (
                   <button
@@ -431,8 +431,7 @@ export const StickyTargetNavBar: React.FC<Props> = ({
                   tRow.price_change >= 0 ? 'text-emerald-300' : 'text-rose-300'
                 }`}
               >
-                Δ {tRow.price_change >= 0 ? '+' : ''}
-                {tRow.price_change.toFixed(2)}$
+                Δ {tRow.price_change >= 0 ? '+' : '-'}${formatPrice(Math.abs(tRow.price_change))}
               </span>
             )}
 
@@ -448,7 +447,7 @@ export const StickyTargetNavBar: React.FC<Props> = ({
             >
               {liveAuto.outcome === 'PENDING'
                 ? isWeekly
-                  ? 'PENDING ⏳ (تسویه جمعه ۱۷:۰۰)'
+                  ? 'PENDING ⏳ (تسویه ۱۷:۰۰)'
                   : 'PENDING ⏳ (پیش‌رو)'
                 : liveAuto.outcome === 'WIN'
                 ? `WIN ✓ (${liveAuto.actual_dir})`

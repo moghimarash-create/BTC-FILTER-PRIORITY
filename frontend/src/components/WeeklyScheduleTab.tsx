@@ -103,7 +103,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
 
   const summary = data?.summary;
   const monthly = data?.monthly_breakdown || [];
-  const pendingCount = summary?.pending_days ?? (isWeekly ? 11 : 52);
+  const pendingCount = summary?.pending_days ?? (isWeekly ? 42 : 292);
 
   const pendingWeekBlocks = useMemo(() => {
     return (data?.weeks || []).filter((wk) => wk.pending_days > 0);
@@ -119,7 +119,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
         { id: '6m', label: '۶ ماه (~۲۶ هفته)' },
         { id: '1y', label: '۱ سال (~۵۲ هفته)' },
         { id: '2y', label: '۲ سال (~۱۰۴ هفته)' },
-        { id: 'all', label: 'کل ۷۹۰ هفته' },
+        { id: 'all', label: 'کل ۷۷۳ هفته' },
       ]
     : [
         { id: '1m', label: '۱ ماه اخیر' },
@@ -166,7 +166,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
             {isPendingSection ? (
               <span className="px-2.5 py-0.5 rounded bg-sky-100 text-sky-900 border border-sky-300 font-bold text-[11px]">
                 {isWeekly
-                  ? 'هفته PENDING تسویه جمعه ۱۷:۰۰'
+                  ? 'هفته PENDING تسویه ۱۷:۰۰ (KXBTCD)'
                   : `هفته پیش‌رو (${visibleDays.length} روز PENDING)`}
               </span>
             ) : (
@@ -191,11 +191,11 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                 )}
                 <span
                   dir="ltr"
-                  className={`font-mono font-extrabold ${
+                  className={`font-mono font-extrabold tabular-nums ${
                     wk.pnl_usd >= 0 ? 'text-emerald-700' : 'text-rose-600'
                   }`}
                 >
-                  {wk.pnl_usd >= 0 ? '+' : ''}${wk.pnl_usd.toFixed(1)}
+                  {wk.pnl_usd >= 0 ? '+' : '-'}${formatPrice(Math.abs(wk.pnl_usd))}
                 </span>
               </>
             )}
@@ -244,18 +244,18 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                       <td className="px-2.5 py-2 text-[11px] text-slate-600 whitespace-nowrap">
                         {d.day_persian || d.day}
                       </td>
-                      <td className="px-2.5 py-2 font-mono text-slate-700 whitespace-nowrap" dir="ltr">
+                      <td className="px-2.5 py-2 font-mono text-slate-700 whitespace-nowrap tabular-nums" dir="ltr">
                         {d.price !== null ? (
                           <>
-                            {formatPrice(d.price)}
+                            ${formatPrice(d.price)}
                             {d.price_change !== null && (
                               <span
                                 className={`text-[10px] ml-1.5 font-bold ${
                                   d.price_change >= 0 ? 'text-emerald-700' : 'text-rose-600'
                                 }`}
                               >
-                                ({d.price_change >= 0 ? '+' : ''}
-                                {d.price_change}$)
+                                ({d.price_change >= 0 ? '+' : '-'}$
+                                {formatPrice(Math.abs(d.price_change))})
                               </span>
                             )}
                           </>
@@ -264,7 +264,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                             className="text-[11px] text-sky-800 font-semibold"
                             title={
                               d.base_price_source === 'week_open'
-                                ? 'Open ابتدای هفته (تسویه جمعه ۱۷:۰۰ هفته قبل)'
+                                ? 'Open ابتدای هفته (تسویه یکشنبه ۱۷:۰۰ هفته قبل)'
                                 : 'قیمت پایه آخرین تسویه اکسل'
                             }
                           >
@@ -606,7 +606,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
 
               {includePending52 && (
                 <span className="px-2.5 py-0.5 rounded bg-sky-50 text-sky-900 border border-sky-200 font-bold">
-                  {isWeekly ? `${pendingCount} هفته پیش‌رو:` : '۵۲ روز پیش‌رو:'}{' '}
+                  {isWeekly ? `${pendingCount} هفته پیش‌رو:` : `${pendingCount} روز پیش‌رو:`}{' '}
                   <b className="font-mono">
                     {summary.pending_up} UP / {summary.pending_down} DOWN
                   </b>
@@ -644,7 +644,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
               onChange={onTogglePending52}
               className="accent-sky-700"
             />
-            <span>{isWeekly ? `${pendingCount} هفته PENDING آینده` : '۵۲ روز PENDING آینده'}</span>
+            <span>{isWeekly ? `${pendingCount} هفته PENDING آینده` : `${pendingCount} روز PENDING آینده`}</span>
           </label>
         </div>
       </section>
@@ -701,11 +701,11 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                       {m.tp2_hit_pct !== undefined ? `${m.tp2_hit_pct}%` : '—'}
                     </td>
                     <td
-                      className={`px-3 py-1.5 text-right font-bold ${
+                      className={`px-3 py-1.5 text-right font-bold tabular-nums ${
                         m.pnl_usd >= 0 ? 'text-emerald-700' : 'text-rose-600'
                       }`}
                     >
-                      {m.pnl_usd >= 0 ? '+' : ''}${m.pnl_usd.toFixed(1)}
+                      {m.pnl_usd >= 0 ? '+' : '-'}${formatPrice(Math.abs(m.pnl_usd))}
                     </td>
                   </tr>
                 ))}
@@ -727,7 +727,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
           title={
             isWeekly
               ? `جدول ${pendingCount} هفته آینده PENDING (سیگنال پیش‌بینی KXBTCD · 17:00 ET)`
-              : `جدول روزهای آینده PENDING ۷ روزه (سیگنال پیش‌بینی KXBTCD · 17:00 ET)`
+              : `جدول ${pendingCount} روز آینده PENDING ۷ روزه (سیگنال پیش‌بینی KXBTCD · 17:00 ET)`
           }
           summaryPills={
             summary ? (
@@ -769,13 +769,13 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                 </span>
               )}
               <span
-                className={`px-2 py-0.5 rounded border font-mono font-bold ltr-num ${
+                className={`px-2 py-0.5 rounded border font-mono font-bold ltr-num tabular-nums ${
                   summary.total_pnl_usd >= 0
                     ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                     : 'bg-rose-50 text-rose-700 border-rose-200'
                 }`}
               >
-                {summary.total_pnl_usd >= 0 ? '+' : ''}${summary.total_pnl_usd.toFixed(1)}
+                {summary.total_pnl_usd >= 0 ? '+' : '-'}${formatPrice(Math.abs(summary.total_pnl_usd))}
               </span>
             </>
           ) : null

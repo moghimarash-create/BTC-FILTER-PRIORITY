@@ -49,122 +49,119 @@ DEFAULT_BTC_PROFILE: Dict[str, Any] = {
     "last_synced_at": "2026-12-19T04:08:00+00:00",
     "last_sync_source": "seed_parquet",
 }
-DEFAULT_GOLD_PROFILE = DEFAULT_BTC_PROFILE
-
-
-# Authentic 80%+ - 100% Gold formulas discovered directly from GOLD_TAB3_MERGED_2012_2027 (3,862 settled rows)
+# Authentic 88% - 94.12% Bitcoin formulas discovered directly from Merged_SideBySide_2012_2027 (5,116 settled 7D rows)
 DEFAULT_SAVED_FORMULAS: List[Dict[str, Any]] = [
     {
-        "id": "gold-prio-1",
+        "id": "btc-prio-1",
         "priority": 1,
-        "name": "اولویت ۱ · قفل نزولی ۱۰۰٪ هوا-خاک و ۲ سیاره برگشتی",
-        "description": "ELE-PRIM-2 = 5 AIR + ELE-PRIM-4 = 9 EARTH + Retro_Count = 2 (100% DOWN · 16/16)",
+        "name": "اولویت ۱ بیت‌کوین · صعودی ۹۴.۱٪ آب اولیه ۸ و تعادل ۶/۴",
+        "description": "ELE-PRIM-3 = 8 WATER + Neutral_Count = 6 + Opposite_Count = 4 (94.12% UP · 16/17)",
         "enabled": True,
-        "expected_dir": "DOWN",
+        "expected_dir": "UP",
         "filters": [
-            {"col_key": "ELE-PRIM-2", "mode": "categorical", "values": ["5 AIR"], "negate": False, "enabled": True},
-            {"col_key": "ELE-PRIM-4", "mode": "categorical", "values": ["9 EARTH"], "negate": False, "enabled": True},
-            {"col_key": "Retro_Count", "mode": "categorical", "values": ["2"], "negate": False, "enabled": True},
+            {"col_key": "ELE-PRIM-3", "mode": "categorical", "values": ["8 WATER"], "negate": False, "enabled": True},
+            {"col_key": "Neutral_Count", "mode": "categorical", "values": ["6"], "negate": False, "enabled": True},
+            {"col_key": "Opposite_Count", "mode": "categorical", "values": ["4"], "negate": False, "enabled": True},
         ],
-        "created_at": "2026-12-17T05:30:00+00:00",
+        "created_at": "2026-12-19T06:00:00+00:00",
     },
     {
-        "id": "gold-prio-2",
+        "id": "btc-prio-2",
         "priority": 2,
-        "name": "اولویت ۲ · جهش صعودی ۹۳.۸٪ آتش اولیه ۶ و زوایای سخت",
-        "description": "ELE-PRIM-1 = 6 FIRE + Hard_Soft_Regime = HARD_DOMINANT + Venus_Pol = - (93.75% UP)",
+        "name": "اولویت ۲ بیت‌کوین · نزولی ۹۴.۱٪ حاکم عطارد و فاز +++ با آتش ۱۵",
+        "description": "Hour17_Ruler = Mercury + BCD_Phase = +++ + Fire_Count = 15 (94.12% DOWN · 16/17)",
         "enabled": True,
-        "expected_dir": "UP",
+        "expected_dir": "DOWN",
         "filters": [
-            {"col_key": "ELE-PRIM-1", "mode": "categorical", "values": ["6 FIRE"], "negate": False, "enabled": True},
-            {"col_key": "Hard_Soft_Regime", "mode": "categorical", "values": ["HARD_DOMINANT"], "negate": False, "enabled": True},
-            {"col_key": "Venus_Pol", "mode": "categorical", "values": ["-"], "negate": False, "enabled": True},
+            {"col_key": "Hour17_Ruler", "mode": "categorical", "values": ["Mercury"], "negate": False, "enabled": True},
+            {"col_key": "BCD_Phase", "mode": "categorical", "values": ["+++"], "negate": False, "enabled": True},
+            {"col_key": "Fire_Count", "mode": "categorical", "values": ["15"], "negate": False, "enabled": True},
         ],
-        "created_at": "2026-12-17T05:30:00+00:00",
+        "created_at": "2026-12-19T06:00:00+00:00",
     },
     {
-        "id": "gold-prio-3",
+        "id": "btc-prio-3",
         "priority": 3,
-        "name": "اولویت ۳ · صعودی ۹۲.۶٪ خاک نهایی ۲ و کانال C منفی متعادل",
-        "description": "ELE-FINAL-4 = 2 EARTH + Channel_C_Sign = - + Hard_Soft_Regime = BALANCED (92.59% UP · N=27)",
+        "name": "اولویت ۳ بیت‌کوین · صعودی ۹۳.۸٪ فاز -+- و شکل رمل ۱۱۰۱ خاکی",
+        "description": "BCD_Phase = -+- + GEO-FIG = 1101 + Dom_Elem_1 = Earth (93.75% UP · 15/16)",
         "enabled": True,
         "expected_dir": "UP",
         "filters": [
-            {"col_key": "ELE-FINAL-4", "mode": "categorical", "values": ["2 EARTH"], "negate": False, "enabled": True},
-            {"col_key": "Channel_C_Sign", "mode": "categorical", "values": ["-"], "negate": False, "enabled": True},
-            {"col_key": "Hard_Soft_Regime", "mode": "categorical", "values": ["BALANCED"], "negate": False, "enabled": True},
+            {"col_key": "BCD_Phase", "mode": "categorical", "values": ["-+-"], "negate": False, "enabled": True},
+            {"col_key": "GEO-FIG", "mode": "categorical", "values": ["1101"], "negate": False, "enabled": True},
+            {"col_key": "Dom_Elem_1", "mode": "categorical", "values": ["Earth"], "negate": False, "enabled": True},
         ],
-        "created_at": "2026-12-17T05:30:00+00:00",
+        "created_at": "2026-12-19T06:00:00+00:00",
     },
     {
-        "id": "gold-prio-4",
+        "id": "btc-prio-4",
         "priority": 4,
-        "name": "اولویت ۴ · صعودی ۹۳.۸٪ سه‌شنبه متعادل با ۳ برگشتی",
-        "description": "Weekday = TUE + Fast5_Polarity = BALANCED + Retro_Count = 3 (93.75% UP)",
+        "name": "اولویت ۴ بیت‌کوین · صعودی ۹۳.۸٪ آب نهایی ۶ با خنثی ۶ و آتش ۱۳",
+        "description": "ELE-FINAL-3 = 6 WATER + Neutral_Count = 6 + Fire_Count = 13 (93.75% UP · 15/16)",
         "enabled": True,
         "expected_dir": "UP",
         "filters": [
-            {"col_key": "Weekday", "mode": "categorical", "values": ["TUE"], "negate": False, "enabled": True},
-            {"col_key": "Fast5_Polarity", "mode": "categorical", "values": ["BALANCED"], "negate": False, "enabled": True},
-            {"col_key": "Retro_Count", "mode": "categorical", "values": ["3"], "negate": False, "enabled": True},
+            {"col_key": "ELE-FINAL-3", "mode": "categorical", "values": ["6 WATER"], "negate": False, "enabled": True},
+            {"col_key": "Neutral_Count", "mode": "categorical", "values": ["6"], "negate": False, "enabled": True},
+            {"col_key": "Fire_Count", "mode": "categorical", "values": ["13"], "negate": False, "enabled": True},
         ],
-        "created_at": "2026-12-17T05:30:00+00:00",
+        "created_at": "2026-12-19T06:00:00+00:00",
     },
     {
-        "id": "gold-prio-5",
+        "id": "btc-prio-5",
         "priority": 5,
-        "name": "اولویت ۵ · صعودی ۹۳.۸٪ حاکم خاکی و قدرت نجومی EXTREME",
-        "description": "ELE-PRIM-4 = 5 EARTH + Ruler_Elem = Earth + Astro_Power_Tier = EXTREME (93.75% UP)",
+        "name": "اولویت ۵ بیت‌کوین · صعودی ۹۳.۳٪ شنبه‌های خاک اولیه ۵ و تضاد ۴",
+        "description": "DAY = SATURDAY + ELE-PRIM-4 = 5 EARTH + Opposite_Count = 4 (93.33% UP · 14/15)",
         "enabled": True,
         "expected_dir": "UP",
         "filters": [
+            {"col_key": "DAY", "mode": "categorical", "values": ["SATURDAY"], "negate": False, "enabled": True},
             {"col_key": "ELE-PRIM-4", "mode": "categorical", "values": ["5 EARTH"], "negate": False, "enabled": True},
-            {"col_key": "Ruler_Elem", "mode": "categorical", "values": ["Earth"], "negate": False, "enabled": True},
-            {"col_key": "Astro_Power_Tier", "mode": "categorical", "values": ["EXTREME"], "negate": False, "enabled": True},
+            {"col_key": "Opposite_Count", "mode": "categorical", "values": ["4"], "negate": False, "enabled": True},
         ],
-        "created_at": "2026-12-17T05:30:00+00:00",
+        "created_at": "2026-12-19T06:00:00+00:00",
     },
     {
-        "id": "gold-prio-6",
+        "id": "btc-prio-6",
         "priority": 6,
-        "name": "اولویت ۶ · صعودی ۹۰.۰٪ پنج‌شنبه خاک ۳ و آتش دوم",
-        "description": "Weekday = THU + ELE-FINAL-4 = 3 EARTH + Dom_Elem_2 = Fire (90.0% UP · N=20)",
+        "name": "اولویت ۶ بیت‌کوین · نزولی ۸۹.۵٪ رمل ۱۰۱۱ و آب اولیه ۷ با حاکم قمر",
+        "description": "GEO-FIG = 1011 + ELE-PRIM-3 = 7 WATER + Hour17_Ruler = Moon (89.47% DOWN · 17/19)",
         "enabled": True,
-        "expected_dir": "UP",
+        "expected_dir": "DOWN",
         "filters": [
-            {"col_key": "Weekday", "mode": "categorical", "values": ["THU"], "negate": False, "enabled": True},
-            {"col_key": "ELE-FINAL-4", "mode": "categorical", "values": ["3 EARTH"], "negate": False, "enabled": True},
-            {"col_key": "Dom_Elem_2", "mode": "categorical", "values": ["Fire"], "negate": False, "enabled": True},
+            {"col_key": "GEO-FIG", "mode": "categorical", "values": ["1011"], "negate": False, "enabled": True},
+            {"col_key": "ELE-PRIM-3", "mode": "categorical", "values": ["7 WATER"], "negate": False, "enabled": True},
+            {"col_key": "Hour17_Ruler", "mode": "categorical", "values": ["Moon"], "negate": False, "enabled": True},
         ],
-        "created_at": "2026-12-17T05:30:00+00:00",
+        "created_at": "2026-12-19T06:00:00+00:00",
     },
     {
-        "id": "gold-prio-7",
+        "id": "btc-prio-7",
         "priority": 7,
-        "name": "اولویت ۷ · نزولی ۹۰.۰٪ هم‌عنصر ۴ با ۵ سیاره سریع هوایی",
-        "description": "Same_Count = 4 + Hard_Soft_Regime = BALANCED + Fast5_Dom_Elem = Air (90.0% DOWN · N=20)",
+        "name": "اولویت ۷ بیت‌کوین · نزولی ۸۹.۵٪ آب اولیه ۷ با هم‌عنصر ۳ و زهره مثبت",
+        "description": "ELE-PRIM-3 = 7 WATER + Same_Count = 3 + Venus_Pol = + (89.47% DOWN · 17/19)",
         "enabled": True,
         "expected_dir": "DOWN",
         "filters": [
-            {"col_key": "Same_Count", "mode": "categorical", "values": ["4"], "negate": False, "enabled": True},
-            {"col_key": "Hard_Soft_Regime", "mode": "categorical", "values": ["BALANCED"], "negate": False, "enabled": True},
-            {"col_key": "Fast5_Dom_Elem", "mode": "categorical", "values": ["Air"], "negate": False, "enabled": True},
+            {"col_key": "ELE-PRIM-3", "mode": "categorical", "values": ["7 WATER"], "negate": False, "enabled": True},
+            {"col_key": "Same_Count", "mode": "categorical", "values": ["3"], "negate": False, "enabled": True},
+            {"col_key": "Venus_Pol", "mode": "categorical", "values": ["+"], "negate": False, "enabled": True},
         ],
-        "created_at": "2026-12-17T05:30:00+00:00",
+        "created_at": "2026-12-19T06:00:00+00:00",
     },
     {
-        "id": "gold-prio-8",
+        "id": "btc-prio-8",
         "priority": 8,
-        "name": "اولویت ۸ · نزولی ۸۹.۵٪ خلأ آب و آتش با خاک اولیه ۹",
-        "description": "ELE-P-3 = 0 WATER + ELE-FINAL-1 = 0 FIRE + ELE-PRIM-4 = 9 EARTH (89.47% DOWN · N=19)",
+        "name": "اولویت ۸ بیت‌کوین · نزولی ۸۸.۲٪ خاک ۱۰ و هم‌عنصر ۳ با عنصر دوم آب",
+        "description": "Earth_Count = 10 + Same_Count = 3 + Dom_Elem_2 = Water (88.24% DOWN · 15/17)",
         "enabled": True,
         "expected_dir": "DOWN",
         "filters": [
-            {"col_key": "ELE-P-3", "mode": "categorical", "values": ["0 WATER"], "negate": False, "enabled": True},
-            {"col_key": "ELE-FINAL-1", "mode": "categorical", "values": ["0 FIRE"], "negate": False, "enabled": True},
-            {"col_key": "ELE-PRIM-4", "mode": "categorical", "values": ["9 EARTH"], "negate": False, "enabled": True},
+            {"col_key": "Earth_Count", "mode": "categorical", "values": ["10"], "negate": False, "enabled": True},
+            {"col_key": "Same_Count", "mode": "categorical", "values": ["3"], "negate": False, "enabled": True},
+            {"col_key": "Dom_Elem_2", "mode": "categorical", "values": ["Water"], "negate": False, "enabled": True},
         ],
-        "created_at": "2026-12-17T05:30:00+00:00",
+        "created_at": "2026-12-19T06:00:00+00:00",
     },
 ]
 
@@ -243,12 +240,24 @@ class StorageManager:
                 },
             )
 
-        # Seed saved_formulas.json
+        # Seed or auto-migrate saved_formulas.json away from legacy gold-prio-* entries
         if not self.formulas_file.exists():
-            seed_formulas_path = SEEDS_DIR / "saved_formulas.json"
-            if seed_formulas_path.exists():
-                shutil.copy2(seed_formulas_path, self.formulas_file)
-            else:
+            self._write_json_atomic(self.formulas_file, DEFAULT_SAVED_FORMULAS)
+        else:
+            try:
+                with open(self.formulas_file, "r", encoding="utf-8") as ff:
+                    existing_formulas = json.load(ff)
+                if isinstance(existing_formulas, list) and any(
+                    str(item.get("id") or "").startswith("gold-prio-") for item in existing_formulas
+                ):
+                    user_custom_formulas = [
+                        item for item in existing_formulas if not str(item.get("id") or "").startswith("gold-prio-")
+                    ]
+                    merged_formulas = list(DEFAULT_SAVED_FORMULAS) + user_custom_formulas
+                    for idx_f, item_f in enumerate(merged_formulas, start=1):
+                        item_f["priority"] = idx_f
+                    self._write_json_atomic(self.formulas_file, merged_formulas)
+            except Exception:
                 self._write_json_atomic(self.formulas_file, DEFAULT_SAVED_FORMULAS)
 
         # Seed or auto-upgrade priority_chains.json (preserving 100% of discovery slots & user custom-* chains!)
@@ -256,6 +265,7 @@ class StorageManager:
             ALL_DISCOVERY_SLOT_IDS,
             DEFAULT_PRIORITY_CHAINS,
             DEFAULT_WEEKLY_PRIORITY_CHAINS,
+            LEGACY_GOLD_BUILTIN_CHAIN_IDS,
             PRIORITY_CHAINS_SCHEMA_VERSION,
         )
 
@@ -278,7 +288,8 @@ class StorageManager:
                 raw_chains = c_state.get("chains") or []
                 existing_ids = {str(c.get("id") or "") for c in raw_chains}
                 missing_disc = set(ALL_DISCOVERY_SLOT_IDS.keys()) - existing_ids
-                if cur_ver < PRIORITY_CHAINS_SCHEMA_VERSION or missing_disc:
+                has_legacy_gold = bool(existing_ids & LEGACY_GOLD_BUILTIN_CHAIN_IDS)
+                if cur_ver < PRIORITY_CHAINS_SCHEMA_VERSION or missing_disc or has_legacy_gold:
                     merged = self._normalize_and_order_chains(raw_chains)
                     prev_daily_active = str(c_state.get("active_chain_id") or "")
                     if not any(c["id"] == prev_daily_active and c.get("timeframe") == "daily" for c in merged):
@@ -542,6 +553,7 @@ class StorageManager:
             DEFAULT_PRIORITY_CHAINS,
             DEFAULT_WEEKLY_PRIORITY_CHAINS,
             DISCOVERY_SLOT_SPECS,
+            LEGACY_GOLD_BUILTIN_CHAIN_IDS,
             build_discovery_slot_title,
             build_empty_discovery_slot,
         )
@@ -554,8 +566,14 @@ class StorageManager:
         for ch in raw_chains or []:
             c_copy = copy.deepcopy(ch)
             cid = str(c_copy.get("id") or "").strip()
-            if not cid or cid in ALL_BUILTIN_CHAIN_IDS:
-                # Built-ins are always restored verbatim from DEFAULT_*_PRIORITY_CHAINS so they stay 100% locked
+            if (
+                not cid
+                or cid in ALL_BUILTIN_CHAIN_IDS
+                or cid in LEGACY_GOLD_BUILTIN_CHAIN_IDS
+                or bool(c_copy.get("locked_builtin"))
+                or c_copy.get("slot_type") == "builtin"
+            ):
+                # Built-ins are always restored verbatim from DEFAULT_*_PRIORITY_CHAINS so obsolete Gold built-ins never reload
                 continue
             if cid in ALL_DISCOVERY_SLOT_IDS:
                 tf_key, slot_num, _, badge_code = ALL_DISCOVERY_SLOT_IDS[cid]

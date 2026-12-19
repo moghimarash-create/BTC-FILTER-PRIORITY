@@ -287,7 +287,7 @@ export const api = {
     a.href = url;
     const tStr = (payload.target_date || 'export').replace(/-/g, '');
     const tfTag = payload.timeframe === 'weekly' ? 'WEEKLY_' : '';
-    a.download = `GOLD_FILTER_PRIORITY_${tfTag}${payload.profile_id.toUpperCase()}_${tStr}.xlsx`;
+    a.download = `BTC_FILTER_PRIORITY_${tfTag}${payload.profile_id.toUpperCase()}_${tStr}.xlsx`;
     document.body.appendChild(a);
     a.click();
     a.remove();

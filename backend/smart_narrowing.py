@@ -56,202 +56,221 @@ PERSIAN_WEEKLY_DAYS_LABELS: Dict[str, str] = {
     "3D": "هفته ۳ روزه (3D)",
 }
 
-PRIORITY_CHAINS_SCHEMA_VERSION = 4
+PRIORITY_CHAINS_SCHEMA_VERSION = 5
 
 DEFAULT_KALSHI_SCALING_MODE = "pct"
 DEFAULT_BTC_DAILY_STRIKE_STEP = 250.0
 DEFAULT_BTC_WEEKLY_STRIKE_STEP = 500.0
 
-# Verified Walk-Forward (`Date < Target`) Daily Priority Formulas on GOLD_TAB3_MERGED_2012_2027 (100% Day Coverage)
+LEGACY_GOLD_BUILTIN_CHAIN_IDS: set[str] = {
+    "gold-weekly-90plus",
+    "gold-day-harmony-weekly",
+    "gold-smart-optimal",
+    "gold-largest-freq-step",
+    "gold-day-bcd-astro",
+    "gold-weekly-raw-default",
+    "gold-weekly-bcd-raw",
+    "gold-weekly-largest-freq",
+}
+
+# Verified Leak-Free Walk-Forward (`Date < Target`) Daily BTC Priority Formulas on seeds/btc.parquet (5,116 settled 7D rows · 100% Day Coverage)
 DEFAULT_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
-        "id": "gold-weekly-90plus",
+        "id": "btc-daily-multi-1y",
         "timeframe": "daily",
         "locked_builtin": True,
         "is_discovery_slot": False,
         "is_empty": False,
         "slot_type": "builtin",
-        "name": "فرمول اولویت ۱ · طلایی هفتگی (DAY ← Dom_Elem_2 ← Fast5_Net ← Channel_B ← PRIM-3 ← Retro ← Air)",
-        "method_badge": "GOLD-WEEKLY-90+",
+        "name": "فرمول پایه ۱ بیت‌کوین · چندبازه ضد-Overfit یک‌ساله (Air_Score ← GEO-FIG ← BCD_Phase ← Neutral ← Moon_Pol ← ELE-P-3)",
+        "method_badge": "BTC-MULTI-1Y",
+        "order_mode": "priority",
+        "min_samples": 5,
+        "max_cap": None,
+        "steps": [
+            {"col_key": "Air_Score", "mode": "range", "tolerance": 1.5372, "enabled": True},
+            {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Neutral_Count", "mode": "range", "tolerance": 2.0, "enabled": True},
+            {"col_key": "Moon_Pol", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "ELE-P-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        ],
+    },
+    {
+        "id": "btc-daily-day-interaction",
+        "timeframe": "daily",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
+        "name": "فرمول پایه ۲ بیت‌کوین · هم‌روز ۷ روزه و ماتریس برهم‌کنش (DAY ← Same_W ← Hard_Soft ← Fast5_Yang ← PRIM-3 ← Astro_Raw)",
+        "method_badge": "BTC-DAY-90",
         "order_mode": "priority",
         "min_samples": 5,
         "max_cap": None,
         "steps": [
             {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Dom_Elem_2", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Fast5_Net", "mode": "range", "tolerance": 7.9208, "enabled": True},
-            {"col_key": "Channel_B_Score", "mode": "range", "tolerance": 6.94, "enabled": True},
-            {"col_key": "ELE-PRIM-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Retro_Count", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Air_Count", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "Same_Weight", "mode": "range", "tolerance": 2.8, "enabled": True},
+            {"col_key": "Hard_Soft_Regime", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Fast5_Yang", "mode": "range", "tolerance": 5.8232, "enabled": True},
+            {"col_key": "ELE-PRIM-3", "mode": "range", "tolerance": 2.0, "enabled": True},
+            {"col_key": "Astro_Power_Raw", "mode": "range", "tolerance": 5.052, "enabled": True},
         ],
     },
     {
-        "id": "gold-day-harmony-weekly",
+        "id": "btc-daily-day-fast5-yin",
         "timeframe": "daily",
         "locked_builtin": True,
         "is_discovery_slot": False,
         "is_empty": False,
         "slot_type": "builtin",
-        "name": "فرمول اولویت ۲ · روز و هارمونی زوایا (DAY ← Dom_Elem_2 ← Fire_Count ← Harmony ← Friend_W ← PRIM-3)",
-        "method_badge": "DAY-HARMONY",
-        "order_mode": "priority",
-        "min_samples": 4,
-        "max_cap": None,
-        "steps": [
-            {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Dom_Elem_2", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Fire_Count", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "Harmony_Ratio", "mode": "range", "tolerance": 0.0285, "enabled": True},
-            {"col_key": "Friend_Weight", "mode": "range", "tolerance": 2.24, "enabled": True},
-            {"col_key": "ELE-PRIM-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Same_Weight", "mode": "range", "tolerance": 2.64, "enabled": True},
-        ],
-    },
-    {
-        "id": "gold-smart-optimal",
-        "timeframe": "daily",
-        "locked_builtin": True,
-        "is_discovery_slot": False,
-        "is_empty": False,
-        "slot_type": "builtin",
-        "name": "فرمول اولویت ۳ · چندلایه بدون قفل روز (Dom_Elem_2 ← ELE-P-2 ← Spread_C_B ← Channel_B ← Opposite)",
-        "method_badge": "SMART-MULTI",
+        "name": "فرمول پایه ۳ بیت‌کوین · اصابت بالای TP1 و سیارات سریع (DAY ← Fast5_Yin ← FINAL-4 ← Neutral_W ← Hard_Pct ← Same_Cnt)",
+        "method_badge": "BTC-FAST5-TP1",
         "order_mode": "priority",
         "min_samples": 5,
         "max_cap": None,
         "steps": [
-            {"col_key": "Dom_Elem_2", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-P-2", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Spread_C_vs_B", "mode": "range", "tolerance": 14.56, "enabled": True},
-            {"col_key": "Channel_B_Score", "mode": "range", "tolerance": 12.145, "enabled": True},
-            {"col_key": "Opposite_Count", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Channel_C_Score", "mode": "range", "tolerance": 7.08, "enabled": True},
-            {"col_key": "Soft_Aspect_Count", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Fast5_Yin", "mode": "range", "tolerance": 2.0704, "enabled": True},
+            {"col_key": "ELE-FINAL-4", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "Neutral_Weight", "mode": "range", "tolerance": 5.6, "enabled": True},
+            {"col_key": "Hard_Aspect_Pct", "mode": "range", "tolerance": 2.6324, "enabled": True},
+            {"col_key": "Same_Count", "mode": "exact", "tolerance": 0.0, "enabled": True},
         ],
     },
     {
-        "id": "gold-largest-freq-step",
+        "id": "btc-daily-day-geomancy",
         "timeframe": "daily",
         "locked_builtin": True,
         "is_discovery_slot": False,
         "is_empty": False,
         "slot_type": "builtin",
-        "name": "فرمول اولویت ۴ · گام‌به‌گام بیشترین تکرار همزادها (DAY ← PRIM/FINAL/ELE-P/GEO پنجره ۵ تا ۸)",
-        "method_badge": "AUTO-STEP-5-8",
+        "name": "فرمول پایه ۴ بیت‌کوین · شکل رمل و هارمونی قطبیت (DAY ← GEO-FIG ← Harmony ← Net_Polarity ← PRIM-3 ← Fire_Score)",
+        "method_badge": "BTC-DAY-GEO",
+        "order_mode": "priority",
+        "min_samples": 5,
+        "max_cap": None,
+        "steps": [
+            {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Harmony_Ratio", "mode": "range", "tolerance": 0.0276, "enabled": True},
+            {"col_key": "Net_Polarity", "mode": "range", "tolerance": 5.3992, "enabled": True},
+            {"col_key": "ELE-PRIM-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Fire_Score", "mode": "range", "tolerance": 10.0016, "enabled": True},
+        ],
+    },
+    {
+        "id": "btc-daily-largest-freq",
+        "timeframe": "daily",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
+        "name": "فرمول پایه ۵ بیت‌کوین · گام‌به‌گام بیشترین تکرار همزادها (DAY/Same_W/Hard_Soft/Fast5/Air/GEO/BCD پنجره ۵ تا ۸)",
+        "method_badge": "BTC-STEP-5-8",
         "order_mode": "largest_freq",
         "min_samples": 5,
         "max_cap": 8,
         "steps": [
             {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Same_Weight", "mode": "range", "tolerance": 2.8, "enabled": True},
+            {"col_key": "Hard_Soft_Regime", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Fast5_Yang", "mode": "range", "tolerance": 5.8232, "enabled": True},
+            {"col_key": "Air_Score", "mode": "range", "tolerance": 1.5372, "enabled": True},
             {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-PRIM-1", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-PRIM-2", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-PRIM-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-PRIM-4", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-FINAL-1", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-FINAL-2", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-FINAL-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-FINAL-4", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-P-1", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-P-2", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-P-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-P-4", "mode": "exact", "tolerance": 0.0, "enabled": True},
-        ],
-    },
-    {
-        "id": "gold-day-bcd-astro",
-        "timeframe": "daily",
-        "locked_builtin": True,
-        "is_discovery_slot": False,
-        "is_empty": False,
-        "slot_type": "builtin",
-        "name": "فرمول اولویت ۵ · فاز BCD و قدرت نجومی (DAY ← BCD_Phase ← Polarity_Lock ← Spread ← Astro_Power)",
-        "method_badge": "BCD-ASTRO",
-        "order_mode": "priority",
-        "min_samples": 5,
-        "max_cap": None,
-        "steps": [
-            {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
             {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Spread_C_vs_B", "mode": "range", "tolerance": 14.56, "enabled": True},
-            {"col_key": "Harmony_Ratio", "mode": "range", "tolerance": 0.08, "enabled": True},
-            {"col_key": "Astro_Power_Pct", "mode": "range", "tolerance": 8.0, "enabled": True},
+            {"col_key": "Moon_Pol", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Neutral_Count", "mode": "range", "tolerance": 2.0, "enabled": True},
         ],
     },
 ]
 
-# Verified Leak-Free Walk-Forward (`Week_End_Date < Target`) Weekly Priority Formulas on 790 Raw-Sum WEEKLY Rows (Zero DAY step)
+# Verified Leak-Free Walk-Forward (`Week_End_Date < Target`) Weekly BTC Priority Formulas on 773 Raw-Sum WEEKLY Rows (731 settled · Zero DAY step)
 DEFAULT_WEEKLY_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
-        "id": "gold-weekly-raw-default",
+        "id": "btc-weekly-outer5-tp1",
         "timeframe": "weekly",
         "locked_builtin": True,
         "is_discovery_slot": False,
         "is_empty": False,
         "slot_type": "builtin",
-        "name": "فرمول هفتگی ۱ · پیش‌فرض جمع خام (Channel_D ← Fast5_Net ← ELE-P-3 ← Fast_Outer_Sync ← Opposite_W ← Fire_Cnt)",
-        "method_badge": "GOLD-WEEKLY-RAW-DEFAULT",
+        "name": "فرمول هفتگی ۱ بیت‌کوین · پیش‌فرض جمع خام چندبازه (Outer5_Net ← ELE-P-3 ← Neutral_Cnt ← Same_W ← Fire_Cnt ← Hard_Cnt)",
+        "method_badge": "BTC-WEEKLY-OUTER5",
         "order_mode": "priority",
         "min_samples": 4,
         "max_cap": None,
         "steps": [
-            {"col_key": "Channel_D_Score", "mode": "range", "tolerance": 14.625, "enabled": True},
-            {"col_key": "Fast5_Net", "mode": "range", "tolerance": 18.984, "enabled": True},
-            {"col_key": "ELE-P-3", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "Fast_Outer_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Opposite_Weight", "mode": "range", "tolerance": 11.55, "enabled": True},
-            {"col_key": "Fire_Count", "mode": "range", "tolerance": 6.7, "enabled": True},
+            {"col_key": "Outer5_Net", "mode": "range", "tolerance": 25.716, "enabled": True},
+            {"col_key": "ELE-P-3", "mode": "range", "tolerance": 2.0, "enabled": True},
+            {"col_key": "Neutral_Count", "mode": "range", "tolerance": 9.94, "enabled": True},
+            {"col_key": "Same_Weight", "mode": "range", "tolerance": 48.58, "enabled": True},
+            {"col_key": "Fire_Count", "mode": "range", "tolerance": 6.88, "enabled": True},
+            {"col_key": "Hard_Aspect_Count", "mode": "range", "tolerance": 3.08, "enabled": True},
         ],
     },
     {
-        "id": "gold-weekly-bcd-raw",
+        "id": "btc-weekly-fire-channel-d",
         "timeframe": "weekly",
         "locked_builtin": True,
         "is_discovery_slot": False,
         "is_empty": False,
         "slot_type": "builtin",
-        "name": "فرمول هفتگی ۲ · فاز BCD و هم‌فازی حاکم (BCD_Phase ← PRIM-1 ← Ruler_Sync ← Water_Cnt ← Same_Pct ← Fire_Cnt)",
-        "method_badge": "WEEKLY-BCD-RAW",
+        "name": "فرمول هفتگی ۲ بیت‌کوین · عناصر آتش/هوا و کانال D (Fire_Score ← Air_Score ← Channel_D_Sign ← Net_Pol ← Neutral_W ← Opp_W)",
+        "method_badge": "BTC-WEEKLY-FIRE-D",
+        "order_mode": "priority",
+        "min_samples": 4,
+        "max_cap": None,
+        "steps": [
+            {"col_key": "Fire_Score", "mode": "range", "tolerance": 16.0184, "enabled": True},
+            {"col_key": "Air_Score", "mode": "range", "tolerance": 22.0052, "enabled": True},
+            {"col_key": "Channel_D_Sign", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Net_Polarity", "mode": "range", "tolerance": 25.7056, "enabled": True},
+            {"col_key": "Neutral_Weight", "mode": "range", "tolerance": 48.16, "enabled": True},
+            {"col_key": "Opposite_Weight", "mode": "range", "tolerance": 22.4, "enabled": True},
+        ],
+    },
+    {
+        "id": "btc-weekly-channel-b-2y",
+        "timeframe": "weekly",
+        "locked_builtin": True,
+        "is_discovery_slot": False,
+        "is_empty": False,
+        "slot_type": "builtin",
+        "name": "فرمول هفتگی ۳ بیت‌کوین · پایداری ۲ ساله ۱۰۴ هفته‌ای (Outer5_Net ← Channel_B_Sign ← Same_W ← Soft_Cnt ← ELE-P-3 ← FINAL-2)",
+        "method_badge": "BTC-WEEKLY-2Y-CORE",
         "order_mode": "priority",
         "min_samples": 5,
         "max_cap": None,
         "steps": [
-            {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-PRIM-1", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "Ruler_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Water_Count", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "Same_Pct", "mode": "range", "tolerance": 5.3916, "enabled": True},
-            {"col_key": "Fire_Count", "mode": "range", "tolerance": 4.02, "enabled": True},
+            {"col_key": "Outer5_Net", "mode": "range", "tolerance": 12.858, "enabled": True},
+            {"col_key": "Channel_B_Sign", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Same_Weight", "mode": "range", "tolerance": 48.58, "enabled": True},
+            {"col_key": "Soft_Aspect_Count", "mode": "range", "tolerance": 6.08, "enabled": True},
+            {"col_key": "ELE-P-3", "mode": "range", "tolerance": 2.0, "enabled": True},
+            {"col_key": "ELE-FINAL-2", "mode": "range", "tolerance": 2.0, "enabled": True},
         ],
     },
     {
-        "id": "gold-weekly-largest-freq",
+        "id": "btc-weekly-largest-freq",
         "timeframe": "weekly",
         "locked_builtin": True,
         "is_discovery_slot": False,
         "is_empty": False,
         "slot_type": "builtin",
-        "name": "فرمول هفتگی ۳ · گام‌به‌گام بیشترین تکرار همزادهای هفتگی (GEO/BCD/Dom_Elem/PRIM پنجره ۵ تا ۸)",
-        "method_badge": "WEEKLY-STEP-5-8",
+        "name": "فرمول هفتگی ۴ بیت‌کوین · گام‌به‌گام بیشترین تکرار همزادهای هفتگی (Outer5/Fire/Channel_B_D/Same_W پنجره ۵ تا ۸)",
+        "method_badge": "BTC-WEEKLY-STEP-5-8",
         "order_mode": "largest_freq",
         "min_samples": 5,
         "max_cap": 8,
         "steps": [
-            {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Dom_Elem_1", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Dom_Elem_2", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Outer5_Net", "mode": "range", "tolerance": 25.716, "enabled": True},
+            {"col_key": "Fire_Score", "mode": "range", "tolerance": 16.0184, "enabled": True},
+            {"col_key": "Channel_B_Sign", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Channel_D_Sign", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Same_Weight", "mode": "range", "tolerance": 48.58, "enabled": True},
+            {"col_key": "Neutral_Count", "mode": "range", "tolerance": 9.94, "enabled": True},
+            {"col_key": "ELE-P-3", "mode": "range", "tolerance": 2.0, "enabled": True},
             {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "ELE-PRIM-1", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-PRIM-2", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-PRIM-3", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-PRIM-4", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-FINAL-1", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-FINAL-2", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-FINAL-3", "mode": "range", "tolerance": 1.0, "enabled": True},
-            {"col_key": "ELE-FINAL-4", "mode": "range", "tolerance": 1.0, "enabled": True},
         ],
     },
 ]
@@ -781,7 +800,7 @@ class SmartNarrowingEngine:
         t_pos = idx_ds.date_to_pos[t_date]
         strict_pool = idx_ds.walk_forward_pool_mask(t_date, include_today=False)
 
-        base_id = "gold-weekly-raw-default" if tf == "weekly" else "gold-weekly-90plus"
+        base_id = DEFAULT_WEEKLY_PRIORITY_CHAINS[0]["id"] if tf == "weekly" else DEFAULT_PRIORITY_CHAINS[0]["id"]
         disc1_id = "weekly_discovery_1" if tf == "weekly" else "daily_discovery_1"
         disc2_id = "weekly_discovery_2" if tf == "weekly" else "daily_discovery_2"
 
@@ -1755,7 +1774,7 @@ class SmartNarrowingEngine:
         min_samples: int = 5,
         max_cap: Optional[int] = None,
         include_today: bool = False,
-        method_badge: str = "GOLD-WEEKLY-90+",
+        method_badge: str = "BTC-MULTI-1Y",
         order_mode: str = "priority",
         custom_base_price: Optional[float] = None,
         scaling_mode: str = DEFAULT_KALSHI_SCALING_MODE,
@@ -2774,20 +2793,15 @@ class SmartNarrowingEngine:
         else:
             win_keys = ("1m", "3m", "6m", "1y")
             win_labels = (
-                "برد ۱ ماه (~۲۲ روز)",
-                "برد ۳ ماه (~۶۵ روز)",
-                "برد ۶ ماه (~۱۳۰ روز)",
-                "برد ۱ سال (~۲۶۰ روز)",
+                "برد ۱ ماه (۳۰ روز)",
+                "برد ۳ ماه (۹۱ روز)",
+                "برد ۶ ماه (۱۸۲ روز)",
+                "برد ۱ سال (۳۶۵ روز)",
             )
-            last_dt = datetime.date.fromisoformat(idx_ds.settled_dates[-1])
-            d_1m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=31)).isoformat())
-            d_3m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=92)).isoformat())
-            d_6m, _ = _iso_week_monday((last_dt - datetime.timedelta(days=183)).isoformat())
-            d_1y, _ = _iso_week_monday((last_dt - datetime.timedelta(days=365)).isoformat())
-            start_w1 = max(1, bisect.bisect_left(idx_ds.settled_dates, d_1m))
-            start_w2 = max(1, bisect.bisect_left(idx_ds.settled_dates, d_3m))
-            start_w3 = max(1, bisect.bisect_left(idx_ds.settled_dates, d_6m))
-            start_w4 = max(1, bisect.bisect_left(idx_ds.settled_dates, d_1y))
+            start_w1 = max(1, idx_ds.num_settled - 30)
+            start_w2 = max(1, idx_ds.num_settled - 91)
+            start_w3 = max(1, idx_ds.num_settled - 182)
+            start_w4 = max(1, idx_ds.num_settled - 365)
 
         eval_s_bits = list(range(start_w4, idx_ds.num_settled))
         n_eval = len(eval_s_bits)
@@ -2959,13 +2973,16 @@ class SmartNarrowingEngine:
                     blend = a1 * 0.26 + a2 * 0.34 + a3 * 0.26 + a4 * 0.14 + wk_bonus * 0.35 + conf_bonus
             else:
                 if target_window == "1m":
-                    blend = a1 * 0.72 + a2 * 0.18 + a3 * 0.10 + wk_bonus
+                    blend = a1 * 0.70 + a2 * 0.18 + a3 * 0.12 + wk_bonus
                 elif target_window == "3m":
-                    blend = a2 * 0.58 + a1 * 0.22 + a3 * 0.12 + a4 * 0.08 + wk_bonus * 0.5
+                    blend = a2 * 0.56 + a1 * 0.20 + a3 * 0.14 + a4 * 0.10 + wk_bonus * 0.5
+                elif target_window == "6m":
+                    blend = a3 * 0.56 + a2 * 0.22 + a4 * 0.14 + a1 * 0.08 + conf_bonus
                 elif target_window == "1y":
                     blend = a4 * 0.55 + a3 * 0.25 + a2 * 0.12 + a1 * 0.08 + conf_bonus
                 else:
-                    blend = a1 * 0.46 + a2 * 0.28 + a3 * 0.16 + a4 * 0.10 + wk_bonus + conf_bonus
+                    # Anti-overfit 4-window 7D BTC composite across 30D / 91D / 182D / 365D
+                    blend = a1 * 0.28 + a2 * 0.30 + a3 * 0.24 + a4 * 0.18 + wk_bonus * 0.45 + conf_bonus
 
             return blend, a1, a2, a3, a4, pnl_w3, avg_conf, new_pools, new_skipped
 
@@ -3298,16 +3315,18 @@ class SmartNarrowingEngine:
                     prim = round(r1, 4)
                 elif target_window == "3m":
                     prim = round(r2, 4)
+                elif target_window == "6m":
+                    prim = round(r3, 4)
                 elif target_window == "1y":
                     prim = round(r4, 4)
                 else:
-                    prim = round(r1 * 0.50 + r2 * 0.30 + r3 * 0.12 + r4 * 0.08, 4)
+                    prim = round(r1 * 0.28 + r2 * 0.30 + r3 * 0.24 + r4 * 0.18, 4)
                 return (
                     -prim,
-                    -round(r1, 4),
                     -round(r2, 4),
                     -round(r3, 4),
                     -round(r4, 4),
+                    -round(r1, 4),
                     -round(c_item["tp1_hit_pct"], 4),
                     -round(c_item["w4_pnl_usd"], 2),
                     -round(c_item["avg_confidence_pct"], 4),

@@ -846,7 +846,7 @@ def test_kalshi_v2_yes_no_order_schema_conversion() -> None:
     assert buy_yes["count"] == "12"
     assert buy_yes["time_in_force"] == "good_till_canceled"
     assert buy_yes["self_trade_prevention_type"] == "taker_at_cross"
-    assert buy_yes["client_order_id"].startswith("gfp-")
+    assert buy_yes["client_order_id"].startswith("bfp-")
 
     buy_no = build_v2_event_order_payload(
         ticker="KXGOLDW-26DEC1817-T3674.99",
@@ -1463,8 +1463,8 @@ def test_daily_vs_weekly_priority_chains_isolation_and_weekly_optimizer(client: 
     daily_before = client.get("/api/priority-chains", params={"timeframe": "daily"}).json()
     weekly_before = client.get("/api/priority-chains", params={"timeframe": "weekly"}).json()
 
-    assert daily_before["active_chain_id"] == "gold-weekly-90plus"
-    assert weekly_before["active_chain_id"] == "gold-weekly-raw-default"
+    assert daily_before["active_chain_id"] == "btc-daily-multi-1y"
+    assert weekly_before["active_chain_id"] == "btc-weekly-outer5-tp1"
     assert all(c.get("timeframe", "daily") == "daily" for c in daily_before["chains"])
     assert all(c.get("timeframe") == "weekly" for c in weekly_before["chains"])
     # Default weekly chains must not rely on constant DAY='WEEKLY'
@@ -1489,7 +1489,7 @@ def test_daily_vs_weekly_priority_chains_isolation_and_weekly_optimizer(client: 
     assert saved_w["active_chain_id"].startswith("custom-w-")
 
     daily_after = client.get("/api/priority-chains", params={"timeframe": "daily"}).json()
-    assert daily_after["active_chain_id"] == "gold-weekly-90plus"
+    assert daily_after["active_chain_id"] == "btc-daily-multi-1y"
 
     # Run Tab 4 Priority Optimizer in weekly mode
     opt_res = client.post(
@@ -1874,7 +1874,7 @@ def test_discovery_slots_1_and_2_independent_persistence_and_clear(tmp_path: Pat
         assert persisted_weekly["weekly_discovery_1"]["steps"] == steps_w1
         assert persisted_weekly["weekly_discovery_2"]["steps"] == steps_w2
         assert persisted_daily["daily_discovery_1"]["steps"] == steps_d1
-        assert persisted_weekly["gold-weekly-raw-default"]["steps"] == w_map["gold-weekly-raw-default"]["steps"]
+        assert persisted_weekly["btc-weekly-outer5-tp1"]["steps"] == w_map["btc-weekly-outer5-tp1"]["steps"]
 
         # Clear weekly_discovery_1 -> slot remains in list as empty placeholder while weekly_discovery_2 stays intact
         clr = c.post(
@@ -2401,3 +2401,231 @@ def test_phase4_kxbtcd_1700_et_filter_hourly_rejection_and_weekly_fallback(
 
 
 
+
+def test_phase5_btc_locked_builtins_7d_optimizer_windows_and_rebranding(tmp_path: Path) -> None:
+    """
+    Phase 5 comprehensive verification:
+    1. 7-day BTC daily optimizer windows (`30 / 91 / 182 / 365` days) & leak-free predictor-only steps.
+    2. All 5 daily & 4 weekly BTC locked built-ins achieve 100% coverage (`0` dropped days/weeks)
+       across trailing 1Y settled + all PENDING rows (`292` daily / `42` weekly) and preserve discovery slots 1 & 2.
+    3. Legacy `gold-*` priority chains & `gold-prio-*` saved formulas migrate cleanly to `btc-*` v5 without losing user custom/discovery entries.
+    4. Backend API, `.xlsx` export, and compiled `frontend/dist` bundle are 100% rebranded to `BTC-FILTER-PRIORITY`
+       with `btc_filter_priority_*` localStorage isolation and zero leftover Gold strings.
+    """
+    import json
+    from backend.schema import resolve_column
+    from backend.smart_narrowing import LEGACY_GOLD_BUILTIN_CHAIN_IDS, PRIORITY_CHAINS_SCHEMA_VERSION
+
+    FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+
+    mig_dir = tmp_path / "phase5_migration"
+    mig_dir.mkdir(parents=True, exist_ok=True)
+    (mig_dir / "priority_chains.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 4,
+                "active_chain_id": "gold-weekly-90plus",
+                "weekly_active_chain_id": "gold-weekly-raw-default",
+                "chains": [
+                    {
+                        "id": "gold-weekly-90plus",
+                        "timeframe": "daily",
+                        "name": "Old Gold Chain",
+                        "locked_builtin": True,
+                        "min_samples": 5,
+                        "steps": [{"col_key": "DAY", "mode": "exact", "enabled": True}],
+                    },
+                    {
+                        "id": "daily_discovery_1",
+                        "timeframe": "daily",
+                        "name": "🧪 فرمول کشف ۱: DAY → GEO-FIG",
+                        "method_badge": "DAILY-DISC-1",
+                        "is_discovery_slot": True,
+                        "discovery_slot": 1,
+                        "is_empty": False,
+                        "min_samples": 5,
+                        "steps": [
+                            {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                            {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                        ],
+                    },
+                    {
+                        "id": "custom-user-keep",
+                        "timeframe": "daily",
+                        "name": "فرمول شخصی کاربر",
+                        "method_badge": "USER-PRIO",
+                        "min_samples": 5,
+                        "steps": [{"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True}],
+                    },
+                    {
+                        "id": "gold-weekly-raw-default",
+                        "timeframe": "weekly",
+                        "name": "Old Gold Weekly Chain",
+                        "locked_builtin": True,
+                        "min_samples": 4,
+                        "steps": [{"col_key": "BCD_Phase", "mode": "exact", "enabled": True}],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (mig_dir / "saved_formulas.json").write_text(
+        json.dumps(
+            [
+                {"id": "gold-prio-1", "name": "Old Gold Formula", "filters": []},
+                {"id": "user-custom-f1", "name": "User Saved Formula", "filters": [{"col_key": "GEO-FIG", "mode": "include", "values": ["0100"], "enabled": True}]},
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    app = create_app(data_dir=mig_dir)
+    with TestClient(app) as c:
+        # 1. Health & service branding
+        hlth = c.get("/api/health").json()
+        assert hlth["ok"] is True
+        assert hlth["service"] == "BTC-FILTER-PRIORITY"
+        assert hlth["active_profile_id"] == "btc"
+
+        # 2. Verify migration stripped all legacy Gold built-ins & upgraded active IDs while preserving discovery_1 and custom-user-keep
+        d_state = c.get("/api/priority-chains", params={"timeframe": "daily"}).json()
+        w_state = c.get("/api/priority-chains", params={"timeframe": "weekly"}).json()
+        assert d_state["active_chain_id"] == "btc-daily-multi-1y"
+        assert w_state["active_chain_id"] == "btc-weekly-outer5-tp1"
+
+        d_ids = [ch["id"] for ch in d_state["chains"]]
+        w_ids = [ch["id"] for ch in w_state["chains"]]
+        assert not (set(d_ids) & LEGACY_GOLD_BUILTIN_CHAIN_IDS)
+        assert not (set(w_ids) & LEGACY_GOLD_BUILTIN_CHAIN_IDS)
+
+        expected_daily_builtins = [
+            "btc-daily-multi-1y",
+            "btc-daily-day-interaction",
+            "btc-daily-day-fast5-yin",
+            "btc-daily-day-geomancy",
+            "btc-daily-largest-freq",
+        ]
+        expected_weekly_builtins = [
+            "btc-weekly-outer5-tp1",
+            "btc-weekly-fire-channel-d",
+            "btc-weekly-channel-b-2y",
+            "btc-weekly-largest-freq",
+        ]
+        for bid in expected_daily_builtins:
+            assert bid in d_ids
+        for bid in expected_weekly_builtins:
+            assert bid in w_ids
+        assert "daily_discovery_1" in d_ids and "daily_discovery_2" in d_ids
+        assert "weekly_discovery_1" in w_ids and "weekly_discovery_2" in w_ids
+        assert "custom-user-keep" in d_ids
+        d_by_id = {ch["id"]: ch for ch in d_state["chains"]}
+        assert d_by_id["daily_discovery_1"]["is_empty"] is False
+
+        persisted_raw = json.loads((mig_dir / "priority_chains.json").read_text(encoding="utf-8"))
+        assert persisted_raw["schema_version"] == PRIORITY_CHAINS_SCHEMA_VERSION == 5
+
+        formulas_res = c.get("/api/formulas").json()
+        f_ids = [f["id"] for f in formulas_res["formulas"]]
+        assert not any(fid.startswith("gold-prio-") for fid in f_ids)
+        assert "btc-prio-1" in f_ids and "btc-prio-8" in f_ids and "user-custom-f1" in f_ids
+
+        # 3. Verify 100% Day & Week Coverage (0 dropped) across all 5 daily & 4 weekly locked BTC built-ins
+        w_by_id = {ch["id"]: ch for ch in w_state["chains"]}
+        for bid in expected_daily_builtins:
+            ch = d_by_id[bid]
+            assert ch["locked_builtin"] is True
+            for st in ch["steps"]:
+                assert not resolve_column(st["col_key"]).is_outcome
+            sch = c.post(
+                "/api/weekly/schedule",
+                json={
+                    "timeframe": "daily",
+                    "window": "1y",
+                    "include_pending_52": True,
+                    "min_samples": ch["min_samples"],
+                    "max_cap": ch.get("max_cap"),
+                    "order_mode": ch.get("order_mode", "priority"),
+                    "steps": ch["steps"],
+                },
+            ).json()
+            assert sch["ok"] is True
+            assert sch["summary"]["coverage_pct"] == 100.0
+            assert sch["summary"]["dropped_days"] == 0
+            assert sch["summary"]["pending_days"] == 292
+            assert sch["summary"]["pending_up"] + sch["summary"]["pending_down"] == 292
+
+        for bid in expected_weekly_builtins:
+            ch = w_by_id[bid]
+            assert ch["locked_builtin"] is True
+            for st in ch["steps"]:
+                spec = resolve_column(st["col_key"])
+                assert not spec.is_outcome
+                assert spec.col_key != "DAY"
+            sch_w = c.post(
+                "/api/weekly/schedule",
+                json={
+                    "timeframe": "weekly",
+                    "window": "1y",
+                    "include_pending_52": True,
+                    "min_samples": ch["min_samples"],
+                    "max_cap": ch.get("max_cap"),
+                    "order_mode": ch.get("order_mode", "priority"),
+                    "steps": ch["steps"],
+                },
+            ).json()
+            assert sch_w["ok"] is True
+            assert sch_w["summary"]["coverage_pct"] == 100.0
+            assert sch_w["summary"]["dropped_days"] == 0
+            assert sch_w["summary"]["settled_days"] == 52
+            assert sch_w["summary"]["pending_days"] == 42
+            assert sch_w["summary"]["pending_up"] + sch_w["summary"]["pending_down"] == 42
+
+        # 4. Daily 7-day optimizer exact 30 / 91 / 182 / 365 windows
+        opt_d = c.post(
+            "/api/optimizer/optimize",
+            json={
+                "timeframe": "daily",
+                "min_samples": 5,
+                "max_steps": 4,
+                "target_window": "composite",
+                "require_day_first": True,
+            },
+        )
+        assert opt_d.status_code == 200
+        assert b"NaN" not in opt_d.content
+        top_d = opt_d.json()["chains"][0]
+        assert (top_d["w1_days"], top_d["w2_days"], top_d["w3_days"], top_d["w4_days"]) == (30, 91, 182, 365)
+        for st in top_d["steps"]:
+            assert not resolve_column(st["col_key"]).is_outcome
+
+        # 5. XLSX export filename & Sheet 1 title rebranding
+        exp = c.post("/api/export/xlsx", json={"target_date": "2026-12-13", "daily_only": True})
+        assert exp.status_code == 200
+        assert 'filename="BTC_FILTER_PRIORITY_BTC_20261213.xlsx"' in exp.headers.get("content-disposition", "")
+        wb_x = openpyxl.load_workbook(io.BytesIO(exp.content), data_only=True)
+        assert str(wb_x["Summary_And_Funnel"]["A1"].value).startswith("BTC-FILTER-PRIORITY")
+
+        # 6. Compiled frontend/dist bundle rebranding & localStorage isolation check
+        assert FRONTEND_DIST.exists()
+        idx_html = (FRONTEND_DIST / "index.html").read_text(encoding="utf-8")
+        assert "BTC-FILTER-PRIORITY" in idx_html
+        assert "GOLD-FILTER-PRIORITY" not in idx_html
+
+        js_files = list((FRONTEND_DIST / "assets").glob("*.js"))
+        assert len(js_files) >= 1
+        bundle_js = "\n".join(p.read_text(encoding="utf-8") for p in js_files)
+        assert "BTC-FILTER-PRIORITY" in bundle_js
+        assert "btc_filter_priority_collapsible_v1_" in bundle_js
+        assert "btc_filter_priority_active_tab" in bundle_js
+        for forbidden in (
+            "GOLD-FILTER-PRIORITY",
+            "GOLD_FILTER_PRIORITY",
+            "KXGOLDD",
+            "KXGOLDW",
+            "gfp_collapsible_v1_",
+            "XAUUSD",
+        ):
+            assert forbidden not in bundle_js, f"Forbidden legacy Gold token found in compiled JS: {forbidden}"

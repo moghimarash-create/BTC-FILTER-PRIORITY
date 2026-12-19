@@ -34,7 +34,25 @@ interface WorkingChainDraft {
 
 export const App: React.FC = () => {
   const [timeframe, setTimeframe] = useState<TimeframeMode>('daily');
-  const [activeTab, setActiveTab] = useState<ActiveTab>('manual');
+  const [activeTab, setActiveTabState] = useState<ActiveTab>(() => {
+    try {
+      const saved = window.localStorage.getItem('btc_filter_priority_active_tab');
+      if (saved === 'manual' || saved === 'auto' || saved === 'weekly' || saved === 'optimizer') {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'manual';
+  });
+  const setActiveTab = useCallback((nextTab: ActiveTab) => {
+    setActiveTabState(nextTab);
+    try {
+      window.localStorage.setItem('btc_filter_priority_active_tab', nextTab);
+    } catch {
+      // ignore
+    }
+  }, []);
   const [allColumns, setAllColumns] = useState<ColumnSchemaItem[]>([]);
 
   const [profiles, setProfiles] = useState<DatasetProfile[]>([]);
@@ -82,11 +100,11 @@ export const App: React.FC = () => {
     weekly: {},
   });
   const [activeChainIdByTf, setActiveChainIdByTf] = useState<Record<TimeframeMode, string>>({
-    daily: 'gold-weekly-90plus',
-    weekly: 'gold-weekly-raw-default',
+    daily: 'btc-daily-multi-1y',
+    weekly: 'btc-weekly-outer5-tp1',
   });
   const [chains, setChains] = useState<PriorityChain[]>([]);
-  const [activeChainId, setActiveChainId] = useState<string>('gold-weekly-90plus');
+  const [activeChainId, setActiveChainId] = useState<string>('btc-daily-multi-1y');
   const [workingDraft, setWorkingDraft] = useState<WorkingChainDraft | null>(null);
   const [minSamples, setMinSamples] = useState<number>(5);
   const [autoData, setAutoData] = useState<AutoRunResponse | null>(null);
@@ -202,7 +220,7 @@ export const App: React.FC = () => {
       if (profRes.active_audit) {
         setAudit(profRes.active_audit);
         setTargetDate(
-          profRes.active_audit.last_settled_date || profRes.active_audit.max_date || '2026-12-16'
+          profRes.active_audit.last_settled_date || profRes.active_audit.max_date || '2026-12-13'
         );
       }
       setChainsByTf({

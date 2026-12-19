@@ -260,13 +260,13 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
         ['2y', '۲ سال اخیر (~۱۰۴ هفته)'],
       ]
     : [
-        ['1m', '۱ ماه اخیر (~۲۲ روز)'],
-        ['3m', '۳ ماه اخیر (~۶۵ روز)'],
-        ['6m', '۶ ماه اخیر (~۱۳۰ روز)'],
-        ['1y', '۱ سال اخیر (~۲۶۰ روز)'],
+        ['1m', '۱ ماه اخیر (~۳۰ روز)'],
+        ['3m', '۳ ماه اخیر (~۹۱ روز)'],
+        ['6m', '۶ ماه اخیر (~۱۸۲ روز)'],
+        ['1y', '۱ سال اخیر (~۳۶۵ روز)'],
       ];
 
-  const pendingCount = summary?.pending_days ?? (isWeekly ? 11 : 52);
+  const pendingCount = summary?.pending_days ?? (isWeekly ? 42 : 292);
 
   const kpiCollapsedPills = summary ? (
     <>
@@ -278,13 +278,17 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
       </span>
       <span
         dir="ltr"
-        className={`rounded border px-2 py-0.5 font-mono font-bold ${
+        className={`rounded border px-2 py-0.5 font-mono font-bold tabular-nums ${
           summary.total_pnl_usd >= 0
             ? 'bg-teal-50 border-teal-300 text-teal-900'
             : 'bg-rose-50 border-rose-300 text-rose-800'
         }`}
       >
-        {summary.total_pnl_usd >= 0 ? '+' : ''}${summary.total_pnl_usd.toFixed(1)}
+        {summary.total_pnl_usd >= 0 ? '+' : '-'}$
+        {Math.abs(summary.total_pnl_usd).toLocaleString('en-US', {
+          minimumFractionDigits: 1,
+          maximumFractionDigits: 1,
+        })}
       </span>
       {summary.overall_tp1_hit_pct !== undefined && (
         <span className="rounded bg-sky-50 border border-sky-200 text-sky-900 px-2 py-0.5 font-mono font-bold ltr-num">
@@ -494,7 +498,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
               <div className="text-[11px] font-bold text-teal-950">
                 {isWeekly
                   ? `برآیند دلاری و ${pendingCount} هفته پیش‌رو`
-                  : 'برآیند دلاری و ۵۲ روز پیش‌رو'}
+                  : `برآیند دلاری و ${pendingCount} روز پیش‌رو`}
               </div>
               <div className="text-[10px] text-teal-900/85 font-mono mt-0.5" dir="ltr">
                 {pendingCount} PENDING: {summary?.pending_up ?? 0}U / {summary?.pending_down ?? 0}D · 0 Dropped
@@ -512,8 +516,11 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                 (summary?.total_pnl_usd ?? 0) >= 0 ? 'text-teal-800' : 'text-rose-700'
               }`}
             >
-              {(summary?.total_pnl_usd ?? 0) >= 0 ? '+' : ''}$
-              {(summary?.total_pnl_usd ?? 0).toFixed(1)}
+              {(summary?.total_pnl_usd ?? 0) >= 0 ? '+' : '-'}$
+              {Math.abs(summary?.total_pnl_usd ?? 0).toLocaleString('en-US', {
+                minimumFractionDigits: 1,
+                maximumFractionDigits: 1,
+              })}
             </div>
           </div>
         </div>
@@ -672,7 +679,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                 type="button"
                 onClick={() => onSaveChain({ reset_defaults: true })}
                 className="h-7 px-2 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-slate-600 text-[11px] flex items-center gap-1"
-                title="بازنشانی اسلات‌ها و برگشت به فرمول پایه پیش‌فرض طلا"
+                title="بازنشانی اسلات‌ها و برگشت به فرمول پایه پیش‌فرض بیت‌کوین"
               >
                 <RotateCcw className="h-3 w-3" />
               </button>

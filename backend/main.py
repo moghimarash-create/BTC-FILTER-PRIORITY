@@ -1,4 +1,4 @@
-"""FastAPI Application for GOLD-FILTER-PRIORITY (100% Database-Driven 94-Column DuckDB/Parquet Engine)."""
+"""FastAPI Application for BTC-FILTER-PRIORITY (100% Database-Driven 94-Column DuckDB/Parquet Bitcoin & KXBTCD 17:00 ET Engine)."""
 from __future__ import annotations
 
 import datetime
@@ -279,9 +279,9 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     kalshi_manager = KalshiTradingManager(data_dir=storage.data_dir)
 
     app = FastAPI(
-        title="GOLD-FILTER-PRIORITY",
+        title="BTC-FILTER-PRIORITY",
         version=__version__,
-        description="100% Database-Driven 94-Column DuckDB/Parquet Smart Narrowing & Priority Engine (Zero External Coupling)",
+        description="100% Database-Driven 94-Column DuckDB/Parquet Bitcoin (BTCUSD · KXBTCD 17:00 ET) Smart Narrowing & Priority Engine (Zero External Coupling)",
         default_response_class=SafeJSONResponse,
     )
     app.state.storage = storage
@@ -334,7 +334,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             audit = {k: v for k, v in full_audit.items() if k not in ("dates", "weekly_dates")}
         return {
             "ok": True,
-            "service": "GOLD-FILTER-PRIORITY",
+            "service": "BTC-FILTER-PRIORITY",
             "version": __version__,
             "architecture": "100% Database-Driven · Zero Coupling",
             "duckdb_version": duckdb.__version__,
@@ -684,7 +684,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         )
         t_str = (payload.target_date or "latest").replace("-", "")
         tf_tag = "_WEEKLY" if is_weekly else ""
-        filename = f"GOLD_FILTER_PRIORITY_{prof['id'].upper()}{tf_tag}_{t_str}.xlsx"
+        filename = f"BTC_FILTER_PRIORITY_{prof['id'].upper()}{tf_tag}_{t_str}.xlsx"
         return Response(
             content=xlsx_bytes,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -860,7 +860,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         min_s = payload.min_samples if payload.min_samples is not None else active_chain.get("min_samples", 5)
         max_c = payload.max_cap if payload.max_cap is not None else active_chain.get("max_cap")
         ord_m = payload.order_mode or active_chain.get("order_mode", "priority")
-        badge = payload.method_badge or active_chain.get("method_badge", "GOLD-WEEKLY-90+")
+        badge = payload.method_badge or active_chain.get("method_badge", "BTC-MULTI-1Y")
 
         res = smart_engine.run_auto_for_target(
             profile_id=prof["id"],
@@ -1255,7 +1255,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             index_html = FRONTEND_DIST / "index.html"
             if index_html.exists():
                 return FileResponse(str(index_html))
-            return SafeJSONResponse({"ok": True, "service": "GOLD-FILTER-PRIORITY API"})
+            return SafeJSONResponse({"ok": True, "service": "BTC-FILTER-PRIORITY API"})
 
     return app
 

@@ -84,7 +84,7 @@ export const AutoRunTab: React.FC<Props> = ({
           <Zap className="h-4 w-4 text-sky-700 shrink-0" />
           <span className="text-slate-500 font-medium">فرمول اولویت:</span>
           <span className="font-mono font-extrabold px-2 py-0.5 rounded text-[11px] bg-amber-100 text-amber-900 border border-amber-300">
-            {data?.method_badge || (isWeekly ? 'GOLD-WEEKLY-RAW-DEFAULT' : 'GOLD-WEEKLY-90+')}
+            {data?.method_badge || (isWeekly ? 'BTC-WEEKLY-OUTER5' : 'BTC-MULTI-1Y')}
           </span>
 
           <span className="inline-flex items-center gap-1 rounded bg-sky-50 border border-sky-200 px-2 py-0.5 text-[11px] font-bold text-sky-800">
@@ -95,12 +95,12 @@ export const AutoRunTab: React.FC<Props> = ({
           </span>
 
           <span className="text-slate-300">|</span>
-          <span dir="ltr" className="font-mono text-emerald-700 font-extrabold">
-            UP {data?.up_count ?? 0} (AVG +{data?.avg_up ?? 0}$)
+          <span dir="ltr" className="font-mono text-emerald-700 font-extrabold tabular-nums">
+            UP {data?.up_count ?? 0} (AVG +${formatPrice(data?.avg_up ?? 0)})
           </span>
           <span className="text-slate-300">/</span>
-          <span dir="ltr" className="font-mono text-rose-600 font-extrabold">
-            DOWN {data?.down_count ?? 0} (AVG {data?.avg_down ?? 0}$)
+          <span dir="ltr" className="font-mono text-rose-600 font-extrabold tabular-nums">
+            DOWN {data?.down_count ?? 0} (AVG -${formatPrice(Math.abs(data?.avg_down ?? 0))})
           </span>
           <span className="text-slate-300">|</span>
           <span className="text-slate-800 font-bold">

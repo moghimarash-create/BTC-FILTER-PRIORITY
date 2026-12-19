@@ -156,10 +156,10 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
     onNotify(`فرمول ردیف #${cand.rank} به عنوان فرمول جدید به انتهای لیست فرمول‌ها اضافه و فعال شد.`);
   };
 
-  const hdrW1 = isWeekly ? 'برد ۳ ماه (۱۳ هفته)' : 'برد ۱ ماه (~۲۲ روز)';
-  const hdrW2 = isWeekly ? 'برد ۶ ماه (۲۶ هفته)' : 'برد ۳ ماه (~۶۵ روز)';
-  const hdrW3 = isWeekly ? 'برد ۱ سال (۵۲ هفته)' : 'برد ۶ ماه (~۱۳۰ روز)';
-  const hdrW4 = isWeekly ? 'برد ۲ سال (۱۰۴ هفته)' : 'برد ۱ سال (~۲۶۰ روز)';
+  const hdrW1 = isWeekly ? 'برد ۳ ماه (۱۳ هفته)' : 'برد ۱ ماه (۳۰ روز)';
+  const hdrW2 = isWeekly ? 'برد ۶ ماه (۲۶ هفته)' : 'برد ۳ ماه (۹۱ روز)';
+  const hdrW3 = isWeekly ? 'برد ۱ سال (۵۲ هفته)' : 'برد ۶ ماه (۱۸۲ روز)';
+  const hdrW4 = isWeekly ? 'برد ۲ سال (۱۰۴ هفته)' : 'برد ۱ سال (۳۶۵ روز)';
 
   const paramsSummaryPills = (
     <>
@@ -167,7 +167,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
         MIN-{minSamples} · DEPTH-{maxSteps}
       </span>
       <span className="rounded bg-indigo-50 border border-indigo-200 text-indigo-900 px-2 py-0.5 font-bold">
-        {isWeekly ? 'هفتگی 13W/26W/52W/104W' : 'روزانه ۴ بازه'}
+        {isWeekly ? 'هفتگی 13W/26W/52W/104W' : 'روزانه ۷ روزه 30D/91D/182D/365D'}
       </span>
     </>
   );
@@ -196,7 +196,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
         title={
           isWeekly
             ? '۱. پارامترها و تنظیمات موتور کشف چندبازه هفتگی روی ۷۷۳ هفته جمع خام (13W / 26W / 52W / 104W ↔ KXBTCD 17:00 ET)'
-            : '۱. پارامترها و تنظیمات موتور کشف بهترین ستون‌های اولویت‌دار از ۹۴ ستون شیت (پوشش ۱۰۰٪ روزها)'
+            : '۱. پارامترها و تنظیمات موتور کشف چندبازه روزانه روی تقویم ۷ روزه بیت‌کوین (30D / 91D / 182D / 365D ↔ KXBTCD 17:00 ET)'
         }
         icon={<SlidersHorizontal className="h-4 w-4 text-amber-600" />}
         summaryPills={paramsSummaryPills}
@@ -225,9 +225,9 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
             </>
           ) : (
             <>
-              این موتور بدون هیچ فرمول خطی یا حذف روز، تمام ستون‌های پیش‌بین شیت ۹۴ ستونی (
+              این موتور بدون هیچ فرمول خطی یا حذف روز، تمام ستون‌های پیش‌بین شیت ۹۴ ستونی ۷ روزه بیت‌کوین (
               <span className="font-mono">A..CI</span>) را با شرط سخت‌گیرانه{' '}
-              <b className="font-mono">Date &lt; Target</b> در ۴ افق واقعی ۱ ماه، ۳ ماه، ۶ ماه و ۱ سال آزمایش و رتبه‌بندی می‌کند.
+              <b className="font-mono">Date &lt; Target</b> در ۴ افق واقعی ۳۰ روز، ۹۱ روز، ۱۸۲ روز و ۳۶۵ روز آزمایش و رتبه‌بندی می‌کند.
             </>
           )}
         </p>
@@ -286,11 +286,12 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
               ) : (
                 <>
                   <option value="composite">
-                    ترکیبی چندبازه ضد-Overfit (1M + 3M + 6M + 1Y + TP1%) ★ پیشنهادی
+                    ترکیبی چندبازه ضد-Overfit (30D + 91D + 182D + 365D + TP1%) ★ پیشنهادی
                   </option>
-                  <option value="1m">حداکثر برد ۱ ماه اخیر (~۲۲ روز)</option>
-                  <option value="3m">پایداری ۳ ماه اخیر (~۶۵ روز)</option>
-                  <option value="1y">پایداری ۱ سال اخیر (~۲۶۰ روز)</option>
+                  <option value="1m">حداکثر برد ۱ ماه اخیر (۳۰ روز)</option>
+                  <option value="3m">پایداری ۳ ماه اخیر (۹۱ روز)</option>
+                  <option value="6m">پایداری ۶ ماه اخیر (۱۸۲ روز)</option>
+                  <option value="1y">پایداری ۱ سال اخیر (۳۶۵ روز)</option>
                 </>
               )}
             </select>

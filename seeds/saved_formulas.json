@@ -1,164 +1,173 @@
 [
   {
-    "id": "gold-prio-1",
+    "id": "btc-prio-1",
     "priority": 1,
-    "name": "اولویت ۱ · قفل نزولی ۱۰۰٪ هوا-خاک و ۲ سیاره برگشتی",
-    "description": "ELE-PRIM-2 = 5 AIR + ELE-PRIM-4 = 9 EARTH + Retro_Count = 2 (100% DOWN · 16/16)",
+    "name": "اولویت ۱ بیت‌کوین · صعودی ۹۴.۱٪ آب اولیه ۸ و تعادل ۶/۴",
+    "description": "ELE-PRIM-3 = 8 WATER + Neutral_Count = 6 + Opposite_Count = 4 (94.12% UP · 16/17)",
+    "enabled": true,
+    "expected_dir": "UP",
+    "filters": [
+      {
+        "col_key": "ELE-PRIM-3",
+        "mode": "categorical",
+        "values": [
+          "8 WATER"
+        ],
+        "negate": false,
+        "enabled": true
+      },
+      {
+        "col_key": "Neutral_Count",
+        "mode": "categorical",
+        "values": [
+          "6"
+        ],
+        "negate": false,
+        "enabled": true
+      },
+      {
+        "col_key": "Opposite_Count",
+        "mode": "categorical",
+        "values": [
+          "4"
+        ],
+        "negate": false,
+        "enabled": true
+      }
+    ],
+    "created_at": "2026-12-19T06:00:00+00:00"
+  },
+  {
+    "id": "btc-prio-2",
+    "priority": 2,
+    "name": "اولویت ۲ بیت‌کوین · نزولی ۹۴.۱٪ حاکم عطارد و فاز +++ با آتش ۱۵",
+    "description": "Hour17_Ruler = Mercury + BCD_Phase = +++ + Fire_Count = 15 (94.12% DOWN · 16/17)",
     "enabled": true,
     "expected_dir": "DOWN",
     "filters": [
       {
-        "col_key": "ELE-PRIM-2",
+        "col_key": "Hour17_Ruler",
         "mode": "categorical",
         "values": [
-          "5 AIR"
+          "Mercury"
         ],
         "negate": false,
         "enabled": true
       },
       {
-        "col_key": "ELE-PRIM-4",
+        "col_key": "BCD_Phase",
         "mode": "categorical",
         "values": [
-          "9 EARTH"
+          "+++"
         ],
         "negate": false,
         "enabled": true
       },
       {
-        "col_key": "Retro_Count",
+        "col_key": "Fire_Count",
         "mode": "categorical",
         "values": [
-          "2"
+          "15"
         ],
         "negate": false,
         "enabled": true
       }
     ],
-    "created_at": "2026-12-17T05:30:00+00:00"
+    "created_at": "2026-12-19T06:00:00+00:00"
   },
   {
-    "id": "gold-prio-2",
-    "priority": 2,
-    "name": "اولویت ۲ · جهش صعودی ۹۳.۸٪ آتش اولیه ۶ و زوایای سخت",
-    "description": "ELE-PRIM-1 = 6 FIRE + Hard_Soft_Regime = HARD_DOMINANT + Venus_Pol = - (93.75% UP)",
-    "enabled": true,
-    "expected_dir": "UP",
-    "filters": [
-      {
-        "col_key": "ELE-PRIM-1",
-        "mode": "categorical",
-        "values": [
-          "6 FIRE"
-        ],
-        "negate": false,
-        "enabled": true
-      },
-      {
-        "col_key": "Hard_Soft_Regime",
-        "mode": "categorical",
-        "values": [
-          "HARD_DOMINANT"
-        ],
-        "negate": false,
-        "enabled": true
-      },
-      {
-        "col_key": "Venus_Pol",
-        "mode": "categorical",
-        "values": [
-          "-"
-        ],
-        "negate": false,
-        "enabled": true
-      }
-    ],
-    "created_at": "2026-12-17T05:30:00+00:00"
-  },
-  {
-    "id": "gold-prio-3",
+    "id": "btc-prio-3",
     "priority": 3,
-    "name": "اولویت ۳ · صعودی ۹۲.۶٪ خاک نهایی ۲ و کانال C منفی متعادل",
-    "description": "ELE-FINAL-4 = 2 EARTH + Channel_C_Sign = - + Hard_Soft_Regime = BALANCED (92.59% UP · N=27)",
+    "name": "اولویت ۳ بیت‌کوین · صعودی ۹۳.۸٪ فاز -+- و شکل رمل ۱۱۰۱ خاکی",
+    "description": "BCD_Phase = -+- + GEO-FIG = 1101 + Dom_Elem_1 = Earth (93.75% UP · 15/16)",
     "enabled": true,
     "expected_dir": "UP",
     "filters": [
       {
-        "col_key": "ELE-FINAL-4",
+        "col_key": "BCD_Phase",
         "mode": "categorical",
         "values": [
-          "2 EARTH"
+          "-+-"
         ],
         "negate": false,
         "enabled": true
       },
       {
-        "col_key": "Channel_C_Sign",
+        "col_key": "GEO-FIG",
         "mode": "categorical",
         "values": [
-          "-"
+          "1101"
         ],
         "negate": false,
         "enabled": true
       },
       {
-        "col_key": "Hard_Soft_Regime",
+        "col_key": "Dom_Elem_1",
         "mode": "categorical",
         "values": [
-          "BALANCED"
+          "Earth"
         ],
         "negate": false,
         "enabled": true
       }
     ],
-    "created_at": "2026-12-17T05:30:00+00:00"
+    "created_at": "2026-12-19T06:00:00+00:00"
   },
   {
-    "id": "gold-prio-4",
+    "id": "btc-prio-4",
     "priority": 4,
-    "name": "اولویت ۴ · صعودی ۹۳.۸٪ سه‌شنبه متعادل با ۳ برگشتی",
-    "description": "Weekday = TUE + Fast5_Polarity = BALANCED + Retro_Count = 3 (93.75% UP)",
+    "name": "اولویت ۴ بیت‌کوین · صعودی ۹۳.۸٪ آب نهایی ۶ با خنثی ۶ و آتش ۱۳",
+    "description": "ELE-FINAL-3 = 6 WATER + Neutral_Count = 6 + Fire_Count = 13 (93.75% UP · 15/16)",
     "enabled": true,
     "expected_dir": "UP",
     "filters": [
       {
-        "col_key": "Weekday",
+        "col_key": "ELE-FINAL-3",
         "mode": "categorical",
         "values": [
-          "TUE"
+          "6 WATER"
         ],
         "negate": false,
         "enabled": true
       },
       {
-        "col_key": "Fast5_Polarity",
+        "col_key": "Neutral_Count",
         "mode": "categorical",
         "values": [
-          "BALANCED"
+          "6"
         ],
         "negate": false,
         "enabled": true
       },
       {
-        "col_key": "Retro_Count",
+        "col_key": "Fire_Count",
         "mode": "categorical",
         "values": [
-          "3"
+          "13"
         ],
         "negate": false,
         "enabled": true
       }
     ],
-    "created_at": "2026-12-17T05:30:00+00:00"
+    "created_at": "2026-12-19T06:00:00+00:00"
   },
   {
-    "id": "gold-prio-5",
+    "id": "btc-prio-5",
     "priority": 5,
-    "name": "اولویت ۵ · صعودی ۹۳.۸٪ حاکم خاکی و قدرت نجومی EXTREME",
-    "description": "ELE-PRIM-4 = 5 EARTH + Ruler_Elem = Earth + Astro_Power_Tier = EXTREME (93.75% UP)",
+    "name": "اولویت ۵ بیت‌کوین · صعودی ۹۳.۳٪ شنبه‌های خاک اولیه ۵ و تضاد ۴",
+    "description": "DAY = SATURDAY + ELE-PRIM-4 = 5 EARTH + Opposite_Count = 4 (93.33% UP · 14/15)",
     "enabled": true,
     "expected_dir": "UP",
     "filters": [
+      {
+        "col_key": "DAY",
+        "mode": "categorical",
+        "values": [
+          "SATURDAY"
+        ],
+        "negate": false,
+        "enabled": true
+      },
       {
         "col_key": "ELE-PRIM-4",
         "mode": "categorical",
@@ -169,48 +178,115 @@
         "enabled": true
       },
       {
-        "col_key": "Ruler_Elem",
+        "col_key": "Opposite_Count",
         "mode": "categorical",
         "values": [
-          "Earth"
-        ],
-        "negate": false,
-        "enabled": true
-      },
-      {
-        "col_key": "Astro_Power_Tier",
-        "mode": "categorical",
-        "values": [
-          "EXTREME"
+          "4"
         ],
         "negate": false,
         "enabled": true
       }
     ],
-    "created_at": "2026-12-17T05:30:00+00:00"
+    "created_at": "2026-12-19T06:00:00+00:00"
   },
   {
-    "id": "gold-prio-6",
+    "id": "btc-prio-6",
     "priority": 6,
-    "name": "اولویت ۶ · صعودی ۹۰.۰٪ پنج‌شنبه خاک ۳ و آتش دوم",
-    "description": "Weekday = THU + ELE-FINAL-4 = 3 EARTH + Dom_Elem_2 = Fire (90.0% UP · N=20)",
+    "name": "اولویت ۶ بیت‌کوین · نزولی ۸۹.۵٪ رمل ۱۰۱۱ و آب اولیه ۷ با حاکم قمر",
+    "description": "GEO-FIG = 1011 + ELE-PRIM-3 = 7 WATER + Hour17_Ruler = Moon (89.47% DOWN · 17/19)",
     "enabled": true,
-    "expected_dir": "UP",
+    "expected_dir": "DOWN",
     "filters": [
       {
-        "col_key": "Weekday",
+        "col_key": "GEO-FIG",
         "mode": "categorical",
         "values": [
-          "THU"
+          "1011"
         ],
         "negate": false,
         "enabled": true
       },
       {
-        "col_key": "ELE-FINAL-4",
+        "col_key": "ELE-PRIM-3",
         "mode": "categorical",
         "values": [
-          "3 EARTH"
+          "7 WATER"
+        ],
+        "negate": false,
+        "enabled": true
+      },
+      {
+        "col_key": "Hour17_Ruler",
+        "mode": "categorical",
+        "values": [
+          "Moon"
+        ],
+        "negate": false,
+        "enabled": true
+      }
+    ],
+    "created_at": "2026-12-19T06:00:00+00:00"
+  },
+  {
+    "id": "btc-prio-7",
+    "priority": 7,
+    "name": "اولویت ۷ بیت‌کوین · نزولی ۸۹.۵٪ آب اولیه ۷ با هم‌عنصر ۳ و زهره مثبت",
+    "description": "ELE-PRIM-3 = 7 WATER + Same_Count = 3 + Venus_Pol = + (89.47% DOWN · 17/19)",
+    "enabled": true,
+    "expected_dir": "DOWN",
+    "filters": [
+      {
+        "col_key": "ELE-PRIM-3",
+        "mode": "categorical",
+        "values": [
+          "7 WATER"
+        ],
+        "negate": false,
+        "enabled": true
+      },
+      {
+        "col_key": "Same_Count",
+        "mode": "categorical",
+        "values": [
+          "3"
+        ],
+        "negate": false,
+        "enabled": true
+      },
+      {
+        "col_key": "Venus_Pol",
+        "mode": "categorical",
+        "values": [
+          "+"
+        ],
+        "negate": false,
+        "enabled": true
+      }
+    ],
+    "created_at": "2026-12-19T06:00:00+00:00"
+  },
+  {
+    "id": "btc-prio-8",
+    "priority": 8,
+    "name": "اولویت ۸ بیت‌کوین · نزولی ۸۸.۲٪ خاک ۱۰ و هم‌عنصر ۳ با عنصر دوم آب",
+    "description": "Earth_Count = 10 + Same_Count = 3 + Dom_Elem_2 = Water (88.24% DOWN · 15/17)",
+    "enabled": true,
+    "expected_dir": "DOWN",
+    "filters": [
+      {
+        "col_key": "Earth_Count",
+        "mode": "categorical",
+        "values": [
+          "10"
+        ],
+        "negate": false,
+        "enabled": true
+      },
+      {
+        "col_key": "Same_Count",
+        "mode": "categorical",
+        "values": [
+          "3"
         ],
         "negate": false,
         "enabled": true
@@ -219,88 +295,12 @@
         "col_key": "Dom_Elem_2",
         "mode": "categorical",
         "values": [
-          "Fire"
+          "Water"
         ],
         "negate": false,
         "enabled": true
       }
     ],
-    "created_at": "2026-12-17T05:30:00+00:00"
-  },
-  {
-    "id": "gold-prio-7",
-    "priority": 7,
-    "name": "اولویت ۷ · نزولی ۹۰.۰٪ هم‌عنصر ۴ با ۵ سیاره سریع هوایی",
-    "description": "Same_Count = 4 + Hard_Soft_Regime = BALANCED + Fast5_Dom_Elem = Air (90.0% DOWN · N=20)",
-    "enabled": true,
-    "expected_dir": "DOWN",
-    "filters": [
-      {
-        "col_key": "Same_Count",
-        "mode": "categorical",
-        "values": [
-          "4"
-        ],
-        "negate": false,
-        "enabled": true
-      },
-      {
-        "col_key": "Hard_Soft_Regime",
-        "mode": "categorical",
-        "values": [
-          "BALANCED"
-        ],
-        "negate": false,
-        "enabled": true
-      },
-      {
-        "col_key": "Fast5_Dom_Elem",
-        "mode": "categorical",
-        "values": [
-          "Air"
-        ],
-        "negate": false,
-        "enabled": true
-      }
-    ],
-    "created_at": "2026-12-17T05:30:00+00:00"
-  },
-  {
-    "id": "gold-prio-8",
-    "priority": 8,
-    "name": "اولویت ۸ · نزولی ۸۹.۵٪ خلأ آب و آتش با خاک اولیه ۹",
-    "description": "ELE-P-3 = 0 WATER + ELE-FINAL-1 = 0 FIRE + ELE-PRIM-4 = 9 EARTH (89.47% DOWN · N=19)",
-    "enabled": true,
-    "expected_dir": "DOWN",
-    "filters": [
-      {
-        "col_key": "ELE-P-3",
-        "mode": "categorical",
-        "values": [
-          "0 WATER"
-        ],
-        "negate": false,
-        "enabled": true
-      },
-      {
-        "col_key": "ELE-FINAL-1",
-        "mode": "categorical",
-        "values": [
-          "0 FIRE"
-        ],
-        "negate": false,
-        "enabled": true
-      },
-      {
-        "col_key": "ELE-PRIM-4",
-        "mode": "categorical",
-        "values": [
-          "9 EARTH"
-        ],
-        "negate": false,
-        "enabled": true
-      }
-    ],
-    "created_at": "2026-12-17T05:30:00+00:00"
+    "created_at": "2026-12-19T06:00:00+00:00"
   }
 ]

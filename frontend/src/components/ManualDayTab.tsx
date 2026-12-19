@@ -462,7 +462,7 @@ export const ManualDayTab: React.FC<Props> = ({
           ) : null
         }
       >
-      {/* 1. Manual Mode Helper Controls Card (matching GOLD-FORMULA-PRIORITY FormulaPriorityTab) */}
+      {/* 1. Manual Mode Helper Controls Card (BTC-FILTER-PRIORITY 7-Day & Raw-Sum Weekly AutoFilter) */}
       <section className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-xs space-y-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
           {/* DAY / WEEK-DAYS Filter */}
@@ -481,25 +481,29 @@ export const ManualDayTab: React.FC<Props> = ({
             >
               {isWeekly ? (
                 <>
-                  <option value="ALL">همه هفته‌ها · ۷۹۰ هفته (ALL)</option>
+                  <option value="ALL">همه هفته‌ها · ۷۷۳ هفته (ALL)</option>
                   <option value="TARGET_DAY">
-                    ★ هم‌تعداد روز هفته هدف ({targetRow?.days_badge || targetRow?.cells?.Is_Same_Weekday || '5D'})
+                    ★ هم‌تعداد روز هفته هدف ({targetRow?.days_badge || targetRow?.cells?.Is_Same_Weekday || '7D'})
                   </option>
-                  <option value="5D">هفته‌های کامل ۵ روزه (5D)</option>
-                  <option value="4D">هفته‌های تعطیل ۴ روزه (4D)</option>
-                  <option value="3D">هفته‌های کوتاه ۳ روزه (3D)</option>
+                  <option value="7D">هفته‌های کامل ۷ روزه (7D)</option>
+                  <option value="6D">هفته‌های ۶ روزه (6D)</option>
+                  <option value="5D">هفته‌های ۵ روزه (5D)</option>
+                  <option value="4D">هفته‌های ۴ روزه (4D)</option>
+                  <option value="3D">هفته‌های ۳ روزه (3D)</option>
                 </>
               ) : (
                 <>
                   <option value="TARGET_DAY">
                     ★ {data?.target_day_persian || 'روز هدف'} (هدف)
                   </option>
-                  <option value="ALL">همه روزهای هفته (ALL)</option>
+                  <option value="ALL">همه ۷ روز هفته (ALL)</option>
                   <option value="MONDAY">دوشنبه (Mon)</option>
                   <option value="TUESDAY">سه‌شنبه (Tue)</option>
                   <option value="WEDNESDAY">چهارشنبه (Wed)</option>
                   <option value="THURSDAY">پنجشنبه (Thu)</option>
                   <option value="FRIDAY">جمعه (Fri)</option>
+                  <option value="SATURDAY">شنبه (Sat)</option>
+                  <option value="SUNDAY">یکشنبه (Sun)</option>
                 </>
               )}
             </select>
@@ -517,7 +521,7 @@ export const ManualDayTab: React.FC<Props> = ({
                 onChangePage(1);
                 onChangeDateSearch(e.target.value);
               }}
-              placeholder="فیلتر تاریخ (مثلاً 2026-11)"
+              placeholder="فیلتر تاریخ (مثلاً 2026-12)"
               className="h-8 w-full rounded-md border border-slate-300 bg-white pl-8 pr-2.5 font-mono text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-sky-600"
             />
           </div>
@@ -526,17 +530,17 @@ export const ManualDayTab: React.FC<Props> = ({
           {stats && (
             <div
               dir="ltr"
-              className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-50 border border-slate-200 px-3 py-1.5 font-mono text-xs"
+              className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-50 border border-slate-200 px-3 py-1.5 font-mono text-xs tabular-nums"
             >
               <ResultBadge dir={stats.dominant_dir === 'NEUTRAL' ? 'PENDING' : stats.dominant_dir} />
               <span className="text-emerald-700 font-extrabold">UP {stats.up_count}</span>
               <span className="text-slate-400 text-[11px]">
-                (AVG <b className="text-emerald-800">+{stats.avg_up}</b>)
+                (AVG <b className="text-emerald-800">+${formatPrice(stats.avg_up)}</b>)
               </span>
               <span className="text-slate-300">|</span>
               <span className="text-rose-600 font-extrabold">DOWN {stats.down_count}</span>
               <span className="text-slate-400 text-[11px]">
-                (AVG <b className="text-rose-700">{stats.avg_down}</b>)
+                (AVG <b className="text-rose-700">-${formatPrice(Math.abs(stats.avg_down))}</b>)
               </span>
               <span className="text-slate-300">|</span>
               <span className="text-slate-800 font-bold" dir="rtl">

@@ -1,4 +1,4 @@
-"""Authoritative 94-Column Schema (A=1 to CP=94) and value normalizers for GOLD-FILTER-PRIORITY."""
+"""Authoritative 94-Column Schema (A=1 to CP=94) and value normalizers for BTC-FILTER-PRIORITY."""
 from __future__ import annotations
 
 import datetime
@@ -54,7 +54,7 @@ GROUP_TITLES: Dict[int, str] = {
     1: "گروه ۱: شیت اول Narrow Daily و رمل (A–S)",
     2: "گروه ۲: تقویم و حاکمان ۱۷:۰۰ نیویورک (T–AB)",
     3: "گروه ۳: عناصر غالب و قفل قطبیت ۵×۵ (AC–AQ)",
-    4: "گروه ۴: فاز سه‌کاناله B/C/D و اسپرد دلار/طلا (AR–AZ)",
+    4: "گروه ۴: فاز سه‌کاناله B/C/D و اسپرد دلار/بیت‌کوین (AR–AZ)",
     5: "گروه ۵: ماتریس برهم‌کنش ۴حالته و زوایا (BA–BQ)",
     6: "گروه ۶: سیارات سریع/بیرونی و قدرت نجومی (BR–CI)",
     7: "گروه ۷: خروجی، قیمت و نتیجه تسویه ۱۷:۰۰ NY (CJ–CP)",
@@ -64,7 +64,7 @@ DRAWER_TITLES: Dict[int, str] = {
     1: "کشوی ۱ · Narrow Daily، عناصر پایه و شکل رمل (A تا S)",
     2: "کشوی ۲ · تقویم و حاکمان ساعت ۱۷:۰۰ نیویورک (T تا AB)",
     3: "کشوی ۳ · امتیاز عناصر غالب و قفل قطبیت ۵×۵ (AC تا AQ)",
-    4: "کشوی ۴ · فاز سه‌کاناله B/C/D و رژیم اسپرد دلار/طلا (AR تا AZ)",
+    4: "کشوی ۴ · فاز سه‌کاناله B/C/D و رژیم اسپرد دلار/بیت‌کوین (AR تا AZ)",
     5: "کشوی ۵ · ماتریس برهم‌کنش ۴حالته و زوایای سخت/نرم (BA تا BQ)",
     6: "کشوی ۶ · سیارات سریع/بیرونی، قدرت نجومی و قیمت تسویه (BR تا CP)",
 }

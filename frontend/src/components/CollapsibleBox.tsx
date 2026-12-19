@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 
-const STORAGE_PREFIX = 'gfp_collapsible_v1_';
+const STORAGE_PREFIX = 'btc_filter_priority_collapsible_v1_';
 
 interface GlobalCollapseSignal {
   seq: number;

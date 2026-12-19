@@ -1424,7 +1424,7 @@ class DuckDBEngine:
         # Sheet 1: Summary_And_Funnel
         ws1 = wb.active
         ws1.title = "Summary_And_Funnel"
-        ws1.append(["GOLD-FILTER-PRIORITY — گزارش تحلیلی فیلتر دیتابیس ۹۴ ستونی"])
+        ws1.append(["BTC-FILTER-PRIORITY — گزارش تحلیلی فیلتر دیتابیس ۹۴ ستونی بیت‌کوین (BTCUSD · KXBTCD 17:00 ET)"])
         ws1["A1"].font = Font(bold=True, size=13)
         ws1.append(["پروفایل داده", profile.get("name", ""), "تب شیت", profile.get("sheet_tab", "")])
         ws1.append(

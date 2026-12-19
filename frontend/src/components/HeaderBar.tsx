@@ -73,14 +73,14 @@ export const HeaderBar: React.FC<Props> = ({
   const chainSteps = activeChain?.steps?.filter((s) => s.enabled) || [];
   const dailySettled = audit?.settled_rows ?? 5116;
   const dailyPending = audit?.pending_rows ?? 292;
-  const weeklyTotal = audit?.weekly_rows ?? 773;
+  const weeklySettled = audit?.weekly_settled_rows ?? 731;
   const weeklyPending = audit?.weekly_pending_rows ?? 42;
   const dailySeries = activeProfile?.kalshi_daily_series || 'KXBTCD';
   const weeklySeries = activeProfile?.kalshi_weekly_series || 'KXBTCD';
 
   return (
     <header className="border-b border-slate-200 bg-white shadow-2xs">
-      {/* Top-Level Prominent Dual Timeframe Switcher Bar (DAILY 5,408 Rows <-> KXBTCD 17:00 ET | WEEKLY 773 Rows Raw-Sum <-> KXBTCD 17:00 ET) */}
+      {/* Top-Level Prominent Dual Timeframe Switcher Bar (DAILY 5,116+292 (7D) <-> KXBTCD 17:00 ET | WEEKLY 731+42 Raw-Sum <-> KXBTCD 17:00 ET) */}
       <div className="bg-slate-900 text-slate-100 border-b border-slate-800">
         <div className="max-w-[1640px] mx-auto px-4 py-1.5 flex flex-wrap items-center justify-between gap-2">
           <div
@@ -100,11 +100,10 @@ export const HeaderBar: React.FC<Props> = ({
             >
               <CalendarDays className="h-3.5 w-3.5 shrink-0" />
               <span>
-                📅 حالت روزانه · <span className="font-mono">DAILY</span> (
+                📅 حالت روزانه ·{' '}
                 <span dir="ltr" className="font-mono ltr-num">
-                  {dailySettled.toLocaleString()} + {dailyPending}
-                </span>{' '}
-                روز ← <span className="font-mono">{dailySeries}</span>)
+                  DAILY {dailySettled.toLocaleString()}+{dailyPending} (7D) ➔ {dailySeries}
+                </span>
               </span>
             </button>
 
@@ -121,11 +120,10 @@ export const HeaderBar: React.FC<Props> = ({
             >
               <CalendarRange className="h-3.5 w-3.5 shrink-0" />
               <span>
-                📆 حالت هفتگی · <span className="font-mono">WEEKLY</span> جمع خام (
+                📆 حالت هفتگی ·{' '}
                 <span dir="ltr" className="font-mono ltr-num">
-                  {weeklyTotal.toLocaleString()}
-                </span>{' '}
-                هفته ← <span className="font-mono">{weeklySeries}</span>)
+                  WEEKLY {weeklySettled.toLocaleString()}+{weeklyPending} Raw-Sum ➔ {weeklySeries}
+                </span>
               </span>
             </button>
           </div>
@@ -133,18 +131,18 @@ export const HeaderBar: React.FC<Props> = ({
           <div className="hidden xl:flex items-center gap-2 text-[11px] text-slate-300">
             {isWeekly ? (
               <span className="inline-flex items-center gap-1.5 rounded-md bg-indigo-950/90 border border-indigo-500/50 px-2.5 py-0.5 text-indigo-200 font-bold">
-                <span>افق کامل هفته دوشنبه تا جمعه ۱۷:۰۰ نیویورک · جمع خام بدون ضریب تعطیلات</span>
+                <span>افق کامل هفته دوشنبه تا یکشنبه · جمع خام ۷ روزه بدون ضریب</span>
                 <span className="text-indigo-400">|</span>
                 <span dir="ltr" className="font-mono text-amber-300">
-                  P₀ = Week_Open_Price
+                  {weeklySeries} (17:00 ET) · P₀ = Week_Open_Price
                 </span>
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5 rounded-md bg-slate-800 border border-slate-700 px-2.5 py-0.5 text-slate-200 font-semibold">
-                <span>افق ۲۴ ساعته تسویه ۱۷:۰۰ نیویورک</span>
+                <span>افق ۲۴ ساعته ۷ روزه تسویه ۱۷:۰۰ نیویورک</span>
                 <span className="text-slate-500">|</span>
                 <span dir="ltr" className="font-mono text-amber-300">
-                  Date &lt; Target · 100% Day Coverage
+                  {dailySeries} (17:00 ET) · Date &lt; Target · 100% Coverage
                 </span>
               </span>
             )}
@@ -185,7 +183,7 @@ export const HeaderBar: React.FC<Props> = ({
             <span>
               {isWeekly
                 ? `جدول کارنامه هفته‌ها و ${weeklyPending} هفته آینده`
-                : 'جدول هفته‌به‌هفته و ۵۲ روز'}
+                : `جدول هفته‌به‌هفته و ${dailyPending} روز آینده`}
             </span>
           </button>
 
@@ -299,17 +297,15 @@ export const HeaderBar: React.FC<Props> = ({
             id="settings-header-btn"
             type="button"
             onClick={onOpenSettings}
-            title={`تنظیمات دیتابیس شیت‌ها (${activeProfile?.name || 'GOLD'})`}
+            title={`تنظیمات دیتابیس شیت‌ها (${activeProfile?.name || 'BTC'})`}
             className="h-8 px-2.5 rounded-md text-xs font-semibold border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-800 flex items-center gap-1.5 transition"
           >
             <Settings className="h-3.5 w-3.5 text-slate-600" />
             <span dir="ltr" className="font-mono text-[11px] font-bold">
-              {activeProfile?.symbol || 'XAUUSD'} ·{' '}
+              {activeProfile?.symbol || 'BTCUSD'} ·{' '}
               {isWeekly
-                ? `${(audit?.weekly_settled_rows ?? 779).toLocaleString()}+${audit?.weekly_pending_rows ?? 11}W`
-                : audit
-                ? `${audit.settled_rows.toLocaleString()}+${audit.pending_rows}`
-                : '3,862+52'}
+                ? `${weeklySettled.toLocaleString()}+${weeklyPending}W`
+                : `${dailySettled.toLocaleString()}+${dailyPending}`}
             </span>
           </button>
 
@@ -337,14 +333,14 @@ export const HeaderBar: React.FC<Props> = ({
           <div className="flex flex-col items-start">
             <div className="flex items-center gap-1.5">
               <h1 className="font-mono text-sm sm:text-base font-extrabold tracking-tight text-slate-900">
-                GOLD-FILTER-PRIORITY
+                BTC-FILTER-PRIORITY
               </h1>
               <span
                 className={`rounded text-white px-1.5 py-0.5 text-[10px] font-sans font-bold ${
                   isWeekly ? 'bg-indigo-700' : 'bg-sky-700'
                 }`}
               >
-                {isWeekly ? '94-COL WEEKLY RAW-SUM' : '94-COL EXCEL ENGINE'}
+                {isWeekly ? '94-COL WEEKLY RAW-SUM' : '94-COL BTC 7D ENGINE'}
               </span>
             </div>
             <div className="text-[10px] font-mono text-slate-500 flex items-center gap-1 mt-0.2 flex-wrap">

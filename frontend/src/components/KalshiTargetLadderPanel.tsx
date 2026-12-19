@@ -141,7 +141,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   onNotify,
 }) => {
   const isWeekly = timeframe === 'weekly';
-  const outerStorageKey = `gfp_collapsible_v1_${storageKeyPrefix}_panel`;
+  const outerStorageKey = `btc_filter_priority_collapsible_v1_${storageKeyPrefix}_panel`;
   const { signal: globalCollapseSignal } = useCollapsibleGlobal();
   const [expanded, setExpanded] = useState<boolean>(() => {
     try {
@@ -651,24 +651,24 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     if (level.hit) {
       return (
         <span
-          className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-extrabold border ${
+          className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-extrabold border whitespace-nowrap shrink-0 ${
             isAdverseCard
               ? 'bg-rose-100 text-rose-800 border-rose-300'
               : 'bg-emerald-100 text-emerald-800 border-emerald-300'
           }`}
           title={`تسویه واقعی ۱۷:۰۰ اکسل: $${formatPrice(kalshi.actual_close_price)}`}
         >
-          <CheckCircle2 className="h-3 w-3" />
+          <CheckCircle2 className="h-3 w-3 shrink-0" />
           <span>✓ اصابت کرد</span>
         </span>
       );
     }
     return (
       <span
-        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-300"
+        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-300 whitespace-nowrap shrink-0"
         title={`تسویه واقعی ۱۷:۰۰ اکسل: $${formatPrice(kalshi.actual_close_price)}`}
       >
-        <XCircle className="h-3 w-3 text-slate-400" />
+        <XCircle className="h-3 w-3 text-slate-400 shrink-0" />
         <span>✕ نرسید</span>
       </span>
     );
@@ -1069,7 +1069,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                   </span>
                   <span className="text-slate-600">|</span>
                   <span>
-                    پوزیشن باز طلا:{' '}
+                    پوزیشن باز بیت‌کوین:{' '}
                     <b className="font-mono text-sky-300 ltr-num">{portfolio.gold_positions_count}</b>
                   </span>
                 </div>
@@ -1268,7 +1268,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                 value={customStepDraft}
                 onChange={(e) => handleCustomStepChange(e.target.value)}
                 placeholder="دلخواه $"
-                title="گام استرایک دلخواه (متناسب با GOLD / SILVER / BTC)"
+                title="گام استرایک دلخواه (متناسب با قیمت ۵ رقمی BTCUSD)"
                 className="h-7 w-18 rounded border border-slate-300 bg-white px-1.5 font-mono text-[11px] font-bold text-slate-800 focus:outline-none focus:ring-1 focus:ring-sky-600"
               />
             </div>
@@ -1396,8 +1396,15 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                       <span>TP3 · اسنایپر باربل (P75)</span>
                     </div>
                     <div className="text-[10px] text-indigo-900/80 mt-0.5">
-                      شکار استرایک‌های دور و ارزان کالشی
-                      {view.best_twin ? ` · سقف: $${formatPrice(view.best_twin.price)}` : ''}
+                      <span>شکار استرایک‌های دور و ارزان کالشی</span>
+                      {view.best_twin ? (
+                        <>
+                          <span> · سقف: </span>
+                          <span dir="ltr" className="ltr-num font-bold">
+                            ${formatPrice(view.best_twin.price)}
+                          </span>
+                        </>
+                      ) : null}
                     </div>
                   </div>
                   {renderHitBadge(view.tp3)}
