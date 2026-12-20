@@ -295,16 +295,22 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     () =>
       sourceMode === 'auto'
         ? JSON.stringify({
+            ens: kalshi?.consensus_meta?.ensemble_id || null,
+            pm: kalshi?.consensus_meta?.pool_mode || null,
             dir: kalshi?.predicted_dir,
             twins: kalshi?.total_twins,
+            tp1: kalshi?.tp1?.price ?? null,
             ag: kalshi?.consensus_meta?.agree_count,
             tot: kalshi?.consensus_meta?.total_evaluated,
           })
         : '',
     [
       sourceMode,
+      kalshi?.consensus_meta?.ensemble_id,
+      kalshi?.consensus_meta?.pool_mode,
       kalshi?.predicted_dir,
       kalshi?.total_twins,
+      kalshi?.tp1?.price,
       kalshi?.consensus_meta?.agree_count,
       kalshi?.consensus_meta?.total_evaluated,
     ]
@@ -331,8 +337,11 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
       if (!kalshi?.target_date) return;
       setLoadingBoard(true);
       try {
+        const activeEnsId =
+          sourceMode === 'auto' ? kalshi?.consensus_meta?.ensemble_id : undefined;
         const res = await api.getKalshiMarkets({
           profile_id: profileId,
+          chain_id: activeEnsId || undefined,
           timeframe,
           target_date: kalshi.target_date,
           event_ticker: selectedEventTicker,
@@ -340,7 +349,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
           custom_base_price: effCustomBase,
           execution_mode: executionMode,
           source_mode: sourceMode,
-          use_consensus: sourceMode === 'auto' ? true : undefined,
+          use_consensus: sourceMode === 'auto' && !activeEnsId ? true : undefined,
           filters: sourceMode === 'manual' ? manualFilters : undefined,
           day_filter: sourceMode === 'manual' ? dayFilter : undefined,
           force_refresh: force,

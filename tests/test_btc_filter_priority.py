@@ -3544,3 +3544,429 @@ def test_app_password_auth_lock_cookie_bearer_rotation_and_logout(
         assert "قفل امنیتی ورود به داشبورد" in c.get("/").text
 
 
+def test_symmetric_5_bases_and_6_virtual_locked_ensembles_http400_and_disk_invariance(
+    tmp_path: Path,
+) -> None:
+    """
+    Verify:
+      1. Both DAILY and WEEKLY expose 5 locked built-in base formulas (1..5) + 2 discovery slots + 6 virtual locked ensembles.
+      2. Virtual ensembles are never persisted to `priority_chains.json` on disk (even when activated).
+      3. All POST/PUT/DELETE mutation or deletion attempts on any virtual ensemble return HTTP 400 and leave `priority_chains.json` byte-for-byte untouched.
+    """
+    import hashlib
+    import json
+
+    data_dir = tmp_path / "virtual_ensembles_lock"
+    app = create_app(data_dir=data_dir)
+    chains_file = data_dir / "priority_chains.json"
+
+    expected_daily_ens = [
+        "ens_base3_union",
+        "ens_base3_aligned",
+        "ens_ref3_union",
+        "ens_ref3_aligned",
+        "ens_base5_union",
+        "ens_base5_aligned",
+    ]
+    expected_weekly_ens = [
+        "weekly_ens_base3_union",
+        "weekly_ens_base3_aligned",
+        "weekly_ens_ref3_union",
+        "weekly_ens_ref3_aligned",
+        "weekly_ens_base5_union",
+        "weekly_ens_base5_aligned",
+    ]
+    outcome_keys = {c.name for c in COLUMNS_94 if c.is_outcome}
+
+    with TestClient(app) as c:
+        daily_resp = c.get("/api/priority-chains", params={"timeframe": "daily"}).json()
+        weekly_resp = c.get("/api/priority-chains", params={"timeframe": "weekly"}).json()
+
+        assert chains_file.exists()
+        disk_bytes_before = chains_file.read_bytes()
+        disk_sha_before = hashlib.sha256(disk_bytes_before).hexdigest()
+        disk_json_before = json.loads(disk_bytes_before.decode("utf-8"))
+
+        # Disk JSON must NEVER contain virtual ensemble entries
+        for tf_key in ("daily_chains", "weekly_chains"):
+            for item in disk_json_before.get(tf_key, []):
+                assert not item.get("is_ensemble")
+                assert item["id"] not in expected_daily_ens
+                assert item["id"] not in expected_weekly_ens
+
+        for tf, resp, expected_ens in (
+            ("daily", daily_resp, expected_daily_ens),
+            ("weekly", weekly_resp, expected_weekly_ens),
+        ):
+            chains = resp["chains"]
+            base_builtins = [
+                ch for ch in chains if ch.get("locked_builtin") is True and not ch.get("is_ensemble")
+            ]
+            disc_slots = [ch for ch in chains if ch.get("is_discovery_slot") is True]
+            ens_chains = [ch for ch in chains if ch.get("is_ensemble") is True]
+
+            assert len(base_builtins) == 5, f"Expected 5 locked base formulas in {tf}, got {len(base_builtins)}"
+            assert len(disc_slots) == 2, f"Expected 2 discovery slots in {tf}, got {len(disc_slots)}"
+            assert [ch["id"] for ch in ens_chains] == expected_ens
+
+            if tf == "weekly":
+                assert any(ch["id"] == "btc-weekly-yin-bcd-5" for ch in base_builtins)
+                for bch in base_builtins:
+                    for st in bch["steps"]:
+                        assert st["col_key"] != "DAY"
+                        assert st["col_key"] not in outcome_keys
+
+            for ech in ens_chains:
+                assert ech["locked_builtin"] is True
+                assert ech["is_ensemble"] is True
+                assert ech["pool_mode"] in ("union", "aligned")
+                assert ech["member_count"] in (3, 5)
+                assert ech["name"].startswith("🔒 ")
+
+                eid = ech["id"]
+
+                # Pure activation (read-only selection) must succeed with HTTP 200 without writing to disk
+                act_res = c.post("/api/priority-chains", json={"timeframe": tf, "chain_id": eid})
+                assert act_res.status_code == 200
+                assert act_res.json()["active_chain_id"] == eid
+                assert act_res.json()["active_chain"]["is_ensemble"] is True
+
+                # POST edit / overwrite attempts -> MUST fail with HTTP 400
+                for bad_payload in (
+                    {
+                        "timeframe": tf,
+                        "chain_id": eid,
+                        "steps": [{"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0, "enabled": True}],
+                    },
+                    {"timeframe": tf, "chain_id": eid, "name": "Tampered Ensemble"},
+                    {"timeframe": tf, "chain_id": eid, "min_samples": 9},
+                    {"timeframe": tf, "delete_chain_id": eid},
+                ):
+                    r_post = c.post("/api/priority-chains", json=bad_payload)
+                    assert r_post.status_code == 400, f"Expected 400 for POST mutation on {eid}: {bad_payload}"
+
+                # PUT & DELETE endpoints -> MUST fail with HTTP 400
+                assert (
+                    c.put("/api/priority-chains", json={"timeframe": tf, "chain_id": eid, "name": "Hack"}).status_code
+                    == 400
+                )
+                assert (
+                    c.put(f"/api/priority-chains/{eid}", json={"timeframe": tf, "name": "Hack"}).status_code == 400
+                )
+                assert c.delete("/api/priority-chains", params={"timeframe": tf, "chain_id": eid}).status_code == 400
+                assert c.delete(f"/api/priority-chains/{eid}", params={"timeframe": tf}).status_code == 400
+
+        # Disk file must remain 100% byte-for-byte unchanged
+        disk_bytes_after = chains_file.read_bytes()
+        assert hashlib.sha256(disk_bytes_after).hexdigest() == disk_sha_before
+        assert disk_bytes_after == disk_bytes_before
+
+
+def test_ensemble_7day_btc_weekend_coverage_zero_dropped_and_zero_leakage(tmp_path: Path) -> None:
+    """
+    Verify all 7 days of the BTC week (Mon..Sun including Saturday & Sunday) and all WEEKLY rows:
+      - Execute cleanly on virtual ensembles with 0 dropped days/weeks (100% coverage).
+      - Strictly enforce Walk-Forward `twin_date < target_date` (zero data leakage).
+      - Contain zero Gold references (`XAUUSD`, `KXGOLDD`, `KXGOLDW`).
+      - Integrate seamlessly with `/api/weekly/schedule` and `/api/export/xlsx`.
+    """
+    app = create_app(data_dir=tmp_path / "ensemble_7d_btc")
+    forbidden_gold = ("XAUUSD", "KXGOLDD", "KXGOLDW", "GOLD-FILTER-PRIORITY")
+
+    with TestClient(app) as c:
+        # Test settled Saturday (2026-12-12), settled Sunday (2026-12-13), and pending Sunday (2026-12-20) in DAILY
+        for target_dt, expected_day in (
+            ("2026-12-12", "SATURDAY"),
+            ("2026-12-13", "SUNDAY"),
+            ("2026-12-20", "SUNDAY"),
+        ):
+            for ens_id in ("ens_base3_aligned", "ens_base5_union"):
+                res = c.post(
+                    "/api/auto/run",
+                    json={
+                        "timeframe": "daily",
+                        "chain_id": ens_id,
+                        "target_date": target_dt,
+                        "include_today": False,
+                    },
+                )
+                assert res.status_code == 200
+                raw_txt = res.text
+                assert "NaN" not in raw_txt and "Infinity" not in raw_txt
+                for tok in forbidden_gold:
+                    assert tok not in raw_txt
+
+                body = res.json()
+                assert body["ok"] is True
+                assert body["is_ensemble"] is True
+                assert body["ensemble_id"] == ens_id
+                assert body["target_row"]["day"] == expected_day
+                assert body["predicted_dir"] in ("UP", "DOWN")
+                assert body["final_count"] > 0
+                assert body["final_count"] == len(body["final_rows"])
+
+                for twin in body["final_rows"]:
+                    assert twin["date"] < target_dt, f"Leakage detected: {twin['date']} >= {target_dt}"
+                    assert 1 <= int(twin["overlap_count"]) <= int(body["ensemble_meta"]["total_members"])
+
+                kt = body["kalshi_targets"]
+                assert kt["strict_walk_forward"] is True
+                assert kt["total_twins"] == body["final_count"]
+                for kt_twin in kt["twins"]:
+                    assert kt_twin["date"] < target_dt
+
+        # Verify `/api/weekly/schedule` in DAILY mode includes all 7 weekdays (including SATURDAY & SUNDAY) with 0 dropped
+        sched_daily = c.post(
+            "/api/weekly/schedule",
+            json={
+                "timeframe": "daily",
+                "chain_id": "ens_base5_aligned",
+                "window": "3m",
+                "include_pending_52": True,
+            },
+        ).json()
+        assert sched_daily["ok"] is True
+        assert sched_daily["is_ensemble"] is True
+        assert sched_daily["coverage_pct"] == 100.0
+        assert sched_daily["summary"]["dropped_days"] == 0
+        # 14 complete 7-day weeks = 98 settled days (all 7 days Mon..Sun present in every week)
+        assert sched_daily["summary"]["settled_days"] == 98
+        assert sched_daily["summary"]["settled_days"] == sched_daily["summary"]["settled_weeks_count"] * 7
+        observed_weekdays = {
+            d["day"] for w in sched_daily["weeks"] for d in w["days"] if not d.get("is_pending")
+        }
+        assert {"MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"}.issubset(
+            observed_weekdays
+        )
+
+        # Verify `/api/weekly/schedule` in WEEKLY mode on `weekly_ens_base5_union` has 0 dropped weeks
+        sched_weekly = c.post(
+            "/api/weekly/schedule",
+            json={
+                "timeframe": "weekly",
+                "chain_id": "weekly_ens_base5_union",
+                "window": "1y",
+                "include_pending_52": True,
+            },
+        ).json()
+        assert sched_weekly["ok"] is True
+        assert sched_weekly["is_ensemble"] is True
+        assert sched_weekly["coverage_pct"] == 100.0
+        assert sched_weekly["summary"]["dropped_days"] == 0
+        assert sched_weekly["summary"]["settled_days"] == 52
+
+        # Verify 4-sheet Excel export works directly on a virtual ensemble
+        xlsx_res = c.post(
+            "/api/export/xlsx",
+            json={
+                "mode": "auto",
+                "timeframe": "daily",
+                "chain_id": "ens_base5_aligned",
+                "target_date": "2026-12-13",
+                "include_today": False,
+            },
+        )
+        assert xlsx_res.status_code == 200
+        assert len(xlsx_res.content) > 4000
+
+
+def test_ensemble_union_vs_aligned_pool_invariants_unique_twins_and_overlap_counts(
+    tmp_path: Path,
+) -> None:
+    """
+    Verify mathematical bitmask pool invariants:
+      - Unanimous vote (3/3 or 5/5): Union twin set == Aligned twin set, identical TP1/TP2/TP3 & strike probabilities.
+      - Split majority vote (2/3 or 3/5 or 4/5): Aligned twin set is a subset of Union twin set (`Aligned <= Union`),
+        minority members are marked `EXCLUDED_MINORITY` in Aligned and `INCLUDED` in Union.
+      - 100% deduplicated twin dates (zero duplicate dates) and unbiased Kalshi strike denominator `N = N_UP + N_DOWN`.
+    """
+    app = create_app(data_dir=tmp_path / "ensemble_pool_math")
+    with TestClient(app) as c:
+        # 1. Unanimous 3/3 case on Sunday 2026-12-13 (`ens_base3_union` vs `ens_base3_aligned`)
+        u3 = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_base3_union", "target_date": "2026-12-13"},
+        ).json()
+        a3 = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_base3_aligned", "target_date": "2026-12-13"},
+        ).json()
+        assert u3["ensemble_meta"]["is_unanimous"] is True
+        assert a3["ensemble_meta"]["is_unanimous"] is True
+        u3_dates = [r["date"] for r in u3["final_rows"]]
+        a3_dates = [r["date"] for r in a3["final_rows"]]
+        assert len(u3_dates) == len(set(u3_dates)), "Duplicate twin dates found in Union pool!"
+        assert len(a3_dates) == len(set(a3_dates)), "Duplicate twin dates found in Aligned pool!"
+        assert set(u3_dates) == set(a3_dates), "Union and Aligned pools MUST match when vote is unanimous!"
+        assert u3["kalshi_targets"]["tp1"]["price"] == pytest.approx(a3["kalshi_targets"]["tp1"]["price"], abs=1e-6)
+        assert u3["kalshi_targets"]["tp2"]["price"] == pytest.approx(a3["kalshi_targets"]["tp2"]["price"], abs=1e-6)
+
+        # 2. Split majority 4/5 case on Sunday 2026-12-13 (`ens_base5_union` vs `ens_base5_aligned`)
+        u5 = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_base5_union", "target_date": "2026-12-13"},
+        ).json()
+        a5 = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_base5_aligned", "target_date": "2026-12-13"},
+        ).json()
+        assert u5["predicted_dir"] == a5["predicted_dir"]
+        assert u5["ensemble_meta"]["is_unanimous"] is False
+        assert a5["ensemble_meta"]["agree_count"] < a5["ensemble_meta"]["total_members"]
+
+        u5_dates = [r["date"] for r in u5["final_rows"]]
+        a5_dates = [r["date"] for r in a5["final_rows"]]
+        assert len(u5_dates) == len(set(u5_dates))
+        assert len(a5_dates) == len(set(a5_dates))
+        assert set(a5_dates).issubset(set(u5_dates))
+        assert len(a5_dates) <= len(u5_dates)
+
+        # Minority members must be INCLUDED in Union and EXCLUDED_MINORITY in Aligned
+        assert all(m["status"] == "INCLUDED" for m in u5["ensemble_meta"]["members"])
+        excluded_in_a5 = [m for m in a5["ensemble_meta"]["members"] if m["status"] == "EXCLUDED_MINORITY"]
+        included_in_a5 = [m for m in a5["ensemble_meta"]["members"] if m["status"] == "INCLUDED"]
+        assert len(excluded_in_a5) == (5 - a5["ensemble_meta"]["agree_count"])
+        assert len(included_in_a5) == a5["ensemble_meta"]["agree_count"]
+
+        # Unbiased strike ladder denominator `N = up_twins + down_twins`
+        for payload in (u5, a5):
+            kt = payload["kalshi_targets"]
+            n_pool = kt["up_twins"] + kt["down_twins"]
+            assert kt["total_twins"] == n_pool == payload["final_count"]
+            for srow in kt["strike_ladder"]:
+                assert srow["total_count"] == n_pool
+                assert srow["above_count"] + srow["below_count"] == n_pool
+
+
+def test_ensemble_ref3_dynamic_discovery_reactivity(tmp_path: Path) -> None:
+    """
+    Verify `ens_ref3_union` and `ens_ref3_aligned` dynamically track live changes to `daily_discovery_1` and `daily_discovery_2`
+    while always maintaining an odd 3-member panel (`0` ties, `0` dropped).
+    """
+    app = create_app(data_dir=tmp_path / "ensemble_ref3_dynamic")
+    with TestClient(app) as c:
+        before = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_ref3_union", "target_date": "2026-12-13"},
+        ).json()
+        assert before["ensemble_meta"]["total_members"] == 3
+        assert any(m.get("is_fallback_for_empty_slot") for m in before["ensemble_meta"]["members"])
+
+        # Populate Discovery 1 and Discovery 2 with custom valid predictor formulas
+        r_d1 = c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "daily",
+                "chain_id": "daily_discovery_1",
+                "min_samples": 5,
+                "steps": [
+                    {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0, "enabled": True},
+                    {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0, "enabled": True},
+                ],
+            },
+        )
+        assert r_d1.status_code == 200
+
+        r_d2 = c.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "daily",
+                "chain_id": "daily_discovery_2",
+                "min_samples": 5,
+                "steps": [
+                    {"col_key": "Dom_Elem_1", "mode": "exact", "tolerance": 0, "enabled": True},
+                    {"col_key": "ELE-FINAL-1", "mode": "exact", "tolerance": 0, "enabled": True},
+                ],
+            },
+        )
+        assert r_d2.status_code == 200
+
+        after = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_ref3_union", "target_date": "2026-12-13"},
+        ).json()
+        assert after["ensemble_meta"]["total_members"] == 3
+        member_ids = [m["chain_id"] for m in after["ensemble_meta"]["members"]]
+        assert member_ids == ["btc-daily-multi-1y", "daily_discovery_1", "daily_discovery_2"]
+        assert all(not m.get("is_fallback_for_empty_slot") for m in after["ensemble_meta"]["members"])
+
+        # Confirm `/api/ensemble-leaderboard` also reflects live discovery members on `ens_ref3_*`
+        lb = c.get("/api/ensemble-leaderboard", params={"timeframe": "daily", "target_date": "2026-12-13"}).json()
+        ref3_item = next(it for it in lb["ensembles"] if it["id"] == "ens_ref3_union")
+        assert [m["chain_id"] for m in ref3_item["members"]] == [
+            "btc-daily-multi-1y",
+            "daily_discovery_1",
+            "daily_discovery_2",
+        ]
+
+
+def test_ensemble_leaderboard_endpoint_speed_zero_nan_and_auth_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Verify `GET /api/ensemble-leaderboard`:
+      - Respects `APP_PASSWORD` lock (`HTTP 401` when unauthenticated, `HTTP 200` when authenticated).
+      - Returns all 6 ensembles across all 4 BTC windows in both `daily` (30D/91D/182D/365D) and `weekly` (13W/26W/52W/104W)
+        with `dropped == 0`, `coverage_pct == 100.0`, valid TP1/TP2/Confidence/Twins/PnL/Composite Score, and zero `NaN`/`Infinity`.
+      - Executes in `< 50ms` once dataset & member cache are warm.
+    """
+    import time
+
+    app = create_app(data_dir=tmp_path / "ensemble_lb_perf")
+    with TestClient(app) as c:
+        # 1. APP_PASSWORD protection check
+        monkeypatch.setenv("APP_PASSWORD", "btc-ens-secret-2026")
+        unauth = c.get("/api/ensemble-leaderboard", params={"timeframe": "daily"})
+        assert unauth.status_code == 401
+        monkeypatch.delenv("APP_PASSWORD", raising=False)
+
+        # 2. Warm call + speed & payload integrity audit for DAILY and WEEKLY
+        for tf, expected_codes in (
+            ("daily", ["30D", "91D", "182D", "365D"]),
+            ("weekly", ["13W", "26W", "52W", "104W"]),
+        ):
+            # Initial warm-up request (populates dataset index & 7-member Walk-Forward memoization cache)
+            warm_res = c.get(
+                "/api/ensemble-leaderboard",
+                params={"timeframe": tf, "include_self": False},
+            )
+            assert warm_res.status_code == 200
+            assert "NaN" not in warm_res.text and "Infinity" not in warm_res.text
+
+            # Timed memoized request -> MUST complete in < 50ms
+            t0 = time.perf_counter()
+            fast_res = c.get(
+                "/api/ensemble-leaderboard",
+                params={"timeframe": tf, "include_self": False},
+            )
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            assert fast_res.status_code == 200
+            assert "NaN" not in fast_res.text and "Infinity" not in fast_res.text
+
+            payload = fast_res.json()
+            assert payload["ok"] is True
+            assert payload["timeframe"] == tf
+            assert payload["strict_walk_forward"] is True
+            assert payload["window_codes"] == expected_codes
+            assert len(payload["ensembles"]) == 6
+            assert payload["query_ms"] < 50.0, f"Expected engine query_ms < 50ms in {tf}, got {payload['query_ms']}ms"
+            assert wall_ms < 50.0, f"Expected HTTP call < 50ms in {tf}, got {wall_ms:.2f}ms"
+
+            for item in payload["ensembles"]:
+                assert item["locked_builtin"] is True
+                assert item["is_ensemble"] is True
+                assert item["dropped"] == 0
+                assert item["dropped_days"] == 0
+                assert item["coverage_pct"] == 100.0
+                assert 0.0 <= item["tp1_hit_pct"] <= 100.0
+                assert 0.0 <= item["tp2_hit_pct"] <= 100.0
+                assert 0.0 <= item["avg_confidence_pct"] <= 100.0
+                assert item["avg_unique_twins"] > 0.0
+                assert item["composite_score"] > 0.0
+                assert item["w1_dropped"] == 0 and item["w2_dropped"] == 0
+                assert item["w3_dropped"] == 0 and item["w4_dropped"] == 0
+                assert item["target_preview"]["predicted_dir"] in ("UP", "DOWN")
+                assert item["target_preview"]["unique_twins"] > 0
+
+
+

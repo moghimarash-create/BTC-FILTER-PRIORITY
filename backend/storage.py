@@ -175,6 +175,7 @@ class StorageManager:
         self.profiles_file = self.data_dir / "profiles.json"
         self.formulas_file = self.data_dir / "saved_formulas.json"
         self.chains_file = self.data_dir / "priority_chains.json"
+        self._virtual_active_chain_ids: Dict[str, Optional[str]] = {"daily": None, "weekly": None}
         self.ensure_initialized()
 
     def ensure_initialized(self) -> None:
@@ -550,6 +551,7 @@ class StorageManager:
         from .smart_narrowing import (
             ALL_BUILTIN_CHAIN_IDS,
             ALL_DISCOVERY_SLOT_IDS,
+            ALL_ENSEMBLE_CHAIN_IDS,
             DEFAULT_PRIORITY_CHAINS,
             DEFAULT_WEEKLY_PRIORITY_CHAINS,
             DISCOVERY_SLOT_SPECS,
@@ -569,11 +571,13 @@ class StorageManager:
             if (
                 not cid
                 or cid in ALL_BUILTIN_CHAIN_IDS
+                or cid in ALL_ENSEMBLE_CHAIN_IDS
                 or cid in LEGACY_GOLD_BUILTIN_CHAIN_IDS
                 or bool(c_copy.get("locked_builtin"))
-                or c_copy.get("slot_type") == "builtin"
+                or bool(c_copy.get("is_ensemble"))
+                or c_copy.get("slot_type") in ("builtin", "ensemble")
             ):
-                # Built-ins are always restored verbatim from DEFAULT_*_PRIORITY_CHAINS so obsolete Gold built-ins never reload
+                # Built-ins and virtual ensembles are never stored as user chains on disk
                 continue
             if cid in ALL_DISCOVERY_SLOT_IDS:
                 tf_key, slot_num, _, badge_code = ALL_DISCOVERY_SLOT_IDS[cid]
@@ -627,19 +631,38 @@ class StorageManager:
         return daily_out + weekly_out
 
     def load_chains_state(self, timeframe: str = "daily") -> Dict[str, Any]:
+        from .smart_narrowing import build_virtual_ensemble_chains
+
         self.ensure_initialized()
         tf = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
         with open(self.chains_file, "r", encoding="utf-8") as f:
             state = json.load(f)
 
-        all_chains = self._normalize_and_order_chains(state.get("chains") or [])
-        daily_chains = [c for c in all_chains if c["timeframe"] == "daily"]
-        weekly_chains = [c for c in all_chains if c["timeframe"] == "weekly"]
+        persisted_chains = self._normalize_and_order_chains(state.get("chains") or [])
+        daily_persisted = [c for c in persisted_chains if c["timeframe"] == "daily"]
+        weekly_persisted = [c for c in persisted_chains if c["timeframe"] == "weekly"]
 
-        daily_active_id = str(state.get("active_chain_id") or daily_chains[0]["id"])
+        daily_virtual = build_virtual_ensemble_chains(daily_persisted, timeframe="daily")
+        weekly_virtual = build_virtual_ensemble_chains(weekly_persisted, timeframe="weekly")
+
+        daily_chains = daily_persisted + daily_virtual
+        weekly_chains = weekly_persisted + weekly_virtual
+        all_chains = daily_chains + weekly_chains
+
+        virt_daily = self._virtual_active_chain_ids.get("daily")
+        daily_active_id = (
+            virt_daily
+            if (virt_daily and any(c["id"] == virt_daily for c in daily_chains))
+            else str(state.get("active_chain_id") or daily_chains[0]["id"])
+        )
         daily_active = next((c for c in daily_chains if c["id"] == daily_active_id), daily_chains[0])
 
-        weekly_active_id = str(state.get("active_weekly_chain_id") or weekly_chains[0]["id"])
+        virt_weekly = self._virtual_active_chain_ids.get("weekly")
+        weekly_active_id = (
+            virt_weekly
+            if (virt_weekly and any(c["id"] == virt_weekly for c in weekly_chains))
+            else str(state.get("active_weekly_chain_id") or weekly_chains[0]["id"])
+        )
         weekly_active = next((c for c in weekly_chains if c["id"] == weekly_active_id), weekly_chains[0])
 
         tf_chains = weekly_chains if tf == "weekly" else daily_chains
@@ -671,20 +694,58 @@ class StorageManager:
         from .smart_narrowing import (
             ALL_BUILTIN_CHAIN_IDS,
             ALL_DISCOVERY_SLOT_IDS,
+            ALL_ENSEMBLE_CHAIN_IDS,
             DEFAULT_PRIORITY_CHAINS,
             DEFAULT_WEEKLY_PRIORITY_CHAINS,
+            ENSEMBLE_SPEC_BY_ID,
             PRIORITY_CHAINS_SCHEMA_VERSION,
             build_discovery_slot_title,
             build_empty_discovery_slot,
         )
 
         tf = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
-        full_state = self.load_chains_state(timeframe=tf)
-        all_chains: List[Dict[str, Any]] = list(full_state["all_chains"])
-        daily_active_id = full_state["active_daily_chain_id"]
-        weekly_active_id = full_state["active_weekly_chain_id"]
+        clean_cid = str(chain_id).strip() if chain_id else None
+
+        if delete_chain_id:
+            del_id = str(delete_chain_id).strip()
+            if del_id in ALL_ENSEMBLE_CHAIN_IDS:
+                raise ValueError("فرمول‌های توافقی مجازی قفل هستند و قابل حذف نمی‌باشند.")
+            if del_id in ALL_BUILTIN_CHAIN_IDS:
+                raise ValueError("فرمول‌های پایه پیش‌فرض قفل هستند و قابل حذف نمی‌باشند.")
+
+        has_mutation = any(
+            v is not None for v in (steps, name, method_badge, min_samples, order_mode, max_cap)
+        )
+
+        if clean_cid and clean_cid in ALL_ENSEMBLE_CHAIN_IDS:
+            if has_mutation:
+                raise ValueError(
+                    "فرمول‌های توافقی چندپایه مجازی قفل (Read-Only) هستند و قابل ویرایش یا بازنویسی نمی‌باشند."
+                )
+            # Pure in-memory activation of virtual ensemble: ZERO writes/mutations to priority_chains.json!
+            ens_spec = ENSEMBLE_SPEC_BY_ID[clean_cid]
+            eff_tf = "weekly" if ens_spec["timeframe"] == "weekly" else "daily"
+            self._virtual_active_chain_ids[eff_tf] = clean_cid
+            return self.load_chains_state(timeframe=eff_tf)
+
+        if clean_cid and clean_cid in ALL_BUILTIN_CHAIN_IDS and has_mutation:
+            raise ValueError(
+                "فرمول‌های پایه پیش‌فرض قفل هستند و قابل بازنویسی نمی‌باشند؛ تغییرات را در «فرمول کشف ۱»، «فرمول کشف ۲» یا «فرمول جدید» ذخیره کنید."
+            )
+
+        self.ensure_initialized()
+        with open(self.chains_file, "r", encoding="utf-8") as f:
+            disk_state = json.load(f)
+
+        persisted_chains = self._normalize_and_order_chains(disk_state.get("chains") or [])
+        daily_persisted = [c for c in persisted_chains if c["timeframe"] == "daily"]
+        weekly_persisted = [c for c in persisted_chains if c["timeframe"] == "weekly"]
+        daily_active_id = str(disk_state.get("active_chain_id") or daily_persisted[0]["id"])
+        weekly_active_id = str(disk_state.get("active_weekly_chain_id") or weekly_persisted[0]["id"])
+        all_chains: List[Dict[str, Any]] = list(persisted_chains)
 
         if reset_defaults:
+            self._virtual_active_chain_ids[tf] = None
             other_tf_chains = [c for c in all_chains if c.get("timeframe") != tf]
             normalized = self._normalize_and_order_chains(other_tf_chains)
             if tf == "weekly":
@@ -704,9 +765,6 @@ class StorageManager:
 
         if delete_chain_id:
             del_id = str(delete_chain_id).strip()
-            if del_id in ALL_BUILTIN_CHAIN_IDS:
-                raise ValueError("فرمول‌های پایه پیش‌فرض قفل هستند و قابل حذف نمی‌باشند.")
-
             if del_id in ALL_DISCOVERY_SLOT_IDS:
                 slot_tf, _, _, _ = ALL_DISCOVERY_SLOT_IDS[del_id]
                 all_chains = [
@@ -744,20 +802,17 @@ class StorageManager:
             )
             return self.load_chains_state(timeframe=eff_tf if eff_tf in ("daily", "weekly") else tf)
 
-        has_mutation = any(
-            v is not None for v in (steps, name, method_badge, min_samples, order_mode, max_cap)
-        )
-
-        # Pure activation request (no mutation fields passed)
-        if chain_id and not has_mutation:
-            target_ch = next((c for c in all_chains if c["id"] == chain_id), None)
+        # Pure activation request for a persisted chain (no mutation fields passed)
+        if clean_cid and not has_mutation:
+            target_ch = next((c for c in all_chains if c["id"] == clean_cid), None)
             if target_ch is None:
-                raise KeyError(f"فرمول اولویت '{chain_id}' یافت نشد.")
+                raise KeyError(f"فرمول اولویت '{clean_cid}' یافت نشد.")
             eff_tf = "weekly" if str(target_ch.get("timeframe") or tf).lower() == "weekly" else "daily"
+            self._virtual_active_chain_ids[eff_tf] = None
             if eff_tf == "weekly":
-                weekly_active_id = chain_id
+                weekly_active_id = clean_cid
             else:
-                daily_active_id = chain_id
+                daily_active_id = clean_cid
             self._write_json_atomic(
                 self.chains_file,
                 {
@@ -769,30 +824,25 @@ class StorageManager:
             )
             return self.load_chains_state(timeframe=eff_tf)
 
-        # Strict lock guard: built-in base formulas can NEVER be overwritten!
-        if chain_id and chain_id in ALL_BUILTIN_CHAIN_IDS:
-            raise ValueError(
-                "فرمول‌های پایه پیش‌فرض قفل هستند و قابل بازنویسی نمی‌باشند؛ تغییرات را در «فرمول کشف ۱»، «فرمول کشف ۲» یا «فرمول جدید» ذخیره کنید."
-            )
-
         # Saving into permanent Discovery Slot 1 or Discovery Slot 2
-        if chain_id and chain_id in ALL_DISCOVERY_SLOT_IDS:
-            slot_tf, slot_num, _, badge_code = ALL_DISCOVERY_SLOT_IDS[chain_id]
-            existing_slot = next((c for c in all_chains if c["id"] == chain_id), None) or build_empty_discovery_slot(chain_id)
+        if clean_cid and clean_cid in ALL_DISCOVERY_SLOT_IDS:
+            slot_tf, slot_num, _, badge_code = ALL_DISCOVERY_SLOT_IDS[clean_cid]
+            self._virtual_active_chain_ids[slot_tf] = None
+            existing_slot = next((c for c in all_chains if c["id"] == clean_cid), None) or build_empty_discovery_slot(clean_cid)
             eff_steps = steps if steps is not None else list(existing_slot.get("steps") or [])
             is_emp = len(eff_steps) == 0
             if is_emp:
-                updated_slot = build_empty_discovery_slot(chain_id)
+                updated_slot = build_empty_discovery_slot(clean_cid)
             else:
                 updated_slot = {
-                    "id": chain_id,
+                    "id": clean_cid,
                     "timeframe": slot_tf,
                     "locked_builtin": False,
                     "is_discovery_slot": True,
                     "discovery_slot": slot_num,
                     "is_empty": False,
                     "slot_type": f"discovery_{slot_num}",
-                    "name": build_discovery_slot_title(chain_id, eff_steps, name),
+                    "name": build_discovery_slot_title(clean_cid, eff_steps, name),
                     "method_badge": method_badge or existing_slot.get("method_badge") or badge_code,
                     "order_mode": order_mode or existing_slot.get("order_mode") or "priority",
                     "min_samples": int(
@@ -807,11 +857,11 @@ class StorageManager:
                     ),
                     "steps": eff_steps,
                 }
-            all_chains = [updated_slot if c["id"] == chain_id else c for c in all_chains]
+            all_chains = [updated_slot if c["id"] == clean_cid else c for c in all_chains]
             if slot_tf == "weekly":
-                weekly_active_id = chain_id
+                weekly_active_id = clean_cid
             else:
-                daily_active_id = chain_id
+                daily_active_id = clean_cid
             normalized = self._normalize_and_order_chains(all_chains)
             self._write_json_atomic(
                 self.chains_file,
@@ -826,7 +876,7 @@ class StorageManager:
 
         # Updating an existing custom chain or appending a brand-new custom chain (+ فرمول جدید)
         prefix = "custom-w" if tf == "weekly" else "custom"
-        cid = chain_id or f"{prefix}-{uuid.uuid4().hex[:6]}"
+        cid = clean_cid or f"{prefix}-{uuid.uuid4().hex[:6]}"
         existing = next((c for c in all_chains if c["id"] == cid), None)
         if existing:
             if existing.get("locked_builtin"):
@@ -880,6 +930,7 @@ class StorageManager:
                 }
             )
 
+        self._virtual_active_chain_ids[tf] = None
         if tf == "weekly":
             weekly_active_id = cid
         else:

@@ -231,6 +231,10 @@ export interface KalshiTwinPoint {
   projected_close_pct: number;
   projected_close_dollar: number;
   weight?: number;
+  overlap_count?: number;
+  overlap_denominator?: number;
+  all_members_overlap_count?: number;
+  total_members?: number;
   matched_formulas?: string[];
   formula_slots?: string[];
   winning_slots?: string[];
@@ -262,6 +266,8 @@ export interface KalshiConsensusMeta {
   is_full_3of3: boolean;
   vote_rule: string;
   badge_text: string;
+  pool_mode?: string;
+  ensemble_id?: string;
   winning_slots: string[];
   per_formula: KalshiConsensusFormulaStat[];
 }
@@ -350,6 +356,11 @@ export interface RowSummary {
   projected_close_pct?: number | null;
   projected_close_dollar?: number | null;
   projected_close?: number | null;
+  overlap_count?: number;
+  overlap_denominator?: number;
+  all_members_overlap_count?: number;
+  total_members?: number;
+  matched_formulas?: string[];
 }
 
 export interface ManualDayResponse {
@@ -415,16 +426,75 @@ export interface PriorityChain {
   id: string;
   timeframe?: TimeframeMode;
   locked_builtin?: boolean;
+  is_ensemble?: boolean;
+  ensemble_group?: 'base3' | 'ref3' | 'base5' | string;
+  pool_mode?: 'union' | 'aligned' | string;
+  member_count?: number;
+  member_ids?: string[];
+  member_slot_ids?: string[];
   is_discovery_slot?: boolean;
   discovery_slot?: number;
   is_empty?: boolean;
-  slot_type?: 'builtin' | 'discovery_1' | 'discovery_2' | 'custom' | string;
+  slot_type?: 'builtin' | 'ensemble' | 'discovery_1' | 'discovery_2' | 'custom' | string;
   name: string;
   method_badge: string;
   order_mode?: 'priority' | 'largest_freq';
   min_samples: number;
   max_cap?: number | null;
   steps: ChainStep[];
+}
+
+export interface EnsembleMemberTrace {
+  member_index: number;
+  chain_id: string;
+  slot_id: string;
+  slot_type: string;
+  short_label: string;
+  name: string;
+  method_badge: string;
+  is_fallback_for_empty_slot?: boolean;
+  predicted_dir: 'UP' | 'DOWN';
+  is_aligned: boolean;
+  status: 'INCLUDED' | 'EXCLUDED_MINORITY';
+  pool_status: 'INCLUDED' | 'EXCLUDED_MINORITY';
+  status_label: string;
+  up_count: number;
+  down_count: number;
+  final_count: number;
+  confidence_pct: number;
+  win_rate_pct: number;
+  applied_steps: number;
+  skipped_steps: number;
+  applied_summary: string[];
+  applied_preview?: string;
+  tie_broken_by?: string | null;
+  max_twin_date?: string | null;
+}
+
+export interface EnsembleMetaPayload {
+  ensemble_id: string;
+  name: string;
+  method_badge: string;
+  timeframe: TimeframeMode;
+  ensemble_group: 'base3' | 'ref3' | 'base5' | string;
+  pool_mode: 'union' | 'aligned' | string;
+  predicted_dir: 'UP' | 'DOWN';
+  up_votes: number;
+  down_votes: number;
+  agree_count: number;
+  total_members: number;
+  included_members_count: number;
+  excluded_members_count: number;
+  is_unanimous: boolean;
+  badge_text: string;
+  unique_twins_count: number;
+  up_twins: number;
+  down_twins: number;
+  pool_win_rate_pct: number;
+  raw_member_twins_sum: number;
+  raw_all_members_twins_sum: number;
+  duplicates_removed_count: number;
+  members: EnsembleMemberTrace[];
 }
 
 export interface FormulaConsensusItem {
@@ -477,6 +547,9 @@ export interface ConsensusWindowScorecard {
 export interface ConsensusBreakdownSummary {
   k_active: number;
   use_consensus: boolean;
+  is_ensemble?: boolean;
+  ensemble_id?: string | null;
+  pool_mode?: string | null;
   full_3of3: ConsensusTierStats;
   majority_2of3: ConsensusTierStats;
   unanimous_kofk: ConsensusTierStats;
@@ -535,6 +608,11 @@ export interface AutoRunResponse {
   max_cap?: number | null;
   order_mode?: string;
   method_badge: string;
+  is_ensemble?: boolean;
+  ensemble_id?: string | null;
+  pool_mode?: 'union' | 'aligned' | string | null;
+  ensemble_meta?: EnsembleMetaPayload | null;
+  member_trace?: EnsembleMemberTrace[] | null;
   use_consensus?: boolean;
   target_row: RowSummary;
   predicted_dir: 'UP' | 'DOWN';
@@ -643,6 +721,9 @@ export interface WeeklyScheduleResponse {
   query_ms: number;
   window: string;
   order_mode?: string;
+  is_ensemble?: boolean;
+  ensemble_id?: string | null;
+  pool_mode?: 'union' | 'aligned' | string | null;
   use_consensus?: boolean;
   scaling_mode?: KalshiScalingMode;
   min_samples: number;
@@ -651,6 +732,9 @@ export interface WeeklyScheduleResponse {
   start_date?: string;
   last_settled_date?: string;
   summary: {
+    is_ensemble?: boolean;
+    ensemble_id?: string | null;
+    pool_mode?: 'union' | 'aligned' | string | null;
     use_consensus?: boolean;
     k_active_formulas?: number;
     settled_days: number;
@@ -785,6 +869,135 @@ export interface OptimizerResponse {
   short_window_label?: string;
   long_window_label?: string;
   chains: OptimizedChainCandidate[];
+}
+
+export interface EnsembleLeaderboardWindowStats {
+  slot: string;
+  key: string;
+  code: string;
+  label: string;
+  wins: number;
+  losses: number;
+  days: number;
+  dropped: number;
+  coverage_pct: number;
+  win_rate_pct: number;
+  pnl_usd: number;
+  tp1_hits: number;
+  tp1_hit_pct: number;
+  tp2_hits: number;
+  tp2_hit_pct: number;
+  avg_confidence_pct: number;
+  avg_unique_twins: number;
+  unanimous_days: number;
+  unanimous_wins: number;
+  unanimous_win_rate_pct: number;
+}
+
+export interface EnsembleTargetPreview {
+  target_date: string;
+  include_self: boolean;
+  predicted_dir: 'UP' | 'DOWN';
+  up_votes: number;
+  down_votes: number;
+  agree_count: number;
+  total_members: number;
+  is_unanimous: boolean;
+  badge_text: string;
+  pool_mode: 'union' | 'aligned' | string;
+  unique_twins: number;
+  up_twins: number;
+  down_twins: number;
+  win_rate_pct: number;
+  raw_member_twins_sum: number;
+  duplicates_removed: number;
+  base_price: number;
+  tp1_price: number | null;
+  tp2_price: number | null;
+  tp3_price: number | null;
+  adverse_price: number | null;
+}
+
+export interface EnsembleLeaderboardItem {
+  rank: number;
+  id: string;
+  ensemble_id: string;
+  name: string;
+  method_badge: string;
+  timeframe: TimeframeMode;
+  locked_builtin: boolean;
+  is_ensemble: boolean;
+  is_active: boolean;
+  ensemble_group: 'base3' | 'ref3' | 'base5' | string;
+  pool_mode: 'union' | 'aligned' | string;
+  member_count: number;
+  members: Array<{
+    member_index: number;
+    chain_id: string;
+    slot_id: string;
+    short_label: string;
+    method_badge: string;
+    is_fallback_for_empty_slot: boolean;
+  }>;
+  dropped: number;
+  dropped_days: number;
+  coverage_pct: number;
+  composite_score: number;
+  tp1_hit_pct: number;
+  tp2_hit_pct: number;
+  avg_confidence_pct: number;
+  avg_unique_twins: number;
+  pnl_1y_usd: number;
+  w1_key: string;
+  w2_key: string;
+  w3_key: string;
+  w4_key: string;
+  w1_code: string;
+  w2_code: string;
+  w3_code: string;
+  w4_code: string;
+  w1_label: string;
+  w2_label: string;
+  w3_label: string;
+  w4_label: string;
+  w1_win_rate: number;
+  w1_wins: number;
+  w1_days: number;
+  w1_dropped: number;
+  w1_pnl_usd: number;
+  w2_win_rate: number;
+  w2_wins: number;
+  w2_days: number;
+  w2_dropped: number;
+  w2_pnl_usd: number;
+  w3_win_rate: number;
+  w3_wins: number;
+  w3_days: number;
+  w3_dropped: number;
+  w3_pnl_usd: number;
+  w4_win_rate: number;
+  w4_wins: number;
+  w4_days: number;
+  w4_dropped: number;
+  w4_pnl_usd: number;
+  windows: Record<string, EnsembleLeaderboardWindowStats>;
+  target_preview: EnsembleTargetPreview;
+}
+
+export interface EnsembleLeaderboardResponse {
+  ok: boolean;
+  profile_id: string;
+  query_ms: number;
+  timeframe: TimeframeMode;
+  target_date: string;
+  include_self: boolean;
+  strict_walk_forward: boolean;
+  active_chain_id?: string | null;
+  cached_members_count: number;
+  window_keys: string[];
+  window_codes: string[];
+  window_labels: string[];
+  ensembles: EnsembleLeaderboardItem[];
 }
 
 // ---- Level 2: Official Kalshi Trade API v2 Live Board, Account, Portfolio & Execution Types ----
