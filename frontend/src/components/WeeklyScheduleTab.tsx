@@ -78,10 +78,11 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
     try {
       const res = await api.runAutoNarrowing({
         profile_id: profileId,
+        chain_id: activeChain?.id,
         timeframe,
         target_date: dateStr,
         include_today: false,
-        use_consensus: true,
+        use_consensus: false,
         scaling_mode: scalingMode,
         strike_step: resolvedStrikeStep,
       });
@@ -392,6 +393,7 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                               <KalshiTargetLadderPanel
                                 kalshi={detail.kalshi_targets}
                                 profileId={data?.profile_id}
+                                chainId={activeChain?.id}
                                 timeframe={timeframe}
                                 onSwitchTimeframe={onSwitchTimeframe}
                                 sourceMode="auto"

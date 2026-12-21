@@ -202,6 +202,15 @@ export interface KalshiStrikeRow {
   fair_yes_cents: number;
   fair_no_cents: number;
   fair_bracket_cents: number;
+  fair_value_cents?: number;
+  simulator_side?: 'YES' | 'NO';
+  simulator_market_cents?: number;
+  net_edge_cents?: number;
+  raw_quarter_kelly_pct?: number;
+  adjusted_quarter_kelly_pct?: number;
+  raw_recommended_contracts?: number;
+  recommended_contracts?: number;
+  consensus_multiplier?: number;
   is_center: boolean;
   tags: string[];
   actual_settled_above: boolean | null;
@@ -272,6 +281,43 @@ export interface KalshiConsensusMeta {
   per_formula: KalshiConsensusFormulaStat[];
 }
 
+export type KalshiConsensusSizingTier = 'FULL' | 'STRONG' | 'CAUTIOUS' | 'CONTRARIAN';
+
+export interface KalshiConsensusSizing {
+  enabled: boolean;
+  is_ensemble: boolean;
+  tier: KalshiConsensusSizingTier | string;
+  agree_count: number;
+  total_members: number;
+  vote_ratio: string;
+  predicted_dir: 'UP' | 'DOWN';
+  ref_consensus_dir?: 'UP' | 'DOWN';
+  ref_agree_count?: number;
+  ref_total_members?: number;
+  aligned_with_ref_majority?: boolean;
+  multiplier: number;
+  effective_multiplier: number;
+  raw_anchor_weight_pct: number;
+  raw_sniper_weight_pct: number;
+  anchor_weight_pct: number;
+  sniper_weight_pct: number;
+  barbell_split_label: string;
+  raw_barbell_split_label: string;
+  badge_text: string;
+  strict_walk_forward?: boolean;
+  dropped?: number;
+  target_date?: string;
+  timeframe?: TimeframeMode;
+  ensemble_id?: string | null;
+  reference_votes?: Array<{
+    short_label: string;
+    chain_id: string;
+    predicted_dir: 'UP' | 'DOWN';
+    is_aligned: boolean;
+    is_fallback_for_empty_slot?: boolean;
+  }>;
+}
+
 export interface KalshiTargetsPayload {
   timeframe?: TimeframeMode;
   target_date: string;
@@ -298,6 +344,8 @@ export interface KalshiTargetsPayload {
   equal_weight_consensus?: boolean;
   k_active_formulas?: number;
   consensus_meta?: KalshiConsensusMeta | null;
+  consensus_sizing_enabled?: boolean;
+  consensus_sizing?: KalshiConsensusSizing | null;
   k_center: number;
   tp1: KalshiTargetLevel | null;
   tp2: KalshiTargetLevel | null;
@@ -1138,9 +1186,17 @@ export interface KalshiFeeEdgeMetrics {
   full_kelly: number;
   quarter_kelly: number;
   quarter_kelly_pct: number;
+  raw_quarter_kelly?: number;
+  raw_quarter_kelly_pct?: number;
+  adjusted_quarter_kelly?: number;
+  adjusted_quarter_kelly_pct?: number;
   is_positive_net_edge: boolean;
+  raw_recommended_contracts?: number;
+  raw_recommended_cost_usd?: number;
   recommended_contracts: number;
   recommended_cost_usd: number;
+  consensus_multiplier?: number;
+  effective_max_order_usd?: number;
   unit_fee_dollars?: number;
   unit_net_edge_cents?: number | null;
 }
@@ -1183,6 +1239,12 @@ export interface KalshiLiveMarketRow {
   fair_no_prob: number;
   fair_yes_cents: number;
   fair_no_cents: number;
+  fair_value_cents?: number;
+  net_edge_cents?: number | null;
+  raw_quarter_kelly_pct?: number;
+  adjusted_quarter_kelly_pct?: number;
+  raw_recommended_contracts?: number;
+  recommended_contracts?: number;
   yes_metrics: KalshiFeeEdgeMetrics;
   no_metrics: KalshiFeeEdgeMetrics;
   signal_side: 'YES' | 'NO';
@@ -1299,12 +1361,15 @@ export interface KalshiBarbellLeg {
   suggested_auto_tp_cents?: number | null;
   auto_tp_enabled?: boolean;
   contracts: number;
+  raw_contracts?: number;
   fee_dollars: number;
   total_cost_usd: number;
   max_payout_usd: number;
   max_profit_usd: number;
   net_edge_cents: number | null;
   quarter_kelly_pct: number;
+  raw_quarter_kelly_pct?: number;
+  adjusted_quarter_kelly_pct?: number;
   win_twins: number;
   total_twins: number;
 }
@@ -1313,8 +1378,23 @@ export interface KalshiBarbellRecommendation {
   available: boolean;
   side: 'YES' | 'NO';
   reason: string | null;
+  consensus_sizing_enabled?: boolean;
+  consensus_tier?: KalshiConsensusSizingTier | string;
+  consensus_multiplier?: number;
+  effective_multiplier?: number;
+  consensus_badge_text?: string;
+  vote_ratio?: string;
+  anchor_weight_pct?: number;
+  sniper_weight_pct?: number;
+  raw_anchor_weight_pct?: number;
+  raw_sniper_weight_pct?: number;
+  split_label?: string;
+  effective_max_budget_usd?: number;
   safe_anchor: KalshiBarbellLeg | null;
   sniper_leg: KalshiBarbellLeg | null;
+  anchor_contracts?: number;
+  sniper_contracts?: number;
+  total_budget_usd?: number;
   total_cost_usd: number;
   total_fee_usd: number;
   total_max_payout_usd: number;
@@ -1357,6 +1437,8 @@ export interface KalshiLiveMarketsResponse {
   base_price: number;
   base_price_source?: KalshiBasePriceSource;
   consensus_meta?: KalshiConsensusMeta | null;
+  consensus_sizing_enabled?: boolean;
+  consensus_sizing?: KalshiConsensusSizing | null;
   duplicate_event_guard?: KalshiDuplicateEventGuard | null;
   updated_kalshi_targets?: KalshiTargetsPayload | null;
   total_twins: number;
@@ -1366,6 +1448,9 @@ export interface KalshiLiveMarketsResponse {
     mode: KalshiExecutionMode;
     bankroll_usd: number;
     max_order_usd: number;
+    effective_max_order_usd?: number;
+    consensus_sizing_enabled?: boolean;
+    consensus_multiplier?: number;
     max_daily_exposure_usd: number;
     today_exposure_usd: number;
     remaining_daily_exposure_usd: number;

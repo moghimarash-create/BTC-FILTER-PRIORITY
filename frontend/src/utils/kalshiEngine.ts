@@ -537,6 +537,174 @@ export function computeKalshiFeeAdjustedMetrics(opts: {
   };
 }
 
+export function computeConsensusScaledStrikeSizing(opts: {
+  fairCents: number;
+  marketCentsRaw: string | number | null | undefined;
+  bankrollUsd?: number;
+  maxOrderUsd?: number;
+  remainingDailyExposureUsd?: number;
+  consensusMultiplier?: number;
+  isMaker?: boolean;
+}): {
+  valid: boolean;
+  marketCents: number | null;
+  grossEdgeCents: number | null;
+  netEdgeCents: number | null;
+  feePerContractCents: number;
+  rawQuarterKellyPct: number;
+  adjustedQuarterKellyPct: number;
+  rawRecommendedContracts: number;
+  recommendedContracts: number;
+  isPositiveNetEdge: boolean;
+} {
+  if (
+    opts.marketCentsRaw === null ||
+    opts.marketCentsRaw === undefined ||
+    String(opts.marketCentsRaw).trim() === ''
+  ) {
+    return {
+      valid: false,
+      marketCents: null,
+      grossEdgeCents: null,
+      netEdgeCents: null,
+      feePerContractCents: 0,
+      rawQuarterKellyPct: 0,
+      adjustedQuarterKellyPct: 0,
+      rawRecommendedContracts: 0,
+      recommendedContracts: 0,
+      isPositiveNetEdge: false,
+    };
+  }
+  const m = Number(opts.marketCentsRaw);
+  if (!Number.isFinite(m) || m < 1 || m > 99) {
+    return {
+      valid: false,
+      marketCents: null,
+      grossEdgeCents: null,
+      netEdgeCents: null,
+      feePerContractCents: 0,
+      rawQuarterKellyPct: 0,
+      adjustedQuarterKellyPct: 0,
+      rawRecommendedContracts: 0,
+      recommendedContracts: 0,
+      isPositiveNetEdge: false,
+    };
+  }
+
+  const pCents = Math.round(m);
+  const priceDollars = roundTo(pCents / 100.0, 4);
+  const fp = Math.max(0, Math.min(1, (Number(opts.fairCents) || 0) / 100.0));
+  const bankroll = Math.max(0, Number(opts.bankrollUsd ?? 1000));
+  const maxOrder = Math.max(0, Number(opts.maxOrderUsd ?? 50));
+  const remExp = Math.max(0, Number(opts.remainingDailyExposureUsd ?? 200));
+  const effMult = Math.max(0, Math.min(1, Number(opts.consensusMultiplier ?? 1)));
+  const isMaker = Boolean(opts.isMaker);
+  const feeRate = isMaker ? 0.0175 : 0.07;
+
+  const unitMet = computeKalshiFeeAdjustedMetrics({
+    fairCents: opts.fairCents,
+    priceCents: pCents,
+    contracts: 1,
+    isMaker,
+  });
+
+  const asymEffCost = priceDollars + feeRate * priceDollars * (1.0 - priceDollars);
+  if (fp <= asymEffCost || asymEffCost >= 1.0 || bankroll <= 0) {
+    return {
+      valid: true,
+      marketCents: pCents,
+      grossEdgeCents: unitMet.grossEdgeCents,
+      netEdgeCents: unitMet.netEdgeCents,
+      feePerContractCents: roundTo(unitMet.activeFeeDollars * 100.0, 2),
+      rawQuarterKellyPct: 0,
+      adjustedQuarterKellyPct: 0,
+      rawRecommendedContracts: 0,
+      recommendedContracts: 0,
+      isPositiveNetEdge: false,
+    };
+  }
+
+  const asymQk = 0.25 * ((fp - asymEffCost) / (1.0 - asymEffCost));
+
+  const solveForMult = (mVal: number) => {
+    if (mVal <= 0) return { cnt: 0, met: null as ReturnType<typeof computeKalshiFeeAdjustedMetrics> | null };
+    const effMaxOrd = maxOrder * mVal;
+    const usableCap = Math.max(0, Math.min(bankroll * (asymQk * mVal), effMaxOrd, remExp, bankroll));
+    let candC = priceDollars > 0 ? Math.floor(usableCap / priceDollars) : 0;
+    const hardLimit = Math.max(0, Math.min(effMaxOrd, remExp, bankroll));
+    while (candC > 0) {
+      const feeC = Math.ceil(feeRate * candC * priceDollars * (1.0 - priceDollars) * 100.0 - 1e-12) / 100.0;
+      const outlay = roundTo(candC * priceDollars + feeC, 2);
+      const effC = priceDollars + feeC / candC;
+      if (outlay <= hardLimit + 1e-9 && fp > effC) {
+        return {
+          cnt: candC,
+          met: computeKalshiFeeAdjustedMetrics({
+            fairCents: opts.fairCents,
+            priceCents: pCents,
+            contracts: candC,
+            isMaker,
+          }),
+        };
+      }
+      candC -= 1;
+    }
+    return { cnt: 0, met: null };
+  };
+
+  const rawSolved = solveForMult(1.0);
+  if (rawSolved.cnt <= 0 || !rawSolved.met) {
+    if (unitMet.isPositiveNetEdge) {
+      const rawQkPct = unitMet.quarterKellyPct;
+      const adjQkPct = roundTo(rawQkPct * effMult, 2);
+      return {
+        valid: true,
+        marketCents: pCents,
+        grossEdgeCents: unitMet.grossEdgeCents,
+        netEdgeCents: unitMet.netEdgeCents,
+        feePerContractCents: roundTo(unitMet.activeFeeDollars * 100.0, 2),
+        rawQuarterKellyPct: rawQkPct,
+        adjustedQuarterKellyPct: adjQkPct,
+        rawRecommendedContracts: 0,
+        recommendedContracts: 0,
+        isPositiveNetEdge: true,
+      };
+    }
+    return {
+      valid: true,
+      marketCents: pCents,
+      grossEdgeCents: unitMet.grossEdgeCents,
+      netEdgeCents: unitMet.netEdgeCents,
+      feePerContractCents: roundTo(unitMet.activeFeeDollars * 100.0, 2),
+      rawQuarterKellyPct: 0,
+      adjustedQuarterKellyPct: 0,
+      rawRecommendedContracts: 0,
+      recommendedContracts: 0,
+      isPositiveNetEdge: false,
+    };
+  }
+
+  const adjCnt =
+    Math.abs(effMult - 1.0) < 1e-9
+      ? rawSolved.cnt
+      : Math.min(rawSolved.cnt, solveForMult(effMult).cnt);
+  const rawQkPct = rawSolved.met.quarterKellyPct;
+  const adjQkPct = roundTo(rawQkPct * effMult, 2);
+
+  return {
+    valid: true,
+    marketCents: pCents,
+    grossEdgeCents: rawSolved.met.grossEdgeCents,
+    netEdgeCents: rawSolved.met.netEdgeCents,
+    feePerContractCents: roundTo((rawSolved.met.activeFeeDollars / rawSolved.cnt) * 100.0, 2),
+    rawQuarterKellyPct: rawQkPct,
+    adjustedQuarterKellyPct: adjQkPct,
+    rawRecommendedContracts: rawSolved.cnt,
+    recommendedContracts: adjCnt,
+    isPositiveNetEdge: true,
+  };
+}
+
 export function previewKalshiV2OrderConversion(opts: {
   action: 'buy' | 'sell';
   outcome: 'YES' | 'NO';

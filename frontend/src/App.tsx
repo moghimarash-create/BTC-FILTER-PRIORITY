@@ -33,9 +33,21 @@ interface WorkingChainDraft {
 }
 
 export const App: React.FC = () => {
-  const [timeframe, setTimeframe] = useState<TimeframeMode>('daily');
+  const [timeframe, setTimeframe] = useState<TimeframeMode>(() => {
+    try {
+      const qTf = new URLSearchParams(window.location.search).get('tf');
+      if (qTf === 'weekly' || qTf === 'daily') return qTf;
+    } catch {
+      // ignore
+    }
+    return 'daily';
+  });
   const [activeTab, setActiveTabState] = useState<ActiveTab>(() => {
     try {
+      const qTab = new URLSearchParams(window.location.search).get('tab');
+      if (qTab === 'manual' || qTab === 'auto' || qTab === 'weekly' || qTab === 'optimizer') {
+        return qTab;
+      }
       const saved = window.localStorage.getItem('btc_filter_priority_active_tab');
       if (saved === 'manual' || saved === 'auto' || saved === 'weekly' || saved === 'optimizer') {
         return saved;
@@ -224,6 +236,11 @@ export const App: React.FC = () => {
         api.getPriorityChains('weekly'),
         api.getAuthStatus().catch(() => ({ auth_enabled: false, authenticated: true })),
       ]);
+      const urlParams = new URLSearchParams(window.location.search);
+      const qTf: TimeframeMode = urlParams.get('tf') === 'weekly' ? 'weekly' : 'daily';
+      const qDate = (urlParams.get('date') || '').trim();
+      const qChain = (urlParams.get('chain') || '').trim();
+
       setAuthEnabled(Boolean(authRes.auth_enabled));
       setAllColumns(schemaRes.columns);
       setProfiles(profRes.profiles);
@@ -231,10 +248,17 @@ export const App: React.FC = () => {
       setHasServiceAccountEnv(profRes.has_service_account_env);
       if (profRes.active_audit) {
         setAudit(profRes.active_audit);
-        setTargetDate(
-          profRes.active_audit.last_settled_date || profRes.active_audit.max_date || '2026-12-13'
-        );
       }
+
+      const effDailyActiveId =
+        qTf === 'daily' && qChain && dailyChainRes.chains.some((c) => c.id === qChain)
+          ? qChain
+          : dailyChainRes.active_chain_id;
+      const effWeeklyActiveId =
+        qTf === 'weekly' && qChain && weeklyChainRes.chains.some((c) => c.id === qChain)
+          ? qChain
+          : weeklyChainRes.active_chain_id;
+
       setChainsByTf({
         daily: dailyChainRes.chains,
         weekly: weeklyChainRes.chains,
@@ -244,13 +268,42 @@ export const App: React.FC = () => {
         weekly: weeklyChainRes.column_defaults || {},
       });
       setActiveChainIdByTf({
-        daily: dailyChainRes.active_chain_id,
-        weekly: weeklyChainRes.active_chain_id,
+        daily: effDailyActiveId,
+        weekly: effWeeklyActiveId,
       });
-      setChains(dailyChainRes.chains);
-      setActiveChainId(dailyChainRes.active_chain_id);
-      setWorkingDraft(null);
-      setMinSamples(dailyChainRes.active_chain?.min_samples ?? 5);
+
+      if (qTf === 'weekly') {
+        const chosenW =
+          weeklyChainRes.chains.find((c) => c.id === effWeeklyActiveId) || weeklyChainRes.active_chain;
+        setTimeframe('weekly');
+        setChains(weeklyChainRes.chains);
+        setActiveChainId(effWeeklyActiveId);
+        setWorkingDraft(null);
+        setMinSamples(chosenW?.min_samples ?? 4);
+        setDayFilter('ALL');
+        setKalshiStrikeStep(500);
+        setWeeklyWindow('3m');
+        setTargetDate(
+          qDate ||
+            profRes.active_audit?.weekly_first_pending_date ||
+            profRes.active_audit?.weekly_last_settled_date ||
+            '2026-12-20'
+        );
+      } else {
+        const chosenD =
+          dailyChainRes.chains.find((c) => c.id === effDailyActiveId) || dailyChainRes.active_chain;
+        setTimeframe('daily');
+        setChains(dailyChainRes.chains);
+        setActiveChainId(effDailyActiveId);
+        setWorkingDraft(null);
+        setMinSamples(chosenD?.min_samples ?? 5);
+        setTargetDate(
+          qDate ||
+            profRes.active_audit?.last_settled_date ||
+            profRes.active_audit?.max_date ||
+            '2026-12-13'
+        );
+      }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در راه‌اندازی اولیه', true);
     }
@@ -307,14 +360,14 @@ export const App: React.FC = () => {
       );
       const res = await api.runAutoNarrowing({
         profile_id: activeProfileId,
-        chain_id: isEns ? activeChain?.id : undefined,
+        chain_id: activeChain?.id,
         timeframe,
         target_date: targetDate,
         include_today: false,
         steps: hasDraft ? effectiveSteps : undefined,
         order_mode: hasDraft ? effectiveOrderMode : undefined,
         min_samples: hasDraft ? minSamples : undefined,
-        use_consensus: isEns ? false : !hasDraft,
+        use_consensus: false,
       });
       setAutoData(res);
     } catch (err: unknown) {
@@ -347,14 +400,14 @@ export const App: React.FC = () => {
       );
       const res = await api.getWeeklySchedule({
         profile_id: activeProfileId,
-        chain_id: isEns ? activeChain?.id : undefined,
+        chain_id: activeChain?.id,
         timeframe,
         window: weeklyWindow,
         include_pending_52: includePending52,
         steps: hasDraft ? effectiveSteps : undefined,
         order_mode: hasDraft ? effectiveOrderMode : undefined,
         min_samples: hasDraft ? minSamples : undefined,
-        use_consensus: isEns ? false : !hasDraft,
+        use_consensus: false,
         scaling_mode: kalshiScalingMode,
       });
       setWeeklyData(res);
@@ -747,6 +800,7 @@ export const App: React.FC = () => {
             <AutoRunTab
               timeframe={timeframe}
               onSwitchTimeframe={handleSwitchTimeframe}
+              activeChainId={activeChain?.id}
               targetDate={targetDate}
               onChangeTargetDate={handleSelectTargetDate}
               data={autoData}

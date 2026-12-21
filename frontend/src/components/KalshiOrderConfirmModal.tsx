@@ -64,6 +64,9 @@ export interface BarbellOrderDraft {
   kind: 'barbell';
   targetDate?: string;
   predictedDir?: string;
+  splitLabel?: string;
+  consensusBadgeText?: string;
+  effectiveMultiplier?: number;
   legs: BarbellLegDraft[];
 }
 
@@ -512,10 +515,18 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
             </>
             )
           ) : (
-            /* Barbell 70/30 Two-Leg Summary */
+            /* Dynamic Consensus-Scaled Barbell Summary */
             <div className="space-y-2.5">
-              <div className="font-extrabold text-slate-800">
-                خلاصه سبد باربل ({draft.legs.length} پایه هم‌جهت با سیگنال {draft.predictedDir}):
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-extrabold text-slate-800">
+                  خلاصه سبد باربل {draft.splitLabel ? `(${draft.splitLabel})` : ''} · {draft.legs.length} پایه فعال هم‌جهت با سیگنال{' '}
+                  <span className="font-mono">{draft.predictedDir}</span>:
+                </div>
+                {draft.consensusBadgeText && (
+                  <span className="rounded-lg bg-slate-900 text-amber-300 px-2.5 py-1 text-[10px] font-extrabold">
+                    {draft.consensusBadgeText}
+                  </span>
+                )}
               </div>
               {draft.legs.map((lg) => {
                 const met = computeKalshiFeeAdjustedMetrics({
@@ -556,6 +567,31 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                   </div>
                 );
               })}
+              {(() => {
+                const totalOutlay = draft.legs.reduce((acc, lg) => {
+                  const m = computeKalshiFeeAdjustedMetrics({
+                    fairCents: lg.fairCents,
+                    priceCents: lg.priceCents,
+                    contracts: lg.count,
+                  });
+                  return acc + m.totalCostDollars;
+                }, 0);
+                const overCap = totalOutlay > maxOrderUsd + 1e-6;
+                return (
+                  <div
+                    className={`rounded-xl border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold ${
+                      overCap
+                        ? 'border-rose-300 bg-rose-50 text-rose-900'
+                        : 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+                    }`}
+                  >
+                    <span>جمع کل هزینه سبد باربل (شامل کارمزد کالشی):</span>
+                    <span className="font-mono font-extrabold ltr-num">
+                      ${totalOutlay.toFixed(2)} / سقف مجاز ${maxOrderUsd.toFixed(2)}
+                    </span>
+                  </div>
+                );
+              })()}
             </div>
           )}
 

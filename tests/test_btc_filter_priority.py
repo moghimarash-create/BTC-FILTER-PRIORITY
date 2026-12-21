@@ -3969,4 +3969,585 @@ def test_ensemble_leaderboard_endpoint_speed_zero_nan_and_auth_guard(
                 assert item["target_preview"]["unique_twins"] > 0
 
 
+def _make_mock_btc_kalshi_pub(event_ticker: str, strike_date_iso: str, strikes: list[tuple[float, float, float]]) -> Any:
+    """
+    Build a deterministic public Kalshi Trade API v2 `/events` + `/markets` stub for a `KXBTCD` 17:00 ET event.
+    Each entry in `strikes` is `(floor_strike, yes_bid_cents, yes_ask_cents)`.
+    """
 
+    def _mock_pub(
+        cache_key: str,
+        endpoint_path: str,
+        params: Any = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        if endpoint_path == "/events":
+            return {
+                "events": [
+                    {
+                        "event_ticker": event_ticker,
+                        "series_ticker": "KXBTCD",
+                        "title": f"Bitcoin price on {event_ticker} at 5pm EST?",
+                        "strike_date": strike_date_iso,
+                    }
+                ]
+            }
+        if endpoint_path == "/markets":
+            mkts = []
+            for fl_strike, yb_c, ya_c in strikes:
+                nb_c = round(100.0 - ya_c, 2)
+                na_c = round(100.0 - yb_c, 2)
+                mkts.append(
+                    {
+                        "ticker": f"{event_ticker}-T{fl_strike:.2f}",
+                        "event_ticker": event_ticker,
+                        "status": "open",
+                        "strike_type": "greater",
+                        "floor_strike": fl_strike,
+                        "close_time": strike_date_iso,
+                        "yes_bid_dollars": f"{yb_c / 100.0:.4f}",
+                        "yes_ask_dollars": f"{ya_c / 100.0:.4f}",
+                        "no_bid_dollars": f"{nb_c / 100.0:.4f}",
+                        "no_ask_dollars": f"{na_c / 100.0:.4f}",
+                        "volume_fp": "1200.00",
+                    }
+                )
+            return {"markets": mkts}
+        return {}
+
+    return _mock_pub
+
+
+def test_consensus_sizing_full_1x_barbell_70_30_on_3of3_and_5of5(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    1) Verify `FULL` tier (`multiplier = 1.00`, Barbell `70% Anchor / 30% Sniper`) on unanimous `3/3` (`ens_base3_aligned`
+       and single chain aligned with `3/3` reference consensus on `2026-12-13`) and unanimous `5/5` ensemble.
+    """
+    from backend.kalshi_client import KalshiTradingManager, build_consensus_sizing_payload
+
+    # Direct 5/5 unanimous ensemble check
+    cs_5of5 = build_consensus_sizing_payload(
+        is_ensemble=True,
+        predicted_dir="UP",
+        agree_count=5,
+        total_members=5,
+        consensus_sizing_enabled=True,
+    )
+    assert cs_5of5["tier"] == "FULL"
+    assert cs_5of5["multiplier"] == 1.00
+    assert cs_5of5["effective_multiplier"] == 1.00
+    assert cs_5of5["anchor_weight_pct"] == 70
+    assert cs_5of5["sniper_weight_pct"] == 30
+    assert cs_5of5["barbell_split_label"] == "70/30"
+    assert "۵ از ۵" in cs_5of5["badge_text"] and "1.00x" in cs_5of5["badge_text"] and "۷۰/۳۰" in cs_5of5["badge_text"]
+
+    app = create_app(data_dir=tmp_path / "cs_full_1x")
+    km: KalshiTradingManager = app.state.kalshi_manager
+
+    with TestClient(app) as c:
+        # Real 3/3 unanimous ensemble on Sunday 2026-12-13
+        auto_res = c.post(
+            "/api/auto/run",
+            json={
+                "timeframe": "daily",
+                "chain_id": "ens_base3_aligned",
+                "target_date": "2026-12-13",
+                "consensus_sizing_enabled": True,
+                "simulator_market_cents": 35.0,
+            },
+        )
+        assert auto_res.status_code == 200
+        kt = auto_res.json()["kalshi_targets"]
+        cs = kt["consensus_sizing"]
+        assert cs["tier"] == "FULL"
+        assert cs["vote_ratio"] == "3/3"
+        assert cs["multiplier"] == 1.00
+        assert cs["effective_multiplier"] == 1.00
+        assert cs["anchor_weight_pct"] == 70 and cs["sniper_weight_pct"] == 30
+        assert "توافق کامل ۳ از ۳" in cs["badge_text"]
+
+        p0 = float(kt["base_price"])
+        tp1_p = float(kt["tp1"]["price"])
+        tp3_p = float(kt["tp3"]["price"])
+        # Build realistic strikes anchored around actual P0, TP1, and TP3 for DOWN signal (NO asks < empirical fair NO)
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_kalshi_pub(
+                "KXBTCD-26DEC1317",
+                "2026-12-13T22:00:00Z",
+                [
+                    (round(tp3_p) - 0.01, 86.0, 88.0),  # NO ask = 14¢ (far DOWN sniper near TP3, fair NO ~25¢+)
+                    (round((tp1_p + tp3_p) / 2.0) - 0.01, 70.0, 72.0),  # NO ask = 30¢
+                    (round(tp1_p) - 0.01, 52.0, 55.0),  # NO ask = 48¢ (near TP1 anchor, fair NO ~75¢)
+                    (round(p0) - 0.01, 40.0, 43.0),     # NO ask = 60¢ (ATM)
+                ],
+            ),
+        )
+
+        # Live Kalshi board check for `ens_base3_aligned`
+        mk_res = c.get(
+            "/api/kalshi/markets",
+            params={
+                "timeframe": "daily",
+                "chain_id": "ens_base3_aligned",
+                "target_date": "2026-12-13",
+                "source_mode": "auto",
+                "consensus_sizing_enabled": "true",
+            },
+        )
+        assert mk_res.status_code == 200
+        mk_body = mk_res.json()
+        assert mk_body["consensus_sizing"]["tier"] == "FULL"
+        assert mk_body["consensus_sizing"]["effective_multiplier"] == 1.00
+        bb = mk_body["barbell_recommendation"]
+        assert bb["available"] is True
+        assert bb["anchor_weight_pct"] == 70 and bb["sniper_weight_pct"] == 30
+        assert bb["split_label"] == "70/30"
+        assert bb["anchor_contracts"] >= 1 and bb["sniper_contracts"] >= 1
+        pos_mkts = [m for m in mk_body["markets"] if m["signal_metrics"]["is_positive_net_edge"]]
+        assert len(pos_mkts) >= 2
+        for m in pos_mkts:
+            sm = m["signal_metrics"]
+            assert sm["adjusted_quarter_kelly_pct"] == sm["raw_quarter_kelly_pct"]
+            assert sm["recommended_contracts"] == sm["raw_recommended_contracts"]
+
+        # Single chain Base 1 aligned with 3/3 Reference Consensus -> also `FULL` 1.00x 70/30
+        single_res = c.post(
+            "/api/auto/run",
+            json={
+                "timeframe": "daily",
+                "chain_id": "btc-daily-multi-1y",
+                "target_date": "2026-12-13",
+                "consensus_sizing_enabled": True,
+            },
+        )
+        assert single_res.status_code == 200
+        s_cs = single_res.json()["kalshi_targets"]["consensus_sizing"]
+        assert s_cs["is_ensemble"] is False
+        assert s_cs["tier"] == "FULL"
+        assert s_cs["multiplier"] == 1.00
+        assert s_cs["anchor_weight_pct"] == 70 and s_cs["sniper_weight_pct"] == 30
+
+
+def test_consensus_sizing_cautious_050x_barbell_85_15_and_invariant_fair_net_edge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    2) Verify `CAUTIOUS` tier (`multiplier = 0.50`, Barbell `85% Anchor / 15% Sniper`) on `2/3` (`weekly_ens_base3_aligned`
+       on `2026-12-20`) and `3/5` ensembles, while proving `fair_value_cents`, `fair_yes_cents`, `fair_no_cents`, and
+       `net_edge_cents` remain 100% invariant when consensus sizing scales `Quarter-Kelly %` and contracts by `0.50x`.
+    """
+    from backend.kalshi_client import build_consensus_sizing_payload
+
+    cs_3of5 = build_consensus_sizing_payload(
+        is_ensemble=True,
+        predicted_dir="DOWN",
+        agree_count=3,
+        total_members=5,
+        consensus_sizing_enabled=True,
+    )
+    assert cs_3of5["tier"] == "CAUTIOUS"
+    assert cs_3of5["multiplier"] == 0.50
+    assert cs_3of5["effective_multiplier"] == 0.50
+    assert cs_3of5["anchor_weight_pct"] == 85 and cs_3of5["sniper_weight_pct"] == 15
+    assert "۳ از ۵" in cs_3of5["badge_text"] and "0.50x" in cs_3of5["badge_text"] and "۸۵/۱۵" in cs_3of5["badge_text"]
+
+    app = create_app(data_dir=tmp_path / "cs_cautious_050x")
+    km = app.state.kalshi_manager
+    monkeypatch.setattr(
+        km,
+        "_cached_public_get",
+        _make_mock_btc_kalshi_pub(
+            "KXBTCD-26DEC2017",
+            "2026-12-20T22:00:00Z",
+            [
+                (44499.99, 86.0, 88.0),  # NO ask = 14¢
+                (45499.99, 70.0, 72.0),  # NO ask = 30¢
+                (46499.99, 54.0, 56.0),  # NO ask = 46¢
+                (47499.99, 36.0, 38.0),  # NO ask = 64¢
+            ],
+        ),
+    )
+
+    with TestClient(app) as c:
+        on_res = c.get(
+            "/api/kalshi/markets",
+            params={
+                "timeframe": "weekly",
+                "chain_id": "weekly_ens_base3_aligned",
+                "target_date": "2026-12-20",
+                "source_mode": "auto",
+                "consensus_sizing_enabled": "true",
+            },
+        )
+        off_res = c.get(
+            "/api/kalshi/markets",
+            params={
+                "timeframe": "weekly",
+                "chain_id": "weekly_ens_base3_aligned",
+                "target_date": "2026-12-20",
+                "source_mode": "auto",
+                "consensus_sizing_enabled": "false",
+            },
+        )
+        assert on_res.status_code == 200 and off_res.status_code == 200
+        on_b = on_res.json()
+        off_b = off_res.json()
+
+        assert on_b["consensus_sizing"]["tier"] == "CAUTIOUS"
+        assert on_b["consensus_sizing"]["vote_ratio"] == "2/3"
+        assert on_b["consensus_sizing"]["multiplier"] == 0.50
+        assert on_b["consensus_sizing"]["effective_multiplier"] == 0.50
+        assert on_b["consensus_sizing"]["anchor_weight_pct"] == 85
+        assert on_b["consensus_sizing"]["sniper_weight_pct"] == 15
+
+        bb_on = on_b["barbell_recommendation"]
+        assert bb_on["available"] is True
+        assert bb_on["anchor_weight_pct"] == 85 and bb_on["sniper_weight_pct"] == 15
+        assert bb_on["split_label"] == "85/15"
+        assert bb_on["total_cost_usd"] <= on_b["sizing_context"]["max_order_usd"] * 0.50 + 1e-6
+
+        # Bit-for-bit invariance of empirical `fair_value_cents`, `fair_yes_cents`, `fair_no_cents`, and `net_edge_cents`
+        assert len(on_b["markets"]) == len(off_b["markets"]) == 4
+        checked_positive = 0
+        for m_on, m_off in zip(on_b["markets"], off_b["markets"]):
+            assert m_on["ticker"] == m_off["ticker"]
+            assert m_on["fair_yes_cents"] == m_off["fair_yes_cents"]
+            assert m_on["fair_no_cents"] == m_off["fair_no_cents"]
+            assert m_on["fair_value_cents"] == m_off["fair_value_cents"]
+            assert m_on["yes_metrics"]["net_edge_cents"] == m_off["yes_metrics"]["net_edge_cents"]
+            assert m_on["no_metrics"]["net_edge_cents"] == m_off["no_metrics"]["net_edge_cents"]
+            assert m_on["net_edge_cents"] == m_off["net_edge_cents"]
+
+            sm_on = m_on["signal_metrics"]
+            sm_off = m_off["signal_metrics"]
+            if sm_on["is_positive_net_edge"]:
+                checked_positive += 1
+                assert sm_on["raw_quarter_kelly_pct"] == sm_off["raw_quarter_kelly_pct"]
+                assert sm_on["adjusted_quarter_kelly_pct"] == round(sm_on["raw_quarter_kelly_pct"] * 0.50, 2)
+                assert sm_on["recommended_contracts"] <= sm_on["raw_recommended_contracts"]
+                assert sm_on["recommended_cost_usd"] <= on_b["sizing_context"]["max_order_usd"] * 0.50 + 1e-6
+        assert checked_positive >= 2
+
+
+def test_consensus_sizing_strong_080x_barbell_80_20_on_4of5(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    3) Verify `STRONG` tier (`multiplier = 0.80`, Barbell `80% Anchor / 20% Sniper`) on `4/5` agreement
+       using real 5-base ensemble `ens_base5_aligned` on settled Sunday `2026-12-13`.
+    """
+    app = create_app(data_dir=tmp_path / "cs_strong_080x")
+    km = app.state.kalshi_manager
+
+    with TestClient(app) as c:
+        auto_res = c.post(
+            "/api/auto/run",
+            json={
+                "timeframe": "daily",
+                "chain_id": "ens_base5_aligned",
+                "target_date": "2026-12-13",
+                "consensus_sizing_enabled": True,
+                "simulator_market_cents": 35.0,
+            },
+        )
+        assert auto_res.status_code == 200
+        kt = auto_res.json()["kalshi_targets"]
+        cs = kt["consensus_sizing"]
+        assert cs["tier"] == "STRONG"
+        assert cs["vote_ratio"] == "4/5"
+        assert cs["multiplier"] == 0.80
+        assert cs["effective_multiplier"] == 0.80
+        assert cs["anchor_weight_pct"] == 80 and cs["sniper_weight_pct"] == 20
+        assert cs["badge_text"] == "توافق قوی ۴ از ۵ · سایز ۸۰٪ (0.80x) · باربل ۸۰/۲۰"
+
+        # Simulator ladder strikes (`strike_ladder`) with Net Edge > 0 must reflect 0.80x Quarter-Kelly scaling
+        pos_sim_rows = [r for r in kt["strike_ladder"] if (r.get("net_edge_cents") or 0) > 0]
+        assert len(pos_sim_rows) >= 2
+        for row in pos_sim_rows:
+            assert row["adjusted_quarter_kelly_pct"] == round(row["raw_quarter_kelly_pct"] * 0.80, 2)
+            assert row["recommended_contracts"] <= row["raw_recommended_contracts"]
+
+        p0 = float(kt["base_price"])
+        tp1_p = float(kt["tp1"]["price"])
+        tp3_p = float(kt["tp3"]["price"])
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_kalshi_pub(
+                "KXBTCD-26DEC1317",
+                "2026-12-13T22:00:00Z",
+                [
+                    (round(tp3_p) - 0.01, 86.0, 88.0),  # NO ask = 14¢ (Sniper near TP3)
+                    (round((tp1_p + tp3_p) / 2.0) - 0.01, 70.0, 72.0),  # NO ask = 30¢
+                    (round(tp1_p) - 0.01, 52.0, 55.0),  # NO ask = 48¢ (Anchor near TP1)
+                    (round(p0) - 0.01, 40.0, 43.0),     # NO ask = 60¢
+                ],
+            ),
+        )
+
+        # Live Kalshi board check for `ens_base5_aligned`
+        mk_res = c.get(
+            "/api/kalshi/markets",
+            params={
+                "timeframe": "daily",
+                "chain_id": "ens_base5_aligned",
+                "target_date": "2026-12-13",
+                "source_mode": "auto",
+                "consensus_sizing_enabled": "true",
+            },
+        )
+        assert mk_res.status_code == 200
+        mk_b = mk_res.json()
+        assert mk_b["consensus_sizing"]["tier"] == "STRONG"
+        bb = mk_b["barbell_recommendation"]
+        assert bb["available"] is True
+        assert bb["anchor_weight_pct"] == 80 and bb["sniper_weight_pct"] == 20
+        assert bb["split_label"] == "80/20"
+        assert bb["anchor_contracts"] >= 1 and bb["sniper_contracts"] >= 1
+        assert bb["total_cost_usd"] <= mk_b["sizing_context"]["max_order_usd"] * 0.80 + 1e-6
+
+
+def test_consensus_sizing_contrarian_025x_barbell_100_0_zero_sniper_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    4) Verify `CONTRARIAN` tier (`multiplier = 0.25`, defensive Barbell `100% Anchor / 0% Sniper`, `0` Sniper contracts)
+       when a single chain (`btc-daily-day-geomancy`, predicting `UP` on `2026-12-13`) opposes the `3/3 DOWN`
+       Reference Consensus (`0/3` agreement), and confirm `POST /api/kalshi/barbell` executes only the Anchor leg (`0` Sniper)
+       within `max_order_usd`.
+    """
+    app = create_app(data_dir=tmp_path / "cs_contrarian_025x")
+    km = app.state.kalshi_manager
+    monkeypatch.setattr(
+        km,
+        "fetch_orderbook",
+        lambda ticker, force_refresh=False: {
+            "ticker": ticker,
+            "best_yes_bid_cents": 26.0,
+            "best_yes_ask_cents": 28.0,
+            "best_no_bid_cents": 72.0,
+            "best_no_ask_cents": 74.0,
+            "yes_bids": [{"price_cents": 26.0, "count": 50.0}],
+            "yes_asks": [{"price_cents": 28.0, "count": 50.0}],
+            "no_bids": [{"price_cents": 72.0, "count": 50.0}],
+            "no_asks": [{"price_cents": 74.0, "count": 50.0}],
+        },
+    )
+
+    with TestClient(app) as c:
+        ar_pre = c.post(
+            "/api/auto/run",
+            json={
+                "timeframe": "daily",
+                "chain_id": "btc-daily-day-geomancy",
+                "target_date": "2026-12-13",
+                "consensus_sizing_enabled": True,
+            },
+        ).json()
+        kt_pre = ar_pre["kalshi_targets"]
+        tp1_up = float(kt_pre["tp1"]["price"])
+        tp3_up = float(kt_pre["tp3"]["price"])
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_kalshi_pub(
+                "KXBTCD-26DEC1317",
+                "2026-12-13T22:00:00Z",
+                [
+                    (round(tp1_up) - 0.01, 26.0, 28.0),  # YES ask = 28¢ (Anchor near TP1 UP, positive Net Edge)
+                    (round((tp1_up + tp3_up) / 2.0) - 0.01, 14.0, 16.0),  # YES ask = 16¢
+                    (round(tp3_up) - 0.01, 5.0, 6.0),    # YES ask = 6¢ (Sniper near TP3 UP, positive Net Edge -> 0 contracts under 100/0)
+                ],
+            ),
+        )
+
+        mk_res = c.get(
+            "/api/kalshi/markets",
+            params={
+                "timeframe": "daily",
+                "chain_id": "btc-daily-day-geomancy",
+                "target_date": "2026-12-13",
+                "source_mode": "auto",
+                "consensus_sizing_enabled": "true",
+            },
+        )
+        assert mk_res.status_code == 200
+        mk_b = mk_res.json()
+        cs = mk_b["consensus_sizing"]
+        assert cs["is_ensemble"] is False
+        assert cs["tier"] == "CONTRARIAN"
+        assert cs["multiplier"] == 0.25
+        assert cs["effective_multiplier"] == 0.25
+        assert cs["anchor_weight_pct"] == 100
+        assert cs["sniper_weight_pct"] == 0
+        assert cs["barbell_split_label"] == "100/0"
+        assert cs["badge_text"] == "خلاف اجماع مرجع ⛔ · سایز حداقلی ۲۵٪ (0.25x) · فقط لنگر امن ۱۰۰/۰"
+
+        bb = mk_b["barbell_recommendation"]
+        assert bb["available"] is True
+        assert bb["anchor_weight_pct"] == 100 and bb["sniper_weight_pct"] == 0
+        assert bb["split_label"] == "100/0"
+        assert bb["sniper_contracts"] == 0
+        assert bb["safe_anchor"] is not None and bb["safe_anchor"]["contracts"] >= 1
+        assert bb["sniper_leg"] is not None
+        assert bb["sniper_leg"]["contracts"] == 0
+        assert bb["sniper_leg"]["weight_pct"] == 0
+        assert (bb["sniper_leg"].get("raw_contracts") or 0) >= 1
+        max_ord = mk_b["sizing_context"]["max_order_usd"]
+        assert bb["total_cost_usd"] <= max_ord * 0.25 + 1e-6
+
+        # Execute 100/0 Barbell in Dry-Run via `legs` -> Sniper leg (`count=0`) is skipped cleanly (`legs_executed == 1`)
+        anchor_leg = bb["safe_anchor"]
+        sniper_leg = bb["sniper_leg"]
+        exec_res = c.post(
+            "/api/kalshi/barbell",
+            json={
+                "mode": "dry_run",
+                "target_date": "2026-12-13",
+                "predicted_dir": mk_b["predicted_dir"],
+                "legs": [
+                    {
+                        "role": "safe_anchor",
+                        "ticker": anchor_leg["ticker"],
+                        "side": anchor_leg["side"],
+                        "count": anchor_leg["contracts"],
+                        "price_cents": anchor_leg["price_cents"],
+                        "auto_tp_cents": None,
+                    },
+                    {
+                        "role": "sniper",
+                        "ticker": sniper_leg["ticker"],
+                        "side": sniper_leg["side"],
+                        "count": 0,
+                        "price_cents": sniper_leg["price_cents"],
+                        "auto_tp_cents": None,
+                    },
+                ],
+            },
+        )
+        assert exec_res.status_code == 200
+        eb = exec_res.json()
+        assert eb["ok"] is True
+        assert eb["legs_executed"] == 1
+        assert eb["total_cost_usd"] <= max_ord * 0.25 + 1e-6
+
+
+def test_consensus_sizing_weekend_sat_sun_and_disabled_toggle_revert_without_nan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    5) Verify:
+       - Seamless 7-day BTC execution on both real **Saturday** (`2026-12-12`, `SATURDAY`) and **Sunday** (`2026-12-13`, `SUNDAY`)
+         with zero dropped days and strict Walk-Forward (`twin_date < target_date`).
+       - Setting `consensus_sizing_enabled=false` cleanly reverts `effective_multiplier` to `1.00`,
+         `adjusted_quarter_kelly_pct == raw_quarter_kelly_pct`, `recommended_contracts == raw_recommended_contracts`,
+         and Barbell split to `70/30` without `NaN` or `Infinity`.
+       - Compiled `frontend/dist` bundle contains all Consensus-Scaled Quarter-Kelly & Dynamic Barbell test IDs and zero Gold tokens.
+    """
+    app = create_app(data_dir=tmp_path / "cs_weekend_toggle")
+    km = app.state.kalshi_manager
+
+    with TestClient(app) as c:
+        for wknd_date, expected_day_name, ev_tkr, close_iso in (
+            ("2026-12-12", "SATURDAY", "KXBTCD-26DEC1217", "2026-12-12T22:00:00Z"),
+            ("2026-12-13", "SUNDAY", "KXBTCD-26DEC1317", "2026-12-13T22:00:00Z"),
+        ):
+            # Auto-run on Saturday & Sunday with `ens_base5_aligned`
+            ar_on = c.post(
+                "/api/auto/run",
+                json={
+                    "timeframe": "daily",
+                    "chain_id": "ens_base5_aligned",
+                    "target_date": wknd_date,
+                    "consensus_sizing_enabled": True,
+                    "simulator_market_cents": 35.0,
+                },
+            )
+            assert ar_on.status_code == 200
+            assert "NaN" not in ar_on.text and "Infinity" not in ar_on.text
+            ar_body = ar_on.json()
+            assert ar_body["target_row"]["day"] == expected_day_name
+            assert ar_body["predicted_dir"] in ("UP", "DOWN")
+            assert len(ar_body["final_rows"]) > 0
+            assert all(r["date"] < wknd_date for r in ar_body["final_rows"])
+            assert ar_body["kalshi_targets"]["consensus_sizing"]["enabled"] is True
+
+            p0_w = float(ar_body["kalshi_targets"]["base_price"])
+            monkeypatch.setattr(
+                km,
+                "_cached_public_get",
+                _make_mock_btc_kalshi_pub(
+                    ev_tkr,
+                    close_iso,
+                    [
+                        (round(p0_w - 750.0) - 0.01, 85.0, 87.0),
+                        (round(p0_w) - 0.01, 48.0, 50.0),
+                        (round(p0_w + 750.0) - 0.01, 12.0, 14.0),
+                    ],
+                ),
+            )
+
+            # Toggle `consensus_sizing_enabled=false` on both `/api/auto/run` and `/api/kalshi/markets`
+            ar_off = c.post(
+                "/api/auto/run",
+                json={
+                    "timeframe": "daily",
+                    "chain_id": "ens_base5_aligned",
+                    "target_date": wknd_date,
+                    "consensus_sizing_enabled": False,
+                    "simulator_market_cents": 35.0,
+                },
+            )
+            assert ar_off.status_code == 200
+            assert "NaN" not in ar_off.text and "Infinity" not in ar_off.text
+            cs_off = ar_off.json()["kalshi_targets"]["consensus_sizing"]
+            assert cs_off["enabled"] is False
+            assert cs_off["effective_multiplier"] == 1.00
+            assert cs_off["anchor_weight_pct"] == 70 and cs_off["sniper_weight_pct"] == 30
+            assert cs_off["barbell_split_label"] == "70/30"
+
+            mk_off = c.get(
+                "/api/kalshi/markets",
+                params={
+                    "timeframe": "daily",
+                    "chain_id": "btc-daily-day-geomancy",
+                    "target_date": wknd_date,
+                    "source_mode": "auto",
+                    "consensus_sizing_enabled": "false",
+                },
+            )
+            assert mk_off.status_code == 200
+            assert "NaN" not in mk_off.text and "Infinity" not in mk_off.text
+            mk_off_b = mk_off.json()
+            assert mk_off_b["consensus_sizing"]["enabled"] is False
+            assert mk_off_b["consensus_sizing"]["effective_multiplier"] == 1.00
+            assert mk_off_b["consensus_sizing"]["anchor_weight_pct"] == 70
+            assert mk_off_b["consensus_sizing"]["sniper_weight_pct"] == 30
+            bb_off = mk_off_b["barbell_recommendation"]
+            if bb_off["available"] and bb_off.get("sniper_leg") is not None:
+                assert bb_off["anchor_weight_pct"] == 70 and bb_off["sniper_weight_pct"] == 30
+                assert bb_off["split_label"] == "70/30"
+            for m in mk_off_b["markets"]:
+                sm = m["signal_metrics"]
+                assert sm["adjusted_quarter_kelly_pct"] == sm["raw_quarter_kelly_pct"]
+                assert sm["recommended_contracts"] == sm["raw_recommended_contracts"]
+
+    # Verify compiled frontend bundle contains all new UI test IDs and zero Gold tickers/names
+    dist_dir = Path(__file__).resolve().parent.parent / "frontend" / "dist" / "assets"
+    js_bundles = list(dist_dir.glob("*.js"))
+    assert len(js_bundles) >= 1
+    bundle_text = "\n".join(p.read_text(encoding="utf-8") for p in js_bundles)
+    for required_test_id in (
+        "kalshi-consensus-sizing-bar",
+        "kalshi-consensus-sizing-badge",
+        "kalshi-consensus-sizing-checkbox",
+        "kalshi-barbell-consensus-badge",
+        "kalshi-barbell-consensus-checkbox",
+    ):
+        assert required_test_id in bundle_text, f"Missing UI test ID in frontend bundle: {required_test_id}"
+    for forbidden_gold_token in ("XAUUSD", "KXGOLDD", "KXGOLDW", "GOLD-FILTER-PRIORITY"):
+        assert forbidden_gold_token not in bundle_text, f"Forbidden Gold token found in bundle: {forbidden_gold_token}"

@@ -8,6 +8,7 @@ import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 interface Props {
   timeframe?: TimeframeMode;
   onSwitchTimeframe?: (next: TimeframeMode, targetDate?: string) => void;
+  activeChainId?: string;
   targetDate: string;
   onChangeTargetDate: (d: string) => void;
   data: AutoRunResponse | null;
@@ -23,6 +24,7 @@ interface Props {
 export const AutoRunTab: React.FC<Props> = ({
   timeframe = 'daily',
   onSwitchTimeframe,
+  activeChainId,
   onChangeTargetDate,
   data,
   onCopyToManualFilters,
@@ -409,6 +411,7 @@ export const AutoRunTab: React.FC<Props> = ({
       <KalshiTargetLadderPanel
         kalshi={data?.kalshi_targets}
         profileId={data?.profile_id}
+        chainId={activeChainId}
         timeframe={timeframe}
         onSwitchTimeframe={onSwitchTimeframe}
         sourceMode="auto"

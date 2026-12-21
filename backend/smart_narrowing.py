@@ -30,6 +30,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import duckdb
 
+from .kalshi_client import (
+    DEFAULT_MAX_DAILY_EXPOSURE_USD,
+    DEFAULT_MAX_ORDER_USD,
+    DEFAULT_PAPER_BANKROLL_USD,
+    apply_consensus_sizing_toggle,
+    build_consensus_sizing_payload,
+    compute_recommended_contracts,
+)
 from .schema import BY_INDEX, COLUMNS_94, CORE_3X3_COLUMNS, KEY_GRID_COLUMNS, ColumnSpec, resolve_column
 
 # Predictive column indices eligible for Walk-Forward Priority Optimization
@@ -2682,6 +2690,114 @@ class SmartNarrowingEngine:
             return 0
         return max(0, (d1 - d0).days)
 
+    def _compute_target_consensus_sizing(
+        self,
+        idx_ds: _IndexedDataset,
+        target_pos: int,
+        predicted_dir: str,
+        reference_chains: Optional[Sequence[Dict[str, Any]]],
+        tf: str,
+        ens_spec: Optional[Dict[str, Any]] = None,
+        ens_members: Optional[Sequence[Dict[str, Any]]] = None,
+        ens_ev: Optional[Dict[str, Any]] = None,
+        include_today_was_used: bool = False,
+        consensus_sizing_enabled: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Compute leak-free Walk-Forward (`Date < Target` across all 7 BTC days Mon..Sun; `Week_End_Date < Target` weekly;
+        `dropped == 0`) `consensus_sizing` metadata for any active formula:
+          - Ensemble (`is_ensemble=True`, 3 or 5 members): reads `agree_count / total_members` directly
+            (`3/3` or `5/5` -> `FULL` 1.00x 70/30; `4/5` -> `STRONG` 0.80x 80/20; `2/3` or `3/5` -> `CAUTIOUS` 0.50x 85/15).
+          - Single Chain / Manual (`is_ensemble=False`): compares `predicted_dir` against the 3-formula Reference Consensus
+            (`پایه ۱ + کشف ۱ + کشف ۲`) of the same timeframe
+            (aligned `3/3` -> `FULL` 1.00x 70/30; aligned `2/3` -> `CAUTIOUS` 0.50x 85/15;
+             contrary `1/3` or `0/3` -> `CONTRARIAN` 0.25x 100/0 with `0` Sniper contracts).
+        """
+        t_date = idx_ds.dates[target_pos]
+        wf_strict = idx_ds.walk_forward_pool_mask(t_date, include_today=False)
+
+        if ens_spec is not None:
+            if ens_ev is not None and not include_today_was_used:
+                ev_wf = ens_ev
+            else:
+                ev_wf = self._evaluate_ensemble_for_pos(
+                    idx_ds=idx_ds,
+                    target_pos=target_pos,
+                    strict_pool=wf_strict,
+                    ensemble_spec=ens_spec,
+                    resolved_members=ens_members or [],
+                    record_trace=False,
+                )
+            payload = build_consensus_sizing_payload(
+                is_ensemble=True,
+                predicted_dir=ev_wf["predicted_dir"],
+                agree_count=ev_wf["agree_count"],
+                total_members=ev_wf["total_members"],
+                consensus_sizing_enabled=consensus_sizing_enabled,
+            )
+            payload["strict_walk_forward"] = True
+            payload["dropped"] = 0
+            payload["target_date"] = t_date
+            payload["timeframe"] = tf
+            payload["ensemble_id"] = ens_spec["id"]
+            payload["reference_votes"] = [
+                {
+                    "short_label": m["short_label"],
+                    "chain_id": m["chain_id"],
+                    "predicted_dir": m["predicted_dir"],
+                    "is_aligned": m["is_aligned"],
+                    "is_fallback_for_empty_slot": m["is_fallback_for_empty_slot"],
+                }
+                for m in ev_wf["members_trace"]
+            ]
+            return payload
+
+        ref_ens_id = "weekly_ens_ref3_aligned" if tf == "weekly" else "ens_ref3_aligned"
+        ref_spec, ref_members = self._resolve_ensemble_spec_and_members(
+            chains_for_tf=reference_chains,
+            tf=tf,
+            ensemble_id=ref_ens_id,
+        )
+        ref_ev = self._evaluate_ensemble_for_pos(
+            idx_ds=idx_ds,
+            target_pos=target_pos,
+            strict_pool=wf_strict,
+            ensemble_spec=ref_spec,
+            resolved_members=ref_members,
+            record_trace=False,
+        )
+        raw_dir = str(predicted_dir or "").strip().upper()
+        clean_pred_dir = raw_dir if raw_dir in ("UP", "DOWN") else str(ref_ev["predicted_dir"])
+        aligned_ref_votes = (
+            int(ref_ev["up_votes"]) if clean_pred_dir == "UP" else int(ref_ev["down_votes"])
+        )
+        payload = build_consensus_sizing_payload(
+            is_ensemble=False,
+            predicted_dir=clean_pred_dir,
+            agree_count=aligned_ref_votes,
+            total_members=3,
+            ref_consensus_dir=ref_ev["predicted_dir"],
+            ref_agree_count=ref_ev["agree_count"],
+            ref_total_members=3,
+            consensus_sizing_enabled=consensus_sizing_enabled,
+        )
+        payload["strict_walk_forward"] = True
+        payload["dropped"] = 0
+        payload["target_date"] = t_date
+        payload["timeframe"] = tf
+        payload["ensemble_id"] = None
+        payload["reference_votes"] = [
+            {
+                "short_label": m["short_label"],
+                "chain_id": m["chain_id"],
+                "predicted_dir": m["predicted_dir"],
+                "is_aligned": m["predicted_dir"] == clean_pred_dir,
+                "is_fallback_for_empty_slot": m["is_fallback_for_empty_slot"],
+            }
+            for m in ref_ev["members_trace"]
+        ]
+        return payload
+
     def _compute_kalshi_empirical_targets(
         self,
         idx_ds: _IndexedDataset,
@@ -2698,6 +2814,9 @@ class SmartNarrowingEngine:
         formula_evals: Optional[Sequence[Dict[str, Any]]] = None,
         consensus_meta: Optional[Dict[str, Any]] = None,
         ensemble_overlap_meta: Optional[Dict[str, Any]] = None,
+        consensus_sizing: Optional[Dict[str, Any]] = None,
+        consensus_sizing_enabled: bool = True,
+        simulator_market_cents: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Pure 100% empirical database target & Kalshi 17:00 ET strike fair-value engine.
@@ -2871,6 +2990,30 @@ class SmartNarrowingEngine:
         aligned_count = up_twins if eff_dir == "UP" else down_twins
         adverse_count = total_twins - aligned_count
         is_settled_day = actual_dir in ("UP", "DOWN") and actual_close is not None and actual_close > 0
+
+        active_consensus_sizing = (
+            apply_consensus_sizing_toggle(
+                consensus_sizing,
+                consensus_sizing_enabled=consensus_sizing_enabled,
+                fallback_dir=eff_dir,
+                fallback_consensus_meta=consensus_meta,
+            )
+            if (consensus_sizing is not None or consensus_meta is not None)
+            else None
+        )
+        eff_sim_mult = (
+            float(active_consensus_sizing["effective_multiplier"])
+            if active_consensus_sizing is not None
+            else 1.0
+        )
+        sim_mkt_c = 45.0
+        if simulator_market_cents is not None:
+            try:
+                smc = float(simulator_market_cents)
+                if not math.isnan(smc) and not math.isinf(smc) and 1.0 <= smc <= 99.0:
+                    sim_mkt_c = round(smc, 2)
+            except (TypeError, ValueError):
+                sim_mkt_c = 45.0
 
         # Precompute exact 1/K equal-weight per unique historical twin bit `sb`
         sb_weight_map: Dict[int, float] = {}
@@ -3105,6 +3248,15 @@ class SmartNarrowingEngine:
                         "fair_yes_cents": 0.0,
                         "fair_no_cents": 0.0,
                         "fair_bracket_cents": 0.0,
+                        "fair_value_cents": 0.0,
+                        "simulator_side": "NO" if eff_dir == "DOWN" else "YES",
+                        "simulator_market_cents": sim_mkt_c,
+                        "net_edge_cents": 0.0,
+                        "raw_quarter_kelly_pct": 0.0,
+                        "adjusted_quarter_kelly_pct": 0.0,
+                        "raw_recommended_contracts": 0,
+                        "recommended_contracts": 0,
+                        "consensus_multiplier": round(eff_sim_mult, 2),
                         "is_center": abs(k_val - k_center) < 1e-6,
                         "tags": ["P0"] if abs(k_val - k_center) < 1e-6 else [],
                         "actual_settled_above": None,
@@ -3151,6 +3303,18 @@ class SmartNarrowingEngine:
                     act_ab = bool(actual_close >= k_val)
                     act_br = bool(k_val <= actual_close < k_up_bound)
 
+                sim_side = "NO" if eff_dir == "DOWN" else "YES"
+                sim_fair_c = p_bl if sim_side == "NO" else p_ab
+                sim_met = compute_recommended_contracts(
+                    fair_prob=sim_fair_c / 100.0,
+                    price_cents=sim_mkt_c,
+                    bankroll_usd=DEFAULT_PAPER_BANKROLL_USD,
+                    max_order_usd=DEFAULT_MAX_ORDER_USD,
+                    remaining_daily_exposure_usd=DEFAULT_MAX_DAILY_EXPOSURE_USD,
+                    is_maker=False,
+                    consensus_multiplier=eff_sim_mult,
+                )
+
                 return {
                     "strike": k_val,
                     "bracket_upper": k_up_bound,
@@ -3166,6 +3330,15 @@ class SmartNarrowingEngine:
                     "fair_yes_cents": p_ab,
                     "fair_no_cents": p_bl,
                     "fair_bracket_cents": p_br,
+                    "fair_value_cents": sim_fair_c,
+                    "simulator_side": sim_side,
+                    "simulator_market_cents": sim_mkt_c,
+                    "net_edge_cents": sim_met["net_edge_cents"],
+                    "raw_quarter_kelly_pct": sim_met["raw_quarter_kelly_pct"],
+                    "adjusted_quarter_kelly_pct": sim_met["adjusted_quarter_kelly_pct"],
+                    "raw_recommended_contracts": sim_met["raw_recommended_contracts"],
+                    "recommended_contracts": sim_met["recommended_contracts"],
+                    "consensus_multiplier": round(eff_sim_mult, 2),
                     "is_center": abs(k_val - k_center) < 1e-6,
                     "tags": tags,
                     "actual_settled_above": act_ab,
@@ -3280,6 +3453,8 @@ class SmartNarrowingEngine:
                 else int((ensemble_overlap_meta or {}).get("total_members") or 1)
             ),
             "consensus_meta": consensus_meta,
+            "consensus_sizing_enabled": bool(consensus_sizing_enabled),
+            "consensus_sizing": active_consensus_sizing,
             "k_center": active_payload["k_center"],
             "tp1": active_payload["tp1"],
             "tp2": active_payload["tp2"],
@@ -3317,6 +3492,8 @@ class SmartNarrowingEngine:
         reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
         use_consensus: bool = False,
         ensemble_id: Optional[str] = None,
+        consensus_sizing_enabled: bool = True,
+        simulator_market_cents: Optional[float] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         tf = _clean_timeframe(timeframe)
@@ -3430,6 +3607,19 @@ class SmartNarrowingEngine:
             else None
         )
 
+        target_consensus_sizing = self._compute_target_consensus_sizing(
+            idx_ds=idx_ds,
+            target_pos=t_pos,
+            predicted_dir=pred_dir,
+            reference_chains=reference_chains,
+            tf=tf,
+            ens_spec=ens_spec,
+            ens_members=ens_members,
+            ens_ev=ens_ev,
+            include_today_was_used=bool(include_today),
+            consensus_sizing_enabled=consensus_sizing_enabled,
+        )
+
         kalshi_targets = self._compute_kalshi_empirical_targets(
             idx_ds=idx_ds,
             target_pos=t_pos,
@@ -3449,6 +3639,9 @@ class SmartNarrowingEngine:
                 else (cons_ev["consensus_meta"] if cons_ev is not None else None)
             ),
             ensemble_overlap_meta=ens_overlap_meta,
+            consensus_sizing=target_consensus_sizing,
+            consensus_sizing_enabled=consensus_sizing_enabled,
+            simulator_market_cents=simulator_market_cents,
         )
         p0_val = kalshi_targets["base_price"]
         p_dec = 2 if p0_val >= 50.0 else 4
@@ -3516,6 +3709,8 @@ class SmartNarrowingEngine:
             "member_trace": ens_ev["members_trace"] if ens_ev is not None else None,
             "trace": ens_ev["members_trace"] if ens_ev is not None else steps_trace,
             "use_consensus": (cons_ev is not None) if not is_ens else False,
+            "consensus_sizing_enabled": bool(consensus_sizing_enabled),
+            "consensus_sizing": kalshi_targets["consensus_sizing"],
             "target_row": idx_ds.format_row_summary(t_pos, compact=False),
             "predicted_dir": pred_dir,
             "tie_broken_by": tie_broken_by,
@@ -3766,6 +3961,9 @@ class SmartNarrowingEngine:
         custom_strike: Optional[float] = None,
         timeframe: str = "daily",
         live_implied_spot: Optional[float] = None,
+        reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
+        consensus_sizing_enabled: bool = True,
+        simulator_market_cents: Optional[float] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         tf = _clean_timeframe(timeframe)
@@ -3950,6 +4148,14 @@ class SmartNarrowingEngine:
         k_tot = kalshi_pool_mask.bit_count()
         k_dn = k_tot - k_up
         k_pred_dir = "UP" if k_up > k_dn else ("DOWN" if k_dn > k_up else "NEUTRAL")
+        manual_consensus_sizing = self._compute_target_consensus_sizing(
+            idx_ds=idx_ds,
+            target_pos=t_pos,
+            predicted_dir=k_pred_dir,
+            reference_chains=reference_chains,
+            tf=tf,
+            consensus_sizing_enabled=consensus_sizing_enabled,
+        )
         kalshi_targets = self._compute_kalshi_empirical_targets(
             idx_ds=idx_ds,
             target_pos=t_pos,
@@ -3962,6 +4168,9 @@ class SmartNarrowingEngine:
             include_ladder=True,
             include_twins=True,
             live_implied_spot=live_implied_spot,
+            consensus_sizing=manual_consensus_sizing,
+            consensus_sizing_enabled=consensus_sizing_enabled,
+            simulator_market_cents=simulator_market_cents,
         )
 
         safe_page = max(1, int(page))
@@ -3993,6 +4202,8 @@ class SmartNarrowingEngine:
             "base_pool_rows": day_pool_mask.bit_count(),
             "target_row": target_row,
             "next_recommendation": next_recommendation,
+            "consensus_sizing_enabled": bool(consensus_sizing_enabled),
+            "consensus_sizing": kalshi_targets["consensus_sizing"],
             "stats": {
                 "total_rows": total_matched,
                 "up_count": up_c,

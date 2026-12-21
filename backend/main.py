@@ -472,6 +472,8 @@ class ManualDayQueryRequest(BaseModel):
     scaling_mode: str = "pct"
     strike_step: Optional[float] = None
     custom_strike: Optional[float] = None
+    consensus_sizing_enabled: bool = True
+    simulator_market_cents: Optional[float] = None
     timeframe: str = "daily"
 
     _alias_scale = model_validator(mode="before")(_normalize_scale_mode_alias)
@@ -492,6 +494,8 @@ class AutoRunRequest(BaseModel):
     scaling_mode: str = "pct"
     strike_step: Optional[float] = None
     custom_strike: Optional[float] = None
+    consensus_sizing_enabled: bool = True
+    simulator_market_cents: Optional[float] = None
     timeframe: str = "daily"
 
     _alias_scale = model_validator(mode="before")(_normalize_scale_mode_alias)
@@ -543,6 +547,8 @@ class WorkbenchQueryRequest(BaseModel):
     scaling_mode: str = "pct"
     strike_step: Optional[float] = None
     custom_strike: Optional[float] = None
+    consensus_sizing_enabled: bool = True
+    simulator_market_cents: Optional[float] = None
     timeframe: str = "daily"
 
     _alias_scale = model_validator(mode="before")(_normalize_scale_mode_alias)
@@ -1442,6 +1448,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/manual/query")
     def api_manual_day_query(payload: ManualDayQueryRequest) -> Dict[str, Any]:
         prof, pq_path = _resolve_active_parquet(payload.profile_id)
+        chains_state = storage.load_chains_state(timeframe=payload.timeframe)
         res = smart_engine.query_manual_day(
             profile_id=prof["id"],
             parquet_path=pq_path,
@@ -1461,6 +1468,9 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             strike_step=payload.strike_step,
             custom_strike=payload.custom_strike,
             timeframe=payload.timeframe,
+            reference_chains=chains_state["chains"],
+            consensus_sizing_enabled=payload.consensus_sizing_enabled,
+            simulator_market_cents=payload.simulator_market_cents,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -1536,6 +1546,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             reference_chains=chains_state["chains"] if eff_tf == chains_state["timeframe"] else storage.load_chains_state(timeframe=eff_tf)["chains"],
             use_consensus=eff_use_consensus,
             ensemble_id=eff_ens_id,
+            consensus_sizing_enabled=payload.consensus_sizing_enabled,
+            simulator_market_cents=payload.simulator_market_cents,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -1694,6 +1706,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         execution_mode: str = Query(default="dry_run"),
         source_mode: str = Query(default="auto"),
         timeframe: str = Query(default="daily"),
+        consensus_sizing_enabled: bool = Query(default=True),
         force_refresh: bool = Query(default=False),
         q: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
@@ -1719,6 +1732,10 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         eff_exec_mode = str(extra.get("execution_mode") or execution_mode or "dry_run")
         eff_source = str(extra.get("source_mode") or source_mode or "auto").lower()
         eff_timeframe = "weekly" if str(extra.get("timeframe") or timeframe or "daily").strip().lower() == "weekly" else "daily"
+        if "consensus_sizing_enabled" in extra and extra["consensus_sizing_enabled"] is not None:
+            eff_consensus_sizing_enabled = bool(extra["consensus_sizing_enabled"])
+        else:
+            eff_consensus_sizing_enabled = bool(consensus_sizing_enabled)
         eff_force = bool(extra.get("force_refresh", force_refresh))
 
         prof, pq_path = _resolve_active_parquet(eff_profile_id)
@@ -1729,6 +1746,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         if eff_source == "manual":
             raw_filters = extra.get("filters") or []
             day_filter_val = str(extra.get("day_filter") or ("ALL" if eff_timeframe == "weekly" else "TARGET_DAY"))
+            chains_state_man = storage.load_chains_state(timeframe=eff_timeframe)
             man_res = smart_engine.query_manual_day(
                 profile_id=prof["id"],
                 parquet_path=pq_path,
@@ -1743,6 +1761,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 custom_base_price=eff_base_price,
                 scaling_mode=eff_scaling,
                 timeframe=eff_timeframe,
+                reference_chains=chains_state_man["chains"],
+                consensus_sizing_enabled=eff_consensus_sizing_enabled,
             )
             kalshi_targets = man_res["kalshi_targets"]
             resolved_date = man_res["target_date"]
@@ -1763,6 +1783,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                     scaling_mode=eff_scaling,
                     timeframe=eff_timeframe,
                     live_implied_spot=live_spot,
+                    reference_chains=chains_state_man["chains"],
+                    consensus_sizing_enabled=eff_consensus_sizing_enabled,
                 )["kalshi_targets"]
         else:
             chains_state = storage.load_chains_state(timeframe=eff_timeframe)
@@ -1816,6 +1838,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 reference_chains=chains_state["chains"],
                 use_consensus=eff_use_consensus,
                 ensemble_id=eff_ens_id,
+                consensus_sizing_enabled=eff_consensus_sizing_enabled,
             )
             kalshi_targets = auto_res["kalshi_targets"]
             resolved_date = auto_res["target_date"]
@@ -1839,6 +1862,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                     reference_chains=chains_state["chains"],
                     use_consensus=eff_use_consensus,
                     ensemble_id=eff_ens_id,
+                    consensus_sizing_enabled=eff_consensus_sizing_enabled,
                 )["kalshi_targets"]
 
         live_bal: Optional[float] = None
@@ -1860,6 +1884,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             timeframe=eff_timeframe,
             recompute_targets_fn=_recompute_targets if eff_base_price is None else None,
             source_mode=eff_source,
+            consensus_sizing_enabled=eff_consensus_sizing_enabled,
         )
         return {"ok": True, "profile_id": prof["id"], **board}
 
