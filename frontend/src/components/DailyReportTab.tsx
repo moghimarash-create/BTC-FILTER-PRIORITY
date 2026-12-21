@@ -140,6 +140,12 @@ function isDeletableOrUnlockableReport(rep: DailyPositionReport): boolean {
   return false;
 }
 
+function parseHhmmToMinutes(val: string): number | null {
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec((val || '').trim());
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
 export const DailyReportTab: React.FC<Props> = ({
   dailyChains,
   weeklyChains,
@@ -155,7 +161,7 @@ export const DailyReportTab: React.FC<Props> = ({
     weekly_enabled: false,
     daily_chain_id: 'ens_ref3_aligned',
     weekly_chain_id: 'weekly_ens_ref3_aligned',
-    entry_window_start_et: '08:35',
+    entry_window_start_et: '20:00',
     entry_window_cutoff_et: '15:45',
     poll_interval_sec: 60,
     min_consensus_level: 'CAUTIOUS',
@@ -675,7 +681,7 @@ export const DailyReportTab: React.FC<Props> = ({
           </div>
 
           {/* Col 3: Date-Aware Entry Window (ET) & Minimum Consensus */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
             <div className="font-extrabold text-slate-900">
               ۳. پنجره زمانی آگاه به تاریخ (ET) و گیت توافق
             </div>
@@ -695,7 +701,7 @@ export const DailyReportTab: React.FC<Props> = ({
                       entry_window_start_et: e.target.value,
                     }))
                   }
-                  placeholder="08:35"
+                  placeholder="20:00"
                   data-testid="autopilot-window-start-input"
                   className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
                 />
@@ -728,8 +734,9 @@ export const DailyReportTab: React.FC<Props> = ({
                 <input
                   dir="ltr"
                   type="number"
-                  min={5}
-                  max={3600}
+                  min="5"
+                  max="3600"
+                  step="1"
                   value={configDraft.poll_interval_sec}
                   onChange={(e) =>
                     setConfigDraft((prev) => ({
@@ -740,6 +747,91 @@ export const DailyReportTab: React.FC<Props> = ({
                   className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
                 />
               </div>
+            </div>
+
+            {(() => {
+              const sM = parseHhmmToMinutes(configDraft.entry_window_start_et);
+              const cM = parseHhmmToMinutes(configDraft.entry_window_cutoff_et);
+              const isOvernight = sM !== null && cM !== null && sM > cM;
+              return isOvernight ? (
+                <div
+                  data-testid="autopilot-overnight-window-badge"
+                  className="rounded-lg border border-indigo-300 bg-indigo-50/90 px-2.5 py-1.5 text-[10px] font-extrabold text-indigo-950 leading-relaxed"
+                >
+                  🌙 پنجره شبانه دو روزه فعال: از ساعت{' '}
+                  <span dir="ltr" className="font-mono ltr-num">
+                    {configDraft.entry_window_start_et.trim()}
+                  </span>{' '}
+                  عصر روز قبل (T-1) تا ساعت{' '}
+                  <span dir="ltr" className="font-mono ltr-num">
+                    {configDraft.entry_window_cutoff_et.trim()}
+                  </span>{' '}
+                  روز تسویه (T)
+                </div>
+              ) : null;
+            })()}
+
+            {/* 3 Quick Entry Window Presets */}
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                data-testid="autopilot-preset-2000"
+                onClick={() =>
+                  setConfigDraft((prev) => ({
+                    ...prev,
+                    entry_window_start_et: '20:00',
+                    entry_window_cutoff_et: '15:45',
+                  }))
+                }
+                className={`px-2 py-1 rounded-md border text-[10px] font-extrabold transition ${
+                  configDraft.entry_window_start_et.trim() === '20:00' &&
+                  configDraft.entry_window_cutoff_et.trim() === '15:45'
+                    ? 'bg-indigo-700 text-white border-indigo-800 shadow-2xs'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-indigo-50'
+                }`}
+              >
+                🌙 20:00 شب قبل (کندل UTC+1h ★)
+              </button>
+
+              <button
+                type="button"
+                data-testid="autopilot-preset-1830"
+                onClick={() =>
+                  setConfigDraft((prev) => ({
+                    ...prev,
+                    entry_window_start_et: '18:30',
+                    entry_window_cutoff_et: '15:45',
+                  }))
+                }
+                className={`px-2 py-1 rounded-md border text-[10px] font-extrabold transition ${
+                  configDraft.entry_window_start_et.trim() === '18:30' &&
+                  configDraft.entry_window_cutoff_et.trim() === '15:45'
+                    ? 'bg-indigo-700 text-white border-indigo-800 shadow-2xs'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-indigo-50'
+                }`}
+              >
+                🕕 18:30 شب قبل (کندل کالشی+1h)
+              </button>
+
+              <button
+                type="button"
+                data-testid="autopilot-preset-0835"
+                onClick={() =>
+                  setConfigDraft((prev) => ({
+                    ...prev,
+                    entry_window_start_et: '08:35',
+                    entry_window_cutoff_et: '15:45',
+                  }))
+                }
+                className={`px-2 py-1 rounded-md border text-[10px] font-extrabold transition ${
+                  configDraft.entry_window_start_et.trim() === '08:35' &&
+                  configDraft.entry_window_cutoff_et.trim() === '15:45'
+                    ? 'bg-sky-700 text-white border-sky-800 shadow-2xs'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-sky-50'
+                }`}
+              >
+                ☀️ 08:35 صبح سشن نیویورک
+              </button>
             </div>
 
             <div className="space-y-1">
@@ -777,8 +869,8 @@ export const DailyReportTab: React.FC<Props> = ({
                 <input
                   dir="ltr"
                   type="number"
-                  min={0}
-                  max={95}
+                  min="0"
+                  max="95"
                   step="0.5"
                   value={configDraft.min_net_edge_cents}
                   onChange={(e) =>
@@ -799,7 +891,7 @@ export const DailyReportTab: React.FC<Props> = ({
                 <input
                   dir="ltr"
                   type="number"
-                  min={1}
+                  min="1"
                   step="1"
                   value={configDraft.max_budget_usd}
                   onChange={(e) =>

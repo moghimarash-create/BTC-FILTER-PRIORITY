@@ -79,7 +79,7 @@ export const KalshiAccountModal: React.FC<Props> = ({
         env,
         max_order_usd: Math.max(1, Number(maxOrderUsd) || 50),
         max_daily_exposure_usd: Math.max(1, Number(maxDailyUsd) || 200),
-        paper_bankroll_usd: Math.max(10, Number(paperBankrollUsd) || 1000),
+        paper_bankroll_usd: Math.max(1, Number(paperBankrollUsd) || 1000),
         test_connection: true,
       });
       setApiKeyId('');
@@ -297,7 +297,7 @@ export const KalshiAccountModal: React.FC<Props> = ({
               <input
                 dir="ltr"
                 type="number"
-                min={1}
+                min="1"
                 step="1"
                 value={maxOrderUsd}
                 onChange={(e) => setMaxOrderUsd(e.target.value)}
@@ -313,8 +313,8 @@ export const KalshiAccountModal: React.FC<Props> = ({
               <input
                 dir="ltr"
                 type="number"
-                min={1}
-                step="5"
+                min="1"
+                step="1"
                 value={maxDailyUsd}
                 onChange={(e) => setMaxDailyUsd(e.target.value)}
                 data-testid="kalshi-max-daily-input"
@@ -329,8 +329,8 @@ export const KalshiAccountModal: React.FC<Props> = ({
               <input
                 dir="ltr"
                 type="number"
-                min={10}
-                step="50"
+                min="1"
+                step="1"
                 value={paperBankrollUsd}
                 onChange={(e) => setPaperBankrollUsd(e.target.value)}
                 data-testid="kalshi-paper-bankroll-input"

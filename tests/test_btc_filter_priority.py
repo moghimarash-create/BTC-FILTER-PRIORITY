@@ -4710,7 +4710,7 @@ def test_btc_autopilot_config_persistence_validation_and_live_without_key_reject
         assert cfg["weekly_enabled"] is False
         assert cfg["daily_chain_id"] == "ens_ref3_aligned"
         assert cfg["weekly_chain_id"] == "weekly_ens_ref3_aligned"
-        assert cfg["entry_window_start_et"] == "08:35"
+        assert cfg["entry_window_start_et"] == "20:00"
         assert cfg["entry_window_cutoff_et"] == "15:45"
         assert cfg["poll_interval_sec"] == 60
         assert cfg["min_consensus_level"] == "CAUTIOUS"
@@ -4728,12 +4728,17 @@ def test_btc_autopilot_config_persistence_validation_and_live_without_key_reject
         assert live_err.status_code == 400
         assert "LIVE" in live_err.json()["detail"] or "کلید" in live_err.json()["detail"]
 
-        # Reject invalid ET window where start >= cutoff -> HTTP 400
+        # Reject overnight start earlier than 18:00 ET (e.g. 16:00 > 15:45 but < 18:00) and equal start == cutoff -> HTTP 400
         win_err = c.post(
             "/api/autopilot/config",
             json={"entry_window_start_et": "16:00", "entry_window_cutoff_et": "15:45"},
         )
         assert win_err.status_code == 400
+        eq_err = c.post(
+            "/api/autopilot/config",
+            json={"entry_window_start_et": "15:45", "entry_window_cutoff_et": "15:45"},
+        )
+        assert eq_err.status_code == 400
 
         # Save valid custom DRY_RUN config with auto_top1_ensemble and verify atomic persistence on disk
         save_res = c.post(
@@ -5022,6 +5027,8 @@ def test_btc_autopilot_date_aware_entry_window_t_minus_1_evening_never_locks_ski
                 "daily_enabled": True,
                 "weekly_enabled": False,
                 "daily_chain_id": "ens_ref3_aligned",
+                "entry_window_start_et": "08:35",
+                "entry_window_cutoff_et": "15:45",
                 "min_consensus_level": "ANY",
                 "min_net_edge_cents": 2.0,
             },
@@ -5518,3 +5525,239 @@ def test_btc_autopilot_delete_report_releases_lock_blocks_live_400_xlsx_export_a
         assert req_id in bundle_text, f"Missing Tab 5 test ID in compiled bundle: {req_id}"
     for forbidden_gold in ("XAUUSD", "KXGOLDD", "KXGOLDW", "GOLD-FILTER-PRIORITY"):
         assert forbidden_gold not in bundle_text, f"Forbidden Gold token in bundle: {forbidden_gold}"
+
+
+def test_btc_autopilot_overnight_window_2000_to_1545_three_phases_and_preserve_live_volume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    9) Verify:
+       - Non-destructive `/app/data` volume preservation: pre-existing `autopilot_config.json` (active `LIVE`)
+         and `daily_position_reports.json` (open `LIVE` position `rep-20261221-ffc8178a`) remain 100% untouched on startup.
+       - Overnight `T-1 ➔ T` entry window validation:
+         * `start == cutoff` (`20:00..20:00`), invalid `HH:MM` (`24:10..15:45`), and overnight start `< 18:00`
+           (`17:59..15:45`) are rejected with `HTTP 400`.
+         * Valid overnight windows (`18:00..15:45`, `18:30..15:45`, `20:00..15:45`) are accepted (`HTTP 200`).
+       - Exact 3 chronological checkpoints on overnight `"20:00"` to `"15:45"` ET window for target day `T = 2026-12-21`
+         (`T-1 = 2026-12-20`, contract `KXBTCD-26DEC2117`):
+         1) `19:15 ET` on `T-1` (`2026-12-20 19:15 EST` = `2026-12-21T00:15:00Z`) ➔ `WAITING_FOR_WINDOW` (unlocked, 0 burned lock).
+         2) `20:05 ET` on `T-1` (`2026-12-20 20:05 EST` = `2026-12-21T01:05:00Z`, 1h after `00:00 UTC` candle) ➔ `ORDER_PLACED` (`OPEN`).
+         3) `16:00 ET` on `T` (`2026-12-21 16:00 EST` = `2026-12-21T21:00:00Z`, after `15:45 ET` cutoff of `T` on a zero-edge day) ➔ `SKIPPED_NO_EDGE` (`is_locked_final = True`).
+       - Compiled frontend bundle includes overnight badge & quick preset test IDs and zero `step="5"` / `step="50"` traps.
+    """
+    import datetime
+    import json
+    from backend.autopilot import _build_date_aware_window_et
+
+    # Unit check on `_build_date_aware_window_et` for overnight `20:00..15:45` vs same-day `08:35..15:45`
+    ov_start, ov_cutoff = _build_date_aware_window_et("2026-12-21", "20:00", "15:45")
+    assert ov_start.strftime("%Y-%m-%d %H:%M:%S") == "2026-12-20 20:00:00"
+    assert ov_cutoff.strftime("%Y-%m-%d %H:%M:%S") == "2026-12-21 15:45:59"
+    assert ov_start < ov_cutoff
+
+    sd_start, sd_cutoff = _build_date_aware_window_et("2026-12-21", "08:35", "15:45")
+    assert sd_start.strftime("%Y-%m-%d %H:%M:%S") == "2026-12-21 08:35:00"
+    assert sd_cutoff.strftime("%Y-%m-%d %H:%M:%S") == "2026-12-21 15:45:59"
+
+    # A) Verify non-destructive preservation of existing `/app/data` LIVE config & open LIVE position on startup
+    live_vol_dir = tmp_path / "live_prod_volume"
+    live_vol_dir.mkdir(parents=True, exist_ok=True)
+    saved_live_cfg = {
+        "enabled": True,
+        "execution_mode": "LIVE",
+        "daily_enabled": True,
+        "weekly_enabled": False,
+        "daily_chain_id": "ens_ref3_aligned",
+        "weekly_chain_id": "weekly_ens_ref3_aligned",
+        "entry_window_start_et": "08:35",
+        "entry_window_cutoff_et": "15:45",
+        "poll_interval_sec": 60,
+        "min_consensus_level": "CAUTIOUS",
+        "min_net_edge_cents": 2.0,
+        "max_budget_usd": 50.0,
+        "consensus_sizing_enabled": True,
+        "auto_tp_enabled": True,
+        "auto_sync_sheets": True,
+    }
+    saved_live_reports = [
+        {
+            "report_id": "rep-20261221-ffc8178a",
+            "idempotency_key": "daily:2026-12-21:KXBTCD-26DEC2117:LIVE",
+            "is_locked_final": True,
+            "source": "AUTOPILOT",
+            "execution_mode": "LIVE",
+            "timeframe": "daily",
+            "target_date": "2026-12-21",
+            "event_ticker": "KXBTCD-26DEC2117",
+            "series_ticker": "KXBTCD",
+            "status": "OPEN",
+            "total_cost_usd": 24.5,
+            "open_exposure_usd": 24.5,
+            "legs": [],
+        }
+    ]
+    (live_vol_dir / "autopilot_config.json").write_text(json.dumps(saved_live_cfg), encoding="utf-8")
+    (live_vol_dir / "daily_position_reports.json").write_text(json.dumps(saved_live_reports), encoding="utf-8")
+
+    live_app = create_app(data_dir=live_vol_dir)
+    with TestClient(live_app) as lc:
+        loaded_st = lc.get("/api/autopilot/status").json()
+        assert loaded_st["config"]["enabled"] is True
+        assert loaded_st["config"]["execution_mode"] == "LIVE"
+        # Existing saved `entry_window_start_et` on disk ("08:35") is NOT overwritten on startup!
+        assert loaded_st["config"]["entry_window_start_et"] == "08:35"
+        loaded_reps = lc.get("/api/reports/daily").json()["reports"]
+        assert len(loaded_reps) == 1
+        assert loaded_reps[0]["report_id"] == "rep-20261221-ffc8178a"
+        assert loaded_reps[0]["execution_mode"] == "LIVE"
+        assert loaded_reps[0]["status"] == "OPEN"
+
+    # B) Test overnight `20:00` to `15:45` ET window across all 3 checkpoints on target day `T = 2026-12-21`
+    app = create_app(data_dir=tmp_path / "ap_overnight_3_phases")
+    km = app.state.kalshi_manager
+    ap = app.state.autopilot
+
+    with TestClient(app) as c:
+        # Validation checks on overnight config endpoint
+        for bad_start, bad_cut in (("20:00", "20:00"), ("17:59", "15:45"), ("09:00", "08:30"), ("24:10", "15:45")):
+            bad_res = c.post(
+                "/api/autopilot/config",
+                json={"entry_window_start_et": bad_start, "entry_window_cutoff_et": bad_cut},
+            )
+            assert bad_res.status_code == 400, f"Expected 400 for {bad_start}..{bad_cut}"
+
+        for ok_start, ok_cut in (("18:00", "15:45"), ("18:30", "15:45"), ("20:00", "15:45")):
+            ok_res = c.post(
+                "/api/autopilot/config",
+                json={
+                    "enabled": True,
+                    "execution_mode": "DRY_RUN",
+                    "daily_enabled": True,
+                    "weekly_enabled": False,
+                    "daily_chain_id": "ens_ref3_aligned",
+                    "entry_window_start_et": ok_start,
+                    "entry_window_cutoff_et": ok_cut,
+                    "min_consensus_level": "ANY",
+                    "min_net_edge_cents": 2.0,
+                },
+            )
+            assert ok_res.status_code == 200, f"Expected 200 for {ok_start}..{ok_cut}"
+
+        ar_mon = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_ref3_aligned", "target_date": "2026-12-21"},
+        ).json()
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_autopilot_kalshi_board(
+                [
+                    {
+                        "event_ticker": "KXBTCD-26DEC2117",
+                        "series_ticker": "KXBTCD",
+                        "strike_date": "2026-12-21T22:00:00Z",
+                        "strikes": _build_profitable_btc_strikes_for_signal(ar_mon["kalshi_targets"]),
+                    }
+                ]
+            ),
+        )
+
+        # Checkpoint 1: `19:15 ET` on `T-1` (`2026-12-20 19:15 EST` = `2026-12-21T00:15:00Z`) -> WAITING_FOR_WINDOW
+        dt_1915_t_minus_1 = datetime.datetime(2026, 12, 21, 0, 15, 0, tzinfo=datetime.timezone.utc)
+        cyc_1915 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=dt_1915_t_minus_1,
+            trigger_source="SCHEDULER",
+        )
+        d_1915 = cyc_1915["timeframes"]["daily"]
+        assert d_1915["action"] == "WAITING_FOR_WINDOW"
+        assert d_1915["is_locked_final"] is False
+        assert c.get("/api/reports/daily").json()["reports"] == []
+
+        # Checkpoint 2: `20:05 ET` on `T-1` (`2026-12-20 20:05 EST` = `2026-12-21T01:05:00Z`) -> ORDER_PLACED (`OPEN`)
+        dt_2005_t_minus_1 = datetime.datetime(2026, 12, 21, 1, 5, 0, tzinfo=datetime.timezone.utc)
+        cyc_2005 = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=dt_2005_t_minus_1,
+            trigger_source="SCHEDULER",
+        )
+        d_2005 = cyc_2005["timeframes"]["daily"]
+        assert d_2005["action"] == "ORDER_PLACED"
+        assert d_2005["target_date"] == "2026-12-21"
+        assert d_2005["event_ticker"] == "KXBTCD-26DEC2117"
+        reps_open = c.get("/api/reports/daily").json()["reports"]
+        assert len(reps_open) == 1 and reps_open[0]["status"] == "OPEN"
+
+    # Checkpoint 3: Zero-edge day across overnight window (`20:05 ET T-1` -> `WAITING_FOR_EDGE`, then `16:00 ET T` -> `SKIPPED_NO_EDGE`)
+    app_no_edge = create_app(data_dir=tmp_path / "ap_overnight_no_edge_cutoff")
+    km_ne = app_no_edge.state.kalshi_manager
+    ap_ne = app_no_edge.state.autopilot
+
+    with TestClient(app_no_edge) as c_ne:
+        p0_mon = float(ar_mon["kalshi_targets"]["base_price"])
+        overpriced_strikes = [
+            {"floor_strike": round(p0_mon - 250.0) - 0.01, "yes_bid_cents": 1.0, "yes_ask_cents": 99.0},
+            {"floor_strike": round(p0_mon) - 0.01, "yes_bid_cents": 1.0, "yes_ask_cents": 99.0},
+            {"floor_strike": round(p0_mon + 250.0) - 0.01, "yes_bid_cents": 1.0, "yes_ask_cents": 99.0},
+        ]
+        monkeypatch.setattr(
+            km_ne,
+            "_cached_public_get",
+            _make_mock_btc_autopilot_kalshi_board(
+                [
+                    {
+                        "event_ticker": "KXBTCD-26DEC2117",
+                        "series_ticker": "KXBTCD",
+                        "strike_date": "2026-12-21T22:00:00Z",
+                        "strikes": overpriced_strikes,
+                    }
+                ]
+            ),
+        )
+        c_ne.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "daily_enabled": True,
+                "weekly_enabled": False,
+                "daily_chain_id": "ens_ref3_aligned",
+                "entry_window_start_et": "20:00",
+                "entry_window_cutoff_et": "15:45",
+                "min_consensus_level": "ANY",
+                "min_net_edge_cents": 2.0,
+            },
+        )
+
+        # At `20:05 ET T-1` inside overnight window with zero edge -> unlocked `WAITING_FOR_EDGE`
+        cyc_wait = ap_ne.run_once_sync(
+            ignore_time_window=False,
+            now_utc=datetime.datetime(2026, 12, 21, 1, 5, 0, tzinfo=datetime.timezone.utc),
+            trigger_source="SCHEDULER",
+        )
+        assert cyc_wait["timeframes"]["daily"]["action"] == "WAITING_FOR_EDGE"
+        rep_w = c_ne.get("/api/reports/daily").json()["reports"][0]
+        assert rep_w["status"] == "WAITING_FOR_EDGE" and rep_w["is_locked_final"] is False
+
+        # At `16:00 ET` on `T` (`2026-12-21 16:00 EST` = `2026-12-21T21:00:00Z`, past `15:45 ET` cutoff of `T`) -> `SKIPPED_NO_EDGE`
+        cyc_1600 = ap_ne.run_once_sync(
+            ignore_time_window=False,
+            now_utc=datetime.datetime(2026, 12, 21, 21, 0, 0, tzinfo=datetime.timezone.utc),
+            trigger_source="SCHEDULER",
+        )
+        assert cyc_1600["expired_waiting_finalized"] == 1
+        rep_skip = c_ne.get("/api/reports/daily").json()["reports"][0]
+        assert rep_skip["status"] == "SKIPPED_NO_EDGE"
+        assert rep_skip["is_locked_final"] is True
+
+    # Verify compiled bundle contains new overnight badge & preset buttons and zero step="5" / step="50"
+    dist_dir = Path(__file__).resolve().parent.parent / "frontend" / "dist" / "assets"
+    bundle_text = "\n".join(p.read_text(encoding="utf-8") for p in dist_dir.glob("*.js"))
+    for test_id in (
+        "autopilot-overnight-window-badge",
+        "autopilot-preset-2000",
+        "autopilot-preset-1830",
+        "autopilot-preset-0835",
+    ):
+        assert test_id in bundle_text, f"Missing overnight UI test ID in compiled bundle: {test_id}"
+    assert 'step:"5"' not in bundle_text and 'step:"50"' not in bundle_text

@@ -80,7 +80,7 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "weekly_enabled": False,
     "daily_chain_id": "ens_ref3_aligned",
     "weekly_chain_id": "weekly_ens_ref3_aligned",
-    "entry_window_start_et": "08:35",
+    "entry_window_start_et": "20:00",
     "entry_window_cutoff_et": "15:45",
     "poll_interval_sec": 60,
     "min_consensus_level": "CAUTIOUS",
@@ -131,15 +131,27 @@ def _build_date_aware_window_et(
     cutoff_hm: str,
 ) -> Tuple[datetime.datetime, datetime.datetime]:
     """
-    Build full timezone-aware `America/New_York` start and cutoff datetimes on `anchor_date_iso`
-    so an evening `T-1` open contract (e.g. `18:55 ET` on `T-1` for target day `T`) is recognized as
-    `now_et < target_window_start_dt` (`WAITING_FOR_WINDOW`) and NEVER locked early as `SKIPPED_NO_EDGE`.
+    Build full timezone-aware `America/New_York` start and cutoff datetimes for `anchor_date_iso`:
+      - Same-day window (`start_hm <= cutoff_hm`, e.g. `00:05..15:45` or `08:35..15:45`):
+        both `start_dt` and `cutoff_dt` are anchored on `target_date` (`T`).
+      - Overnight two-day window (`start_hm > cutoff_hm`, e.g. `20:00..15:45` or `18:30..15:45`):
+        `start_dt` is anchored on `target_date - 1 day` (`T-1` evening) and
+        `cutoff_dt` is anchored on `target_date` (`T`).
     """
-    _, _, s_hh, s_mm = _parse_hhmm_minutes(start_hm, "start")
-    _, _, c_hh, c_mm = _parse_hhmm_minutes(cutoff_hm, "cutoff")
+    _, start_mins, s_hh, s_mm = _parse_hhmm_minutes(start_hm, "start")
+    _, cutoff_mins, c_hh, c_mm = _parse_hhmm_minutes(cutoff_hm, "cutoff")
     d_obj = datetime.date.fromisoformat(anchor_date_iso.strip())
-    start_dt = datetime.datetime(d_obj.year, d_obj.month, d_obj.day, s_hh, s_mm, 0, tzinfo=NY_TZ)
-    cutoff_dt = datetime.datetime(d_obj.year, d_obj.month, d_obj.day, c_hh, c_mm, 59, tzinfo=NY_TZ)
+    start_date = d_obj - datetime.timedelta(days=1) if start_mins > cutoff_mins else d_obj
+    start_dt = datetime.datetime.combine(
+        start_date,
+        datetime.time(s_hh, s_mm, 0),
+        tzinfo=NY_TZ,
+    )
+    cutoff_dt = datetime.datetime.combine(
+        d_obj,
+        datetime.time(c_hh, c_mm, 59),
+        tzinfo=NY_TZ,
+    )
     return start_dt, cutoff_dt
 
 
@@ -261,16 +273,20 @@ class AutoPilotScheduler:
                 )
 
         start_hm, start_mins, _, _ = _parse_hhmm_minutes(
-            str(candidate.get("entry_window_start_et") or "08:35"),
+            str(candidate.get("entry_window_start_et") or "20:00"),
             "شروع پنجره ورود (ET)",
         )
         cutoff_hm, cutoff_mins, _, _ = _parse_hhmm_minutes(
             str(candidate.get("entry_window_cutoff_et") or "15:45"),
             "پایان پنجره ورود (ET)",
         )
-        if start_mins >= cutoff_mins:
+        if start_mins == cutoff_mins:
             raise ValueError(
-                f"ساعت شروع پنجره ورود ({start_hm} ET) باید قبل از ساعت پایان پنجره ({cutoff_hm} ET) باشد."
+                f"ساعت شروع و پایان پنجره ورود نمی‌توانند یکسان باشند ({start_hm} ET)."
+            )
+        if start_mins > cutoff_mins and start_mins < 18 * 60:
+            raise ValueError(
+                f"در پنجره شبانه روز قبل (T-1 ➔ T)، ساعت شروع ({start_hm} ET) نمی‌تواند زودتر از ساعت بازگشایی قرارداد کالشی (18:00 ET) باشد."
             )
 
         min_cons = str(candidate.get("min_consensus_level") or "CAUTIOUS").strip().upper()
@@ -1490,7 +1506,8 @@ class AutoPilotScheduler:
         if not ignore_time_window and before_target_window:
             msg_wait_win = (
                 f"رویداد {event_ticker} برای تاریخ هدف {window_anchor_date} باز شده اما هنوز به پنجره ورود "
-                f"({window_anchor_date} {cfg['entry_window_start_et']} تا {cfg['entry_window_cutoff_et']} ET) نرسیده‌ایم "
+                f"({target_window_start_dt.strftime('%Y-%m-%d %H:%M')} تا "
+                f"{target_window_cutoff_dt.strftime('%Y-%m-%d %H:%M')} ET) نرسیده‌ایم "
                 f"(ساعت فعلی: {now_et_dt.strftime('%Y-%m-%d %H:%M')} ET)."
             )
             return {
@@ -2342,7 +2359,10 @@ class AutoPilotScheduler:
         cfg = self.get_config()
         _, start_mins, _, _ = _parse_hhmm_minutes(cfg["entry_window_start_et"], "start")
         _, cutoff_mins, _, _ = _parse_hhmm_minutes(cfg["entry_window_cutoff_et"], "cutoff")
-        in_window_clock = start_mins <= now_mins <= cutoff_mins
+        if start_mins <= cutoff_mins:
+            in_window_clock = start_mins <= now_mins <= cutoff_mins
+        else:
+            in_window_clock = (now_mins >= start_mins) or (now_mins <= cutoff_mins)
 
         reports = self._load_reports()
         open_positions_count = sum(1 for r in reports if r.get("status") == "OPEN")
