@@ -559,12 +559,12 @@ export const DailyReportTab: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Phase 2 Live Anchor P0 · 14D ATR · Favorable Move ATR · 2-Tranche & Anti-Chase Telemetry Strip */}
+        {/* Phase 2.5 Live Anchor P0 + anchor_ticker · P0 Implied ¢ · Live Implied Move $ · 2-Tranche & Anti-Chase Telemetry Strip */}
         <div
           data-testid="autopilot-anchor-atr-strip"
           className="rounded-xl border border-indigo-200 bg-gradient-to-l from-indigo-50/80 via-slate-50 to-sky-50/70 p-3 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-2.5 text-xs"
         >
-          {/* 1. Daily Anchor P0 */}
+          {/* 1. Daily Anchor P0 + Locked Anchor Ticker */}
           <div
             data-testid="autopilot-anchor-p0-card"
             className="rounded-lg bg-white border border-indigo-200 px-3 py-2 flex flex-col justify-between gap-1"
@@ -586,81 +586,136 @@ export const DailyReportTab: React.FC<Props> = ({
             <div dir="ltr" className="font-mono text-sm font-extrabold text-slate-950 ltr-num">
               {anchorTel?.anchor_price_p0 ? `$${formatPrice(anchorTel.anchor_price_p0)}` : 'در انتظار تیک ۱۷:۰۵ ET'}
             </div>
-            <div className="text-[10px] text-slate-600 font-semibold flex items-center justify-between">
-              <span>Spot فعلی:</span>
-              <span dir="ltr" className="font-mono font-bold text-slate-800 ltr-num">
-                {anchorTel?.spot_now ? `$${formatPrice(anchorTel.spot_now)}` : '—'}
+            <div className="text-[10px] text-slate-600 font-semibold flex items-center justify-between gap-1">
+              <span
+                dir="ltr"
+                title={anchorTel?.anchor_ticker || anchorTel?.event_ticker || ''}
+                className="truncate rounded bg-slate-100 border border-slate-200 px-1.5 py-0.2 font-mono text-[9px] font-bold text-indigo-900 ltr-num max-w-[140px]"
+              >
+                {anchorTel?.anchor_ticker || anchorTel?.event_ticker || 'بدون تیکر لنگر'}
+              </span>
+              <span dir="ltr" className="font-mono font-bold text-slate-800 ltr-num shrink-0">
+                {anchorTel?.spot_now ? `Spot $${formatPrice(anchorTel.spot_now)}` : 'Spot —'}
               </span>
             </div>
           </div>
 
-          {/* 2. 14-Day ATR */}
-          <div
-            data-testid="autopilot-atr14d-card"
-            className="rounded-lg bg-white border border-sky-200 px-3 py-2 flex flex-col justify-between gap-1"
-          >
-            <span className="text-[10px] font-extrabold text-sky-950">
-              📏 نوسان ۱۴روزه دیتاست (ATR 14D)
-            </span>
-            <div dir="ltr" className="font-mono text-sm font-extrabold text-sky-900 ltr-num">
-              ${formatPrice(anchorTel?.atr_14d ?? 1450)}
-            </div>
-            <div className="text-[10px] text-slate-600 font-semibold">
-              کلمپ امن <span className="font-mono ltr-num">[$500..$5,000]</span> ({anchorTel?.atr_samples ?? 14} روز)
-            </div>
-          </div>
+          {/* 2. Live Anchor Implied Probability (P0 Implied ¢) */}
+          {(() => {
+            const p0Cents =
+              typeof anchorTel?.p0_implied_cents === 'number' ? anchorTel.p0_implied_cents : null;
+            const isGiftBand = p0Cents !== null && p0Cents >= 18.0 && p0Cents <= 38.0;
+            const isNormalBand = p0Cents !== null && p0Cents > 38.0 && p0Cents <= 68.0;
+            const isChaseBand = p0Cents !== null && p0Cents > 68.0;
+            const isShockBand = p0Cents !== null && p0Cents < 18.0;
 
-          {/* 3. Live Favorable Move ATR */}
-          <div
-            data-testid="autopilot-favorable-atr-card"
-            className={`rounded-lg border px-3 py-2 flex flex-col justify-between gap-1 ${
-              anchorTel?.anti_chase_active
-                ? 'bg-rose-50/90 border-rose-300'
-                : anchorTel?.gift_boost_active
-                ? 'bg-emerald-50/90 border-emerald-300'
-                : 'bg-white border-slate-200'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-1">
-              <span className="text-[10px] font-extrabold text-slate-900">
-                📐 جابه‌جایی جهت‌دار (ATR)
-              </span>
-              {anchorTel?.predicted_dir && (
-                <span
-                  className={`rounded px-1.5 py-0.2 font-mono text-[9px] font-extrabold ${
-                    anchorTel.predicted_dir === 'UP'
-                      ? 'bg-emerald-100 text-emerald-900'
-                      : 'bg-rose-100 text-rose-900'
-                  }`}
-                >
-                  {anchorTel.predicted_dir}
-                </span>
-              )}
-            </div>
-            <div
-              dir="ltr"
-              className={`font-mono text-sm font-extrabold ltr-num ${
-                anchorTel?.anti_chase_active
-                  ? 'text-rose-800'
-                  : anchorTel?.gift_boost_active
-                  ? 'text-emerald-800'
-                  : 'text-slate-950'
-              }`}
-            >
-              {anchorTel?.favorable_move_atr !== null && anchorTel?.favorable_move_atr !== undefined
-                ? `${anchorTel.favorable_move_atr >= 0 ? '+' : ''}${anchorTel.favorable_move_atr.toFixed(2)} ATR`
-                : '0.00 ATR'}
-            </div>
-            <div className="text-[10px] font-bold">
-              {anchorTel?.anti_chase_active ? (
-                <span className="text-rose-800">⛔ بالای سقف تعقیب (+{(anchorTel.anti_chase_max_atr ?? 0.6).toFixed(2)} ATR)</span>
-              ) : anchorTel?.gift_boost_active ? (
-                <span className="text-emerald-800">🎁 تخفیف Gift Boost (۱۰۰٪ بودجه)</span>
-              ) : (
-                <span className="text-slate-600">✓ در بازه مجاز ورود بدون تعقیب</span>
-              )}
-            </div>
-          </div>
+            const cardCls = isChaseBand
+              ? 'bg-amber-50/95 border-amber-400'
+              : isGiftBand
+              ? 'bg-emerald-50/95 border-emerald-300'
+              : isNormalBand
+              ? 'bg-sky-50/90 border-sky-300'
+              : 'bg-white border-slate-200';
+
+            const valCls = isChaseBand
+              ? 'text-amber-900'
+              : isGiftBand
+              ? 'text-emerald-800'
+              : isNormalBand
+              ? 'text-sky-900'
+              : 'text-slate-900';
+
+            return (
+              <div
+                data-testid="autopilot-p0-implied-card"
+                className={`rounded-lg border px-3 py-2 flex flex-col justify-between gap-1 ${cardCls}`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-extrabold text-slate-900">
+                    🎯 احتمال زنده لنگر (P₀ Implied ¢)
+                  </span>
+                  {anchorTel?.predicted_dir && (
+                    <span
+                      className={`rounded px-1.5 py-0.2 font-mono text-[9px] font-extrabold ${
+                        anchorTel.predicted_dir === 'UP'
+                          ? 'bg-emerald-100 text-emerald-900'
+                          : 'bg-rose-100 text-rose-900'
+                      }`}
+                    >
+                      {anchorTel.predicted_dir}
+                    </span>
+                  )}
+                </div>
+                <div dir="ltr" className={`font-mono text-sm font-extrabold ltr-num ${valCls}`}>
+                  {p0Cents !== null ? `${p0Cents.toFixed(1)}¢` : 'در انتظار تابلوی زنده'}
+                </div>
+                <div className="text-[10px] font-bold">
+                  {isChaseBand ? (
+                    <span className="text-amber-900">⚠️ پیش‌خور بالای ۶۸¢ (قفل Anti-Chase)</span>
+                  ) : isGiftBand ? (
+                    <span className="text-emerald-800">🎁 تخفیف Gift Boost (۱۸..۳۸¢ · ۱۰۰٪)</span>
+                  ) : isShockBand ? (
+                    <span className="text-slate-700">🛡️ گارد شوک &lt; ۱۸¢ (سقف ۶۰٪ قسط ۱)</span>
+                  ) : isNormalBand ? (
+                    <span className="text-sky-900">✓ ناحیه نرمال ورود (۳۸..۶۸¢)</span>
+                  ) : (
+                    <span className="text-slate-600">
+                      نسبت حرکت:{' '}
+                      <span dir="ltr" className="font-mono ltr-num">
+                        {typeof anchorTel?.favorable_move_atr === 'number'
+                          ? `${anchorTel.favorable_move_atr >= 0 ? '+' : ''}${anchorTel.favorable_move_atr.toFixed(2)}x`
+                          : '0.00x'}
+                      </span>
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* 3. Live Ladder Implied Move ($) + Source Badge */}
+          {(() => {
+            const isKalshiLive = anchorTel?.volatility_source === 'KALSHI_LIVE_LADDER';
+            const liveMoveUsd = anchorTel?.live_implied_move_usd ?? anchorTel?.atr_14d ?? 1450;
+            const moveRatio = anchorTel?.effective_move_ratio ?? anchorTel?.favorable_move_atr;
+            return (
+              <div
+                data-testid="autopilot-live-move-card"
+                className="rounded-lg bg-white border border-sky-200 px-3 py-2 flex flex-col justify-between gap-1"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-extrabold text-sky-950">
+                    📏 دامنه نوسان ضمنی تابلو (Implied Move)
+                  </span>
+                  <span
+                    className={`rounded px-1.5 py-0.2 font-mono text-[9px] font-extrabold ltr-num shrink-0 ${
+                      isKalshiLive
+                        ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                        : 'bg-amber-100 text-amber-900 border border-amber-300'
+                    }`}
+                  >
+                    {isKalshiLive ? 'KALSHI LIVE' : 'ATR Fallback'}
+                  </span>
+                </div>
+                <div dir="ltr" className="font-mono text-sm font-extrabold text-sky-900 ltr-num">
+                  ${formatPrice(liveMoveUsd)}
+                </div>
+                <div className="text-[10px] text-slate-600 font-semibold flex items-center justify-between">
+                  <span>
+                    ATR 14D:{' '}
+                    <span dir="ltr" className="font-mono font-bold ltr-num">
+                      ${formatPrice(anchorTel?.atr_14d ?? 1450)}
+                    </span>
+                  </span>
+                  <span dir="ltr" className="font-mono font-bold text-slate-800 ltr-num">
+                    {typeof moveRatio === 'number'
+                      ? `${moveRatio >= 0 ? '+' : ''}${moveRatio.toFixed(2)} Move`
+                      : '0.00 Move'}
+                  </span>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* 4. Tranche 1 (60%) & Tranche 2 (40%) Live State */}
           <div
@@ -674,29 +729,29 @@ export const DailyReportTab: React.FC<Props> = ({
               ۱) {anchorTel?.tranche1_label_fa || 'آماده قسط ۱ (۶۰٪ از ۱۹:۳۰ ET)'}
             </div>
             <div className="text-[10px] font-bold text-indigo-900 truncate" title={anchorTel?.tranche2_label_fa}>
-              ۲) {anchorTel?.tranche2_label_fa || 'کمین لندن ۰۲:۳۰ / نیویورک ۰۸:۳۵ (۴۰٪)'}
+              ۲) {anchorTel?.tranche2_label_fa || 'کمین لندن ≤۵۳¢ / نیویورک ≤۶۰¢ (۴۰٪)'}
             </div>
           </div>
 
-          {/* 5. Anti-Chase ATR Guard Status */}
+          {/* 5. Native P0-Cent Anti-Chase Guard Status */}
           <div
             data-testid="autopilot-antichase-guard-card"
             className={`rounded-lg border px-3 py-2 flex flex-col justify-between gap-1 ${
               anchorTel?.anti_chase_active
-                ? 'bg-rose-100/90 border-rose-400 text-rose-950'
+                ? 'bg-amber-100/90 border-amber-400 text-amber-950'
                 : 'bg-emerald-50/70 border-emerald-300 text-emerald-950'
             }`}
           >
             <span className="text-[10px] font-extrabold">
-              🛡️ محافظ ضدتعقیب (Anti-Chase Guard)
+              🛡️ وضعیت گارد ضدتعقیب (Anti-Chase)
             </span>
             <div className="text-xs font-extrabold">
               {anchorTel?.anti_chase_active
-                ? '⛔ مسدود موقت (انتظار پولبک ≤ ۰.۴۵ ATR)'
-                : '✓ باز و ایمن (بدون فرار قیمت)'}
+                ? '⚠️ قفل فعال (انتظار پولبک ≤ ۶۳¢)'
+                : '✓ باز و ایمن (P₀ ≤ ۶۸¢)'}
             </div>
-            <div dir="ltr" className="font-mono text-[10px] font-bold opacity-85 ltr-num">
-              Max: +{(anchorTel?.anti_chase_max_atr ?? 0.6).toFixed(2)} ATR | Unlock: ≤0.45 ATR
+            <div dir="ltr" className="font-mono text-[10px] font-bold opacity-90 ltr-num">
+              Lock &gt; {anchorTel?.anti_chase_lock_cents ?? 68}¢ | Unlock ≤ {anchorTel?.anti_chase_unlock_cents ?? 63}¢
             </div>
           </div>
         </div>
@@ -1711,7 +1766,20 @@ export const DailyReportTab: React.FC<Props> = ({
                             <span dir="ltr" className="font-mono text-[11px] font-bold text-slate-700 ltr-num">
                               P₀:${formatPrice(rep.anchor_price_p0 ?? rep.base_price)}
                             </span>
-                            {typeof rep.favorable_move_atr === 'number' && (
+                            {typeof rep.p0_implied_cents === 'number' ? (
+                              <span
+                                dir="ltr"
+                                className={`rounded px-1 py-0.2 font-mono text-[10px] font-bold ltr-num ${
+                                  rep.p0_implied_cents > 68.0
+                                    ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                    : rep.p0_implied_cents >= 18.0 && rep.p0_implied_cents <= 38.0
+                                    ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                                    : 'bg-sky-100 text-sky-900 border border-sky-300'
+                                }`}
+                              >
+                                {rep.p0_implied_cents.toFixed(1)}¢
+                              </span>
+                            ) : typeof rep.favorable_move_atr === 'number' ? (
                               <span
                                 dir="ltr"
                                 className={`rounded px-1 py-0.2 font-mono text-[10px] font-bold ltr-num ${
@@ -1725,7 +1793,7 @@ export const DailyReportTab: React.FC<Props> = ({
                                 {rep.favorable_move_atr >= 0 ? '+' : ''}
                                 {rep.favorable_move_atr.toFixed(2)}ATR
                               </span>
-                            )}
+                            ) : null}
                           </div>
                           {rep.tp2 && (
                             <div dir="ltr" className="font-mono text-[11px] font-extrabold text-slate-950 ltr-num mt-0.5">

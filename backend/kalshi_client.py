@@ -1076,6 +1076,387 @@ def evaluate_strike_on_twins(
     return yes_wins, no_wins, fair_yes_prob, fair_no_prob
 
 
+LIVE_LADDER_MAX_SPREAD_CENTS = 14.0
+LIVE_IMPLIED_MOVE_MIN_USD = 450.0
+LIVE_IMPLIED_MOVE_MAX_USD = 5500.0
+LIVE_IMPLIED_MOVE_IQR_SCALE = 1.15
+
+
+def compute_live_p0_board_metrics(
+    *,
+    markets: Sequence[Dict[str, Any]],
+    anchor_price_p0: float,
+    predicted_dir: str,
+    spot_now: Optional[float] = None,
+    fallback_atr_14d: float = 1450.0,
+    locked_anchor_ticker: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Phase 2.5 Live Kalshi Ladder Metrics Engine:
+      1. Anti-Outlier Liquidity Filter:
+         Selects ONLY open directional threshold (`T`-strike) markets with valid quotes
+         (`1 <= bid <= ask <= 99`) and logical spread (`ask - bid <= 14¢`), ignoring `B`-brackets
+         and wide/illiquid outlier quotes.
+      2. Nearest Anchor `T`-Strike Extraction:
+         Identifies `anchor_ticker`, `anchor_strike_val`, and directional `anchor_dir_ask_cents`
+         closest to `anchor_price_p0` (plus `locked_anchor_current_ask_cents` when `locked_anchor_ticker` is given).
+      3. Piecewise Linear Interpolation of `p0_implied_cents` (`[1.0, 99.0]`):
+         Interpolates directional midpoint probability (`yes` for `UP`, `no` for `DOWN`) right at
+         `anchor_price_p0` between bracketing liquid strikes `K_low <= P0 <= K_high`, clamping cleanly
+         to the boundary liquid strike when `P0` moves outside the quoted liquid range.
+      4. Live Implied Move (`live_implied_move_usd`) & Tier-3 Fallback:
+         Extracts quartile strikes `K_75` (`yes_mid = 75¢`) and `K_25` (`yes_mid = 25¢`) via direct
+         crossing interpolation or logit slope across `[15¢..85¢]` liquid strikes:
+           `live_implied_move_usd = clamp(|K_25 - K_75| * 1.15, 450.0, 5500.0)` (`KALSHI_LIVE_LADDER`).
+         Falls back to `fallback_atr_14d` (`PARQUET_ATR_FALLBACK`) ONLY when `< 2` liquid strikes exist.
+    """
+    clean_dir = "DOWN" if str(predicted_dir or "UP").strip().upper() == "DOWN" else "UP"
+    dir_side = "NO" if clean_dir == "DOWN" else "YES"
+
+    try:
+        p0 = float(anchor_price_p0)
+        if math.isnan(p0) or math.isinf(p0) or p0 <= 0.0:
+            p0 = 95000.0
+    except (TypeError, ValueError):
+        p0 = 95000.0
+
+    try:
+        raw_fb_atr = float(fallback_atr_14d if fallback_atr_14d is not None else 1450.0)
+        if math.isnan(raw_fb_atr) or math.isinf(raw_fb_atr) or raw_fb_atr <= 0.0:
+            raw_fb_atr = 1450.0
+    except (TypeError, ValueError):
+        raw_fb_atr = 1450.0
+    safe_fb_atr = round(max(500.0, min(5000.0, raw_fb_atr)), 2)
+
+    all_t_strikes: List[Dict[str, Any]] = []
+    liquid_by_strike: Dict[float, Dict[str, Any]] = {}
+    rejected_bracket_cnt = 0
+    rejected_outlier_or_wide_cnt = 0
+
+    for m in markets or []:
+        if not isinstance(m, dict):
+            continue
+        if not is_directional_threshold_market(m):
+            rejected_bracket_cnt += 1
+            continue
+        if "is_tradable" in m:
+            if not m.get("is_tradable"):
+                continue
+        else:
+            st_raw = str(m.get("status") or "open").strip().lower()
+            if st_raw not in ("open", "active", ""):
+                continue
+
+        st_type = str(m.get("strike_type") or "greater").strip().lower()
+        raw_k = m.get("floor_strike") if m.get("floor_strike") is not None else m.get("cap_strike")
+        if raw_k is None:
+            continue
+        try:
+            k_val = float(raw_k)
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(k_val) or math.isinf(k_val) or k_val <= 0.0:
+            continue
+
+        yb = m.get("yes_bid_cents")
+        if yb is None:
+            yb = parse_kalshi_price_to_cents(m, "yes_bid_dollars", "yes_bid")
+        ya = m.get("yes_ask_cents")
+        if ya is None:
+            ya = parse_kalshi_price_to_cents(m, "yes_ask_dollars", "yes_ask")
+
+        nb = m.get("no_bid_cents")
+        if nb is None:
+            nb = parse_kalshi_price_to_cents(m, "no_bid_dollars", "no_bid")
+        if nb is None and ya is not None:
+            nb = round(100.0 - float(ya), 2)
+
+        na = m.get("no_ask_cents")
+        if na is None:
+            na = parse_kalshi_price_to_cents(m, "no_ask_dollars", "no_ask")
+        if na is None and yb is not None:
+            na = round(100.0 - float(yb), 2)
+
+        tkr = str(m.get("ticker") or "").strip()
+        yb_f = float(yb) if (yb is not None and not math.isnan(float(yb)) and not math.isinf(float(yb))) else None
+        ya_f = float(ya) if (ya is not None and not math.isnan(float(ya)) and not math.isinf(float(ya))) else None
+        nb_f = float(nb) if (nb is not None and not math.isnan(float(nb)) and not math.isinf(float(nb))) else None
+        na_f = float(na) if (na is not None and not math.isnan(float(na)) and not math.isinf(float(na))) else None
+
+        if st_type in ("less", "less_or_equal"):
+            # `YES` means `< K`, so `UP` (`> K`) corresponds to `NO` and `DOWN` (`<= K`) corresponds to `YES`
+            up_bid_f, up_ask_f = nb_f, na_f
+            dn_bid_f, dn_ask_f = yb_f, ya_f
+        else:
+            up_bid_f, up_ask_f = yb_f, ya_f
+            dn_bid_f, dn_ask_f = nb_f, na_f
+
+        dir_bid_f = dn_bid_f if clean_dir == "DOWN" else up_bid_f
+        dir_ask_f = dn_ask_f if clean_dir == "DOWN" else up_ask_f
+        raw_sp = (
+            round(dir_ask_f - dir_bid_f, 2)
+            if (dir_bid_f is not None and dir_ask_f is not None)
+            else 999.0
+        )
+
+        rec_any = {
+            "ticker": tkr,
+            "strike": k_val,
+            "strike_type": st_type,
+            "yes_bid_cents": yb_f,
+            "yes_ask_cents": ya_f,
+            "no_bid_cents": nb_f,
+            "no_ask_cents": na_f,
+            "dir_bid_cents": dir_bid_f,
+            "dir_ask_cents": dir_ask_f,
+            "spread_cents": raw_sp,
+        }
+        all_t_strikes.append(rec_any)
+
+        # Strict Liquidity Filter: `1 <= bid <= ask <= 99` and `ask - bid <= 14¢`
+        if (
+            up_bid_f is None
+            or up_ask_f is None
+            or dn_bid_f is None
+            or dn_ask_f is None
+            or up_bid_f < 1.0 - 1e-9
+            or up_ask_f > 99.0 + 1e-9
+            or up_bid_f > up_ask_f + 1e-9
+            or dn_bid_f < 1.0 - 1e-9
+            or dn_ask_f > 99.0 + 1e-9
+            or dn_bid_f > dn_ask_f + 1e-9
+        ):
+            rejected_outlier_or_wide_cnt += 1
+            continue
+
+        sp_up = up_ask_f - up_bid_f
+        sp_dn = dn_ask_f - dn_bid_f
+        sp_max = max(sp_up, sp_dn)
+        if sp_max > LIVE_LADDER_MAX_SPREAD_CENTS + 1e-9:
+            rejected_outlier_or_wide_cnt += 1
+            continue
+
+        above_mid = 0.5 * (up_bid_f + up_ask_f)
+        below_mid = 0.5 * (dn_bid_f + dn_ask_f)
+        dir_mid = below_mid if clean_dir == "DOWN" else above_mid
+
+        liq_item = {
+            **rec_any,
+            "above_mid_cents": round(above_mid, 4),
+            "below_mid_cents": round(below_mid, 4),
+            "dir_mid_cents": round(dir_mid, 4),
+            "spread_cents": round(sp_max, 2),
+        }
+        prev_k = liquid_by_strike.get(k_val)
+        if prev_k is None or liq_item["spread_cents"] < prev_k["spread_cents"]:
+            liquid_by_strike[k_val] = liq_item
+
+    liquid = [liquid_by_strike[k] for k in sorted(liquid_by_strike.keys())]
+
+    # Nearest `T`-strike to `anchor_price_p0` (prefer liquid strikes, fall back to all tradable `T`-strikes)
+    anchor_pool = liquid if liquid else all_t_strikes
+    nearest_anchor: Optional[Dict[str, Any]] = None
+    if anchor_pool:
+        nearest_anchor = min(
+            anchor_pool,
+            key=lambda s: (abs(float(s["strike"]) - p0), float(s.get("spread_cents") or 999.0)),
+        )
+
+    locked_clean = str(locked_anchor_ticker or "").strip().upper()
+    locked_match: Optional[Dict[str, Any]] = None
+    if locked_clean:
+        locked_match = next(
+            (s for s in all_t_strikes if str(s.get("ticker") or "").upper() == locked_clean),
+            None,
+        )
+
+    # Piecewise linear interpolation of `p0_implied_cents` at `anchor_price_p0`
+    p0_implied_cents: Optional[float] = None
+    p0_interp_mode = "NO_LIQUID_STRIKES"
+    bracket_low_strike: Optional[float] = None
+    bracket_high_strike: Optional[float] = None
+
+    if len(liquid) >= 2:
+        if p0 <= liquid[0]["strike"]:
+            raw_p0 = float(liquid[0]["dir_mid_cents"])
+            p0_interp_mode = "CLAMP_LOW_BOUNDARY"
+            bracket_low_strike = round(float(liquid[0]["strike"]), 2)
+            bracket_high_strike = round(float(liquid[0]["strike"]), 2)
+        elif p0 >= liquid[-1]["strike"]:
+            raw_p0 = float(liquid[-1]["dir_mid_cents"])
+            p0_interp_mode = "CLAMP_HIGH_BOUNDARY"
+            bracket_low_strike = round(float(liquid[-1]["strike"]), 2)
+            bracket_high_strike = round(float(liquid[-1]["strike"]), 2)
+        else:
+            raw_p0 = float(liquid[0]["dir_mid_cents"])
+            for idx in range(len(liquid) - 1):
+                s_lo = liquid[idx]
+                s_hi = liquid[idx + 1]
+                k_lo = float(s_lo["strike"])
+                k_hi = float(s_hi["strike"])
+                if k_lo - 1e-9 <= p0 <= k_hi + 1e-9:
+                    dk = k_hi - k_lo
+                    w = 0.5 if dk <= 1e-9 else (p0 - k_lo) / dk
+                    w = max(0.0, min(1.0, w))
+                    raw_p0 = float(s_lo["dir_mid_cents"]) + w * (
+                        float(s_hi["dir_mid_cents"]) - float(s_lo["dir_mid_cents"])
+                    )
+                    bracket_low_strike = round(k_lo, 2)
+                    bracket_high_strike = round(k_hi, 2)
+                    p0_interp_mode = "LINEAR_BRACKET"
+                    break
+        p0_implied_cents = round(max(1.0, min(99.0, raw_p0)), 2)
+    else:
+        # `< 2` liquid strikes -> Tier-3 `PARQUET_ATR_FALLBACK` (do not use a single far-OTM strike as P0!)
+        p0_implied_cents = None
+        p0_interp_mode = "FALLBACK_INSUFFICIENT_LIQUID_STRIKES"
+
+    # Live Implied Move (`live_implied_move_usd`) from `K_75` (`yes_mid=75¢`) & `K_25` (`yes_mid=25¢`)
+    k_75_val: Optional[float] = None
+    k_25_val: Optional[float] = None
+    iqr_usd: Optional[float] = None
+
+    if len(liquid) >= 2:
+        volatility_source = "KALSHI_LIVE_LADDER"
+
+        def _interp_crossing(target_above_cents: float) -> Optional[float]:
+            for idx in range(len(liquid) - 1):
+                ka = float(liquid[idx]["strike"])
+                kb = float(liquid[idx + 1]["strike"])
+                ya_m = float(liquid[idx]["above_mid_cents"])
+                yb_m = float(liquid[idx + 1]["above_mid_cents"])
+                if abs(ya_m - target_above_cents) <= 1e-9:
+                    return ka
+                if abs(yb_m - target_above_cents) <= 1e-9:
+                    return kb
+                if (ya_m - target_above_cents) * (yb_m - target_above_cents) < 0.0 and abs(yb_m - ya_m) > 1e-6:
+                    frac = (target_above_cents - ya_m) / (yb_m - ya_m)
+                    return ka + frac * (kb - ka)
+            return None
+
+        k_75_val = _interp_crossing(75.0)
+        k_25_val = _interp_crossing(25.0)
+
+        if k_75_val is None or k_25_val is None:
+            core_pts = [
+                s for s in liquid if 15.0 - 1e-9 <= float(s["above_mid_cents"]) <= 85.0 + 1e-9
+            ]
+            fit_pts = core_pts if len(core_pts) >= 2 else liquid
+            ks = [float(s["strike"]) for s in fit_pts]
+            ls = [
+                math.log(
+                    max(0.01, min(0.99, float(s["above_mid_cents"]) / 100.0))
+                    / (1.0 - max(0.01, min(0.99, float(s["above_mid_cents"]) / 100.0)))
+                )
+                for s in fit_pts
+            ]
+            n_pts = float(len(ks))
+            mean_k = sum(ks) / n_pts
+            mean_l = sum(ls) / n_pts
+            var_k = sum((kv - mean_k) ** 2 for kv in ks)
+            cov_kl = sum((kv - mean_k) * (lv - mean_l) for kv, lv in zip(ks, ls))
+            beta = (cov_kl / var_k) if var_k > 1e-6 else 0.0
+            alpha = mean_l - beta * mean_k
+            ln3 = math.log(3.0)
+            if abs(beta) > 1e-7:
+                if k_75_val is None:
+                    k_75_val = (ln3 - alpha) / beta
+                if k_25_val is None:
+                    k_25_val = (-ln3 - alpha) / beta
+            else:
+                half_fb = safe_fb_atr / (2.0 * LIVE_IMPLIED_MOVE_IQR_SCALE)
+                if k_75_val is None:
+                    k_75_val = p0 - half_fb
+                if k_25_val is None:
+                    k_25_val = p0 + half_fb
+
+        raw_iqr = abs(float(k_25_val) - float(k_75_val))
+        iqr_usd = round(raw_iqr, 2)
+        live_implied_move_usd = round(
+            max(
+                LIVE_IMPLIED_MOVE_MIN_USD,
+                min(LIVE_IMPLIED_MOVE_MAX_USD, raw_iqr * LIVE_IMPLIED_MOVE_IQR_SCALE),
+            ),
+            2,
+        )
+        k_75_val = round(float(k_75_val), 2)
+        k_25_val = round(float(k_25_val), 2)
+    else:
+        volatility_source = "PARQUET_ATR_FALLBACK"
+        live_implied_move_usd = safe_fb_atr
+
+    try:
+        eff_spot = (
+            float(spot_now)
+            if (spot_now is not None and not math.isnan(float(spot_now)) and not math.isinf(float(spot_now)) and float(spot_now) > 0.0)
+            else p0
+        )
+    except (TypeError, ValueError):
+        eff_spot = p0
+
+    d_sign = -1.0 if clean_dir == "DOWN" else 1.0
+    effective_move_ratio = round(
+        d_sign * (eff_spot - p0) / max(live_implied_move_usd, 1.0),
+        4,
+    )
+
+    active_anchor_obj = locked_match if locked_match is not None else nearest_anchor
+    return {
+        "anchor_price_p0": round(p0, 2),
+        "predicted_dir": clean_dir,
+        "recommended_side": dir_side,
+        "spot_now": round(eff_spot, 2),
+        "p0_implied_cents": (
+            p0_implied_cents if volatility_source == "KALSHI_LIVE_LADDER" else p0_implied_cents
+        ),
+        "p0_interp_mode": p0_interp_mode,
+        "bracket_low_strike": bracket_low_strike,
+        "bracket_high_strike": bracket_high_strike,
+        "volatility_source": volatility_source,
+        "live_implied_move_usd": live_implied_move_usd,
+        "k_75_strike": k_75_val,
+        "k_25_strike": k_25_val,
+        "iqr_25_75_usd": iqr_usd,
+        "fallback_atr_14d": safe_fb_atr,
+        "effective_move_ratio": effective_move_ratio,
+        "liquid_strikes_count": len(liquid),
+        "rejected_bracket_count": rejected_bracket_cnt,
+        "rejected_outlier_or_wide_count": rejected_outlier_or_wide_cnt,
+        "nearest_anchor_ticker": str(nearest_anchor["ticker"]) if (nearest_anchor and nearest_anchor.get("ticker")) else None,
+        "nearest_anchor_strike_val": round(float(nearest_anchor["strike"]), 2) if nearest_anchor else None,
+        "nearest_anchor_dir_ask_cents": (
+            round(float(nearest_anchor["dir_ask_cents"]), 2)
+            if (nearest_anchor and nearest_anchor.get("dir_ask_cents") is not None)
+            else None
+        ),
+        "nearest_anchor_yes_ask_cents": (
+            round(float(nearest_anchor["yes_ask_cents"]), 2)
+            if (nearest_anchor and nearest_anchor.get("yes_ask_cents") is not None)
+            else None
+        ),
+        "nearest_anchor_no_ask_cents": (
+            round(float(nearest_anchor["no_ask_cents"]), 2)
+            if (nearest_anchor and nearest_anchor.get("no_ask_cents") is not None)
+            else None
+        ),
+        "anchor_ticker": (
+            str(active_anchor_obj["ticker"])
+            if (active_anchor_obj and active_anchor_obj.get("ticker"))
+            else (locked_clean or None)
+        ),
+        "anchor_strike_val": (
+            round(float(active_anchor_obj["strike"]), 2)
+            if active_anchor_obj
+            else None
+        ),
+        "anchor_current_ask_cents": (
+            round(float(active_anchor_obj["dir_ask_cents"]), 2)
+            if (active_anchor_obj and active_anchor_obj.get("dir_ask_cents") is not None)
+            else None
+        ),
+    }
+
+
 class KalshiTradingManager:
     """
     Thread-safe Kalshi Trade API v2 Client, Public Market Board Cache, Empirical Twin Strike Matcher,
