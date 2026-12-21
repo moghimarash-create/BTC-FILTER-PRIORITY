@@ -3485,11 +3485,13 @@ class KalshiTradingManager:
         min_net_edge_cents: float = STRATEGY4_DEFAULT_MIN_NET_EDGE_CENTS,
         min_ev_per_dollar: float = STRATEGY4_DEFAULT_MIN_EV_PER_DOLLAR,
         auto_tp_enabled: bool = True,
+        max_spread_cents: float = STRATEGY4_MAX_SPREAD_CENTS,
+        tranche_budget_override_usd: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Strategy 4 — Consensus-Adaptive Hybrid + `EV_per_dollar` Quant Ranking + `Free-Roll` Exit:
           1. Directional `T`-strikes ONLY (strictly rejects `B`-bracket / `between` markets).
-          2. Hard Ask Clamp `[14¢, 62¢]` (blocks `63¢..99¢` and `< 14¢`) & Spread Filter `ask - bid <= 12¢`.
+          2. Hard Ask Clamp `[14¢, 62¢]` (blocks `63¢..99¢` and `< 14¢`) & Spread Filter `ask - bid <= max_spread_cents`.
           3. Post-Taker-Fee gate: BOTH `net_edge_cents >= min_net_edge_cents` (`2.0¢`) AND `ev_per_dollar >= 0.15` (`+15%`),
              ranked inside each bucket by highest `ev_per_dollar`.
           4. Consensus-Adaptive Hybrid buckets:
@@ -3500,6 +3502,7 @@ class KalshiTradingManager:
         """
         clean_dir = "DOWN" if str(predicted_dir or "UP").strip().upper() == "DOWN" else "UP"
         side = "NO" if clean_dir == "DOWN" else "YES"
+        eff_max_spread = float(max_spread_cents if max_spread_cents is not None else STRATEGY4_MAX_SPREAD_CENTS)
 
         cs = apply_consensus_sizing_toggle(
             consensus_sizing,
@@ -3570,17 +3573,31 @@ class KalshiTradingManager:
 
         req_budget = float(max_budget_usd) if max_budget_usd is not None else float(max_order_usd)
         base_cap_usd = max(0.0, min(req_budget, float(max_order_usd)))
-        effective_budget_usd = round(
-            max(
-                0.0,
-                min(
-                    base_cap_usd * eff_mult,
-                    float(remaining_daily_exposure_usd),
-                    float(bankroll_usd),
+        if tranche_budget_override_usd is not None:
+            effective_budget_usd = round(
+                max(
+                    0.0,
+                    min(
+                        float(tranche_budget_override_usd),
+                        float(max_order_usd),
+                        float(remaining_daily_exposure_usd),
+                        float(bankroll_usd),
+                    ),
                 ),
-            ),
-            2,
-        )
+                2,
+            )
+        else:
+            effective_budget_usd = round(
+                max(
+                    0.0,
+                    min(
+                        base_cap_usd * eff_mult,
+                        float(remaining_daily_exposure_usd),
+                        float(bankroll_usd),
+                    ),
+                ),
+                2,
+            )
         raw_1x_budget_usd = round(
             max(
                 0.0,
@@ -3625,7 +3642,7 @@ class KalshiTradingManager:
 
             bid_f = float(raw_bid) if (raw_bid is not None and not math.isnan(float(raw_bid))) else 0.0
             spread_f = round(max(0.0, ask_f - bid_f), 2)
-            if raw_bid is None or spread_f > float(STRATEGY4_MAX_SPREAD_CENTS) + 1e-9:
+            if raw_bid is None or spread_f > eff_max_spread + 1e-9:
                 rejected_spread += 1
                 continue
 
@@ -3657,7 +3674,7 @@ class KalshiTradingManager:
             "consensus_multiplier": round(raw_mult, 2),
             "effective_multiplier": round(eff_mult, 2),
             "ask_clamp_range_cents": [STRATEGY4_MIN_ASK_CENTS, STRATEGY4_MAX_ASK_CENTS],
-            "max_spread_cents": STRATEGY4_MAX_SPREAD_CENTS,
+            "max_spread_cents": round(eff_max_spread, 2),
             "min_net_edge_cents": round(float(min_net_edge_cents), 2),
             "min_ev_per_dollar": round(float(min_ev_per_dollar), 4),
             "effective_budget_usd": effective_budget_usd,
@@ -3689,7 +3706,7 @@ class KalshiTradingManager:
                 "total_max_payout_usd": 0.0,
                 "total_max_profit_usd": 0.0,
                 "reason": (
-                    "در بازه مجاز [۱۴¢ تا ۶۲¢] با اسپرد ≤ ۱۲¢ هیچ استرایک T جهت‌داری واجد شرایط یافت نشد "
+                    f"در بازه مجاز [۱۴¢ تا ۶۲¢] با اسپرد ≤ {eff_max_spread:g}¢ هیچ استرایک T جهت‌داری واجد شرایط یافت نشد "
                     "(وضعیت: WAITING_FOR_EDGE)."
                 ),
             }
@@ -4789,6 +4806,49 @@ class KalshiTradingManager:
                 resting_sells += rem_cnt
         return resting_sells
 
+    def fetch_live_position_contracts(
+        self,
+        ticker: str,
+        side: str,
+    ) -> Optional[int]:
+        """
+        Query unsettled live Kalshi contract inventory on `ticker` for `side` (`YES` or `NO`)
+        via `GET /portfolio/positions?settlement_status=unsettled&ticker={ticker}`.
+        Returns `None` if `/portfolio/positions` is unavailable or unpopulated so single-tranche
+        fallback (`filled_count - resting_sell_count`) remains lossless, or the exact non-negative
+        held contract count so multi-tranche `Free-Roll` checks `kalshi_position_count - resting_sells`.
+        """
+        tkr_clean = (ticker or "").strip()
+        side_clean = (side or "YES").strip().upper()
+        if not tkr_clean:
+            return None
+        try:
+            pos_raw = self._request_kalshi(
+                method="GET",
+                endpoint_path="/portfolio/positions",
+                params={"settlement_status": "unsettled", "ticker": tkr_clean, "limit": 100},
+                authenticated=True,
+            )
+        except Exception:
+            return None
+
+        if not isinstance(pos_raw, dict) or "market_positions" not in pos_raw:
+            return None
+
+        held = 0
+        for mp in pos_raw.get("market_positions") or []:
+            mp_tkr = str(mp.get("ticker") or "").strip().upper()
+            if mp_tkr != tkr_clean.upper():
+                continue
+            pos_qty = parse_fp_number(mp, "position_fp", "position")
+            if abs(pos_qty) < 1e-6:
+                continue
+            explicit_side = str(mp.get("side") or "").strip().upper()
+            mp_side = explicit_side if explicit_side in ("YES", "NO") else ("YES" if pos_qty > 0 else "NO")
+            if mp_side == side_clean:
+                held += int(round(abs(pos_qty)))
+        return max(0, held)
+
     def _fetch_live_side_ask_bid_cents(
         self,
         ticker: str,
@@ -4844,6 +4904,7 @@ class KalshiTradingManager:
         max_budget_usd: Optional[float] = None,
         attempt_seed: Optional[str] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
+        allow_additional_tranche: bool = False,
     ) -> Dict[str, Any]:
         """
         Execute a 1–3 leg Strategy 4 basket with:
@@ -4851,7 +4912,8 @@ class KalshiTradingManager:
           - Hard budget cap `sum(cost + fee) <= min(max_budget_usd, max_order_usd)`
           - Safe `Maker-First` entry in `LIVE` (`ask - 1¢` with deterministic `client_order_id`, up to 5s wait,
             Cancel-before-remainder, authoritative `confirmed_filled` re-read, remainder ONLY at `ask <= 62¢`)
-          - Fill-Gated Smart `Free-Roll` exit (`confirmed_filled >= 1`, capped by `confirmed_filled - resting_sell_count`,
+          - Fill-Gated Smart `Free-Roll` exit (`confirmed_filled >= 1`, capped by real free inventory
+            `kalshi_position_count - resting_sell_count` and `confirmed_filled`,
             Leg 1 sells only `freeroll_sell_count` at `[76..90¢]` leaving `runner_contracts` open to `17:00 ET` `$1.00`,
             Leg 2 protective ceiling at `88..90¢`, Leg 3 Convex Runner ceiling at `92¢`).
         """
@@ -4912,7 +4974,7 @@ class KalshiTradingManager:
             )
 
         first_ev_tkr = extract_event_ticker_from_market_ticker(str(active_legs[0]["ticker"]))
-        if first_ev_tkr:
+        if first_ev_tkr and not allow_additional_tranche:
             dup_chk = self.check_existing_event_position(event_ticker=first_ev_tkr, mode=clean_mode)
             if dup_chk["has_existing_position"]:
                 raise ValueError(
@@ -4945,7 +5007,7 @@ class KalshiTradingManager:
                     total_twins=lg.get("total_twins"),
                     win_twins=lg.get("win_twins"),
                     barbell_leg=str(lg.get("role") or f"leg_{idx}"),
-                    _allow_same_event_basket=(idx > 1),
+                    _allow_same_event_basket=(allow_additional_tranche or idx > 1),
                 )
                 ord_rec = res["order"]
                 dry_entries.append(
@@ -5342,7 +5404,13 @@ class KalshiTradingManager:
 
             if auto_tp_enabled and filled_c >= 1 and tp_c is not None and desired_sell >= 1:
                 resting_sells = self.count_live_resting_sell_contracts(tkr, side)
-                max_sellable = max(0, filled_c - resting_sells)
+                live_pos_cnt = self.fetch_live_position_contracts(tkr, side)
+                if live_pos_cnt is not None:
+                    free_inventory = max(0, live_pos_cnt - resting_sells)
+                    max_sellable = min(filled_c, free_inventory)
+                else:
+                    free_inventory = max(0, filled_c - resting_sells)
+                    max_sellable = free_inventory
                 sell_qty = min(desired_sell, max_sellable)
                 if sell_qty >= 1:
                     tp_int = max(1, min(92, int(tp_c)))
@@ -5367,6 +5435,8 @@ class KalshiTradingManager:
                             "tp_price_cents": tp_int,
                             "filled_contracts_covered": sell_qty,
                             "resting_sell_existing": resting_sells,
+                            "kalshi_position_count": live_pos_cnt,
+                            "free_inventory_contracts": free_inventory,
                             "v2_payload": tp_payload,
                             "response": tp_resp,
                         }

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+import httpx
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -45,6 +46,12 @@ from .storage import StorageManager
 
 NY_TZ = ZoneInfo("America/New_York")
 
+ATR_14D_MIN_USD = 500.0
+ATR_14D_MAX_USD = 5000.0
+ATR_14D_DEFAULT_USD = 1450.0
+ANTI_CHASE_RECOVERY_ATR = 0.45
+SMALL_BUDGET_FULL_TRANCHE_USD = 18.0
+
 CONSENSUS_LEVEL_RANK: Dict[str, int] = {
     "ANY": 0,
     "CONTRARIAN": 0,
@@ -60,9 +67,11 @@ STATUS_LABELS_FA: Dict[str, str] = {
     "SETTLED_LOSS": "تسویه‌شده ۱۷:۰۰ · بازنده ✕",
     "WAITING_FOR_WINDOW": "در انتظار شروع پنجره ورود روز هدف",
     "WAITING_FOR_EDGE": "در حال رصد پولبک و Net Edge...",
+    "WAITING_PULLBACK_ANTI_CHASE": "مسدود موقت محافظ ضدتعقیب ATR (در انتظار پولبک ≤ ۰.۴۵ ATR)",
     "MARKET_DATA_UNAVAILABLE": "داده/مظنه فعال تابلو موقتاً ناموجود (تلاش مجدد در تیک بعد)",
     "SKIPPED_LOW_CONSENSUS": "ردشده (توافق کمتر از حد نصاب)",
     "SKIPPED_NO_EDGE": "ردشده (عدم برتری خالص کافی تا پایان پنجره)",
+    "SKIPPED_ANTI_CHASE": "ردشده (فرار قیمت بالای سقف ATR بدون پولبک تا ۱۵:۴۵ ET)",
 }
 
 # Only terminal / executed outcomes create an idempotency lock (`WAITING_*` & `MARKET_DATA_UNAVAILABLE` NEVER lock)
@@ -73,11 +82,12 @@ TERMINAL_LOCKED_STATUSES = {
     "SETTLED_LOSS",
     "SKIPPED_LOW_CONSENSUS",
     "SKIPPED_NO_EDGE",
+    "SKIPPED_ANTI_CHASE",
 }
 
 CLOSED_POSITION_STATUSES = {"TP_HIT", "SETTLED_WIN", "SETTLED_LOSS"}
 EXECUTED_POSITION_STATUSES = {"OPEN", "TP_HIT", "SETTLED_WIN", "SETTLED_LOSS"}
-SKIPPED_POSITION_STATUSES = {"SKIPPED_LOW_CONSENSUS", "SKIPPED_NO_EDGE"}
+SKIPPED_POSITION_STATUSES = {"SKIPPED_LOW_CONSENSUS", "SKIPPED_NO_EDGE", "SKIPPED_ANTI_CHASE"}
 
 DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "enabled": False,
@@ -86,7 +96,7 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "weekly_enabled": False,
     "daily_chain_id": "ens_ref3_aligned",
     "weekly_chain_id": "weekly_ens_ref3_aligned",
-    "entry_window_start_et": "20:00",
+    "entry_window_start_et": "19:30",
     "entry_window_cutoff_et": "15:45",
     "poll_interval_sec": 60,
     "min_consensus_level": "CAUTIOUS",
@@ -95,6 +105,10 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "max_budget_usd": 50.0,
     "consensus_sizing_enabled": True,
     "smart_sizing_enabled": True,
+    "anchor_two_tranche_enabled": True,
+    "tranche1_weight": 0.60,
+    "anti_chase_max_atr": 0.60,
+    "gift_boost_atr": 0.25,
     "maker_first_enabled": True,
     "maker_wait_sec": 5.0,
     "auto_tp_enabled": True,
@@ -102,6 +116,30 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
 }
 
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def compute_favorable_move_atr(
+    predicted_dir: str,
+    spot_now: float,
+    anchor_p0: float,
+    atr_14d: float,
+) -> float:
+    """
+    Normalized directional displacement from daily anchor `$P_0$`:
+      `favorable_move_atr = d * (spot_now - anchor_p0) / atr_14d`
+    where `d = +1` for `UP` and `d = -1` for `DOWN`, and `atr_14d` is clamped to `[500, 5000]`.
+    Negative values mean counter-trend discount; positive values mean price already moved with signal.
+    """
+    try:
+        raw_atr = float(atr_14d if atr_14d is not None else ATR_14D_DEFAULT_USD)
+        if math.isnan(raw_atr) or math.isinf(raw_atr) or raw_atr <= 0:
+            raw_atr = ATR_14D_DEFAULT_USD
+    except (TypeError, ValueError):
+        raw_atr = ATR_14D_DEFAULT_USD
+    safe_atr = max(ATR_14D_MIN_USD, min(ATR_14D_MAX_USD, raw_atr))
+    d_sign = -1.0 if str(predicted_dir or "UP").strip().upper() == "DOWN" else 1.0
+    return round(d_sign * (float(spot_now) - float(anchor_p0)) / safe_atr, 4)
+
 
 
 def _clean_num(val: Any, default: float = 0.0, digits: int = 2) -> float:
@@ -201,6 +239,7 @@ class AutoPilotScheduler:
         self.data_dir = storage.data_dir
         self.config_file = self.data_dir / "autopilot_config.json"
         self.reports_file = self.data_dir / "daily_position_reports.json"
+        self.anchors_file = self.data_dir / "daily_anchors.json"
 
         self._file_lock = threading.RLock()
         self._cycle_thread_lock = threading.RLock()
@@ -215,6 +254,7 @@ class AutoPilotScheduler:
         self._last_check_et: Optional[str] = None
         self._last_cycle_summary: Optional[Dict[str, Any]] = None
         self._last_auto_sync_et_date: Optional[str] = None
+        self._last_anchor_telemetry: Optional[Dict[str, Any]] = None
         self._recent_events: List[Dict[str, Any]] = []
 
         self._ensure_initialized()
@@ -223,9 +263,37 @@ class AutoPilotScheduler:
         with self._file_lock:
             self.data_dir.mkdir(parents=True, exist_ok=True)
             if not self.config_file.exists():
-                _atomic_write_json(self.config_file, dict(DEFAULT_AUTOPILOT_CONFIG))
+                _atomic_write_json(
+                    self.config_file,
+                    {**DEFAULT_AUTOPILOT_CONFIG, "phase2_anchor_tranche_migrated": True},
+                )
+            else:
+                # Non-destructive Phase 2 startup migration on `/app/data/autopilot_config.json`:
+                # Strictly preserves Kalshi API keys, `LIVE` mode, `$50` budget, and active horizons;
+                # upgrades legacy `"00:05"` start window to `"19:30"` and enables `anchor_two_tranche_enabled=True`.
+                try:
+                    with open(self.config_file, "r", encoding="utf-8") as f:
+                        raw_cfg = json.load(f)
+                except Exception:
+                    raw_cfg = None
+                if isinstance(raw_cfg, dict) and not raw_cfg.get("phase2_anchor_tranche_migrated"):
+                    migrated = dict(raw_cfg)
+                    if str(migrated.get("entry_window_start_et") or "").strip() == "00:05":
+                        migrated["entry_window_start_et"] = "19:30"
+                    if "anchor_two_tranche_enabled" not in migrated:
+                        migrated["anchor_two_tranche_enabled"] = True
+                    if "tranche1_weight" not in migrated:
+                        migrated["tranche1_weight"] = 0.60
+                    if "anti_chase_max_atr" not in migrated:
+                        migrated["anti_chase_max_atr"] = 0.60
+                    if "gift_boost_atr" not in migrated:
+                        migrated["gift_boost_atr"] = 0.25
+                    migrated["phase2_anchor_tranche_migrated"] = True
+                    _atomic_write_json(self.config_file, migrated)
             if not self.reports_file.exists():
                 _atomic_write_json(self.reports_file, [])
+            if not self.anchors_file.exists():
+                _atomic_write_json(self.anchors_file, {})
 
     def _push_event(
         self,
@@ -287,7 +355,7 @@ class AutoPilotScheduler:
                 )
 
         start_hm, start_mins, _, _ = _parse_hhmm_minutes(
-            str(candidate.get("entry_window_start_et") or "20:00"),
+            str(candidate.get("entry_window_start_et") or "19:30"),
             "شروع پنجره ورود (ET)",
         )
         cutoff_hm, cutoff_mins, _, _ = _parse_hhmm_minutes(
@@ -360,6 +428,39 @@ class AutoPilotScheduler:
         if math.isnan(max_budget) or math.isinf(max_budget) or max_budget < 1.0 or max_budget > 100000.0:
             raise ValueError("سقف بودجه دلاری سبد باید حداقل ۱ دلار باشد.")
 
+        try:
+            t1_w = float(
+                candidate.get("tranche1_weight")
+                if candidate.get("tranche1_weight") is not None
+                else 0.60
+            )
+        except (TypeError, ValueError):
+            raise ValueError("وزن قسط اول (`tranche1_weight`) باید عدد معتبر باشد.")
+        if math.isnan(t1_w) or math.isinf(t1_w) or t1_w < 0.10 or t1_w > 0.90:
+            raise ValueError("وزن قسط اول (`tranche1_weight`) باید بین ۰.۱۰ تا ۰.۹۰ باشد.")
+
+        try:
+            anti_chase = float(
+                candidate.get("anti_chase_max_atr")
+                if candidate.get("anti_chase_max_atr") is not None
+                else 0.60
+            )
+        except (TypeError, ValueError):
+            raise ValueError("سقف محافظ ضدتعقیب (`anti_chase_max_atr`) باید عدد معتبر باشد.")
+        if math.isnan(anti_chase) or math.isinf(anti_chase) or anti_chase < 0.10 or anti_chase > 5.0:
+            raise ValueError("سقف محافظ ضدتعقیب (`anti_chase_max_atr`) باید بین ۰.۱۰ تا ۵.۰۰ باشد.")
+
+        try:
+            gift_atr = float(
+                candidate.get("gift_boost_atr")
+                if candidate.get("gift_boost_atr") is not None
+                else 0.25
+            )
+        except (TypeError, ValueError):
+            raise ValueError("آستانه جهش هدیه (`gift_boost_atr`) باید عدد معتبر باشد.")
+        if math.isnan(gift_atr) or math.isinf(gift_atr) or gift_atr < 0.05 or gift_atr > 5.0:
+            raise ValueError("آستانه جهش هدیه (`gift_boost_atr`) باید بین ۰.۰۵ تا ۵.۰۰ باشد.")
+
         daily_cid = str(candidate.get("daily_chain_id") or "ens_ref3_aligned").strip() or "ens_ref3_aligned"
         weekly_cid = (
             str(candidate.get("weekly_chain_id") or "weekly_ens_ref3_aligned").strip()
@@ -371,6 +472,7 @@ class AutoPilotScheduler:
                 candidate.get("smart_sizing_enabled", True),
             )
         )
+        two_tranche = bool(candidate.get("anchor_two_tranche_enabled", True))
 
         return {
             "enabled": bool(candidate.get("enabled", False)),
@@ -388,6 +490,10 @@ class AutoPilotScheduler:
             "max_budget_usd": round(max_budget, 2),
             "consensus_sizing_enabled": smart_sz,
             "smart_sizing_enabled": smart_sz,
+            "anchor_two_tranche_enabled": two_tranche,
+            "tranche1_weight": round(t1_w, 4),
+            "anti_chase_max_atr": round(anti_chase, 4),
+            "gift_boost_atr": round(gift_atr, 4),
             "maker_first_enabled": bool(candidate.get("maker_first_enabled", True)),
             "maker_wait_sec": round(maker_wait, 2),
             "auto_tp_enabled": bool(candidate.get("auto_tp_enabled", True)),
@@ -404,13 +510,416 @@ class AutoPilotScheduler:
                 clean_updates["smart_sizing_enabled"] = bool(clean_updates["consensus_sizing_enabled"])
             merged = {**current, **clean_updates}
             validated = self._normalize_config_dict(merged, enforce_live_key_check=True)
-            _atomic_write_json(self.config_file, validated)
+            _atomic_write_json(
+                self.config_file,
+                {**validated, "phase2_anchor_tranche_migrated": True},
+            )
             state_txt = f"روشن ({validated['execution_mode']})" if validated["enabled"] else "خاموش"
+            tr_txt = (
+                f"۲قسطی ({int(round(validated['tranche1_weight']*100))}/{int(round((1-validated['tranche1_weight'])*100))} · AntiChase≤{validated['anti_chase_max_atr']:.2f}ATR)"
+                if validated["anchor_two_tranche_enabled"]
+                else "تک‌قسطی ۱۰۰٪"
+            )
             self._push_event(
                 "INFO",
-                f"تنظیمات اتوپایلوت ۲۴/۷ بیت‌کوین ذخیره شد: وضعیت={state_txt} · پنجره={validated['entry_window_start_et']}..{validated['entry_window_cutoff_et']} ET · حداقل برتری={validated['min_net_edge_cents']}¢ · EV/$≥+{validated['min_ev_per_dollar']*100:.0f}%.",
+                f"تنظیمات اتوپایلوت ۲۴/۷ بیت‌کوین ذخیره شد: وضعیت={state_txt} · پنجره={validated['entry_window_start_et']}..{validated['entry_window_cutoff_et']} ET · {tr_txt} · حداقل برتری={validated['min_net_edge_cents']}¢ · EV/$≥+{validated['min_ev_per_dollar']*100:.0f}%.",
             )
             return validated
+
+    # ---- Daily Anchor `$P_0$` (`/app/data/daily_anchors.json`) & Local 14-Day ATR ----
+    def _load_daily_anchors(self) -> Dict[str, Dict[str, Any]]:
+        with self._file_lock:
+            if not self.anchors_file.exists():
+                return {}
+            try:
+                with open(self.anchors_file, "r", encoding="utf-8") as f:
+                    obj = json.load(f)
+                return obj if isinstance(obj, dict) else {}
+            except Exception:
+                return {}
+
+    def _save_daily_anchors(self, anchors: Dict[str, Dict[str, Any]]) -> None:
+        with self._file_lock:
+            _atomic_write_json(self.anchors_file, anchors)
+
+    def compute_atr_14d(
+        self,
+        profile_id: str,
+        pq_path: Path,
+        target_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Compute 14-day mean absolute daily price change (`atr_14d`) strictly from the last 14
+        settled daily rows (`Date < target_date` when `target_date` is provided) of the local
+        Parquet dataset, clamped to `[500.0, 5000.0]` USD with safe default `1450.0` USD.
+        """
+        try:
+            cache = self.smart_engine._get_indexed(profile_id, pq_path, timeframe="daily")
+            abs_changes: List[float] = []
+            for s_bit in range(cache.num_settled - 1, -1, -1):
+                s_dt = cache.settled_dates[s_bit]
+                if target_date and s_dt >= target_date:
+                    continue
+                op_v = cache.settled_opens[s_bit]
+                cl_v = cache.settled_closes[s_bit]
+                ch_v = cache.settled_price_changes[s_bit]
+                cand_abs: Optional[float] = None
+                if ch_v is not None and not (math.isnan(ch_v) or math.isinf(ch_v)) and abs(float(ch_v)) > 0.0:
+                    cand_abs = abs(float(ch_v))
+                elif (
+                    op_v is not None
+                    and cl_v is not None
+                    and not (math.isnan(op_v) or math.isnan(cl_v) or math.isinf(op_v) or math.isinf(cl_v))
+                ):
+                    cand_abs = abs(float(cl_v) - float(op_v))
+                if cand_abs is not None and cand_abs > 0.0:
+                    abs_changes.append(cand_abs)
+                    if len(abs_changes) >= 14:
+                        break
+            if not abs_changes:
+                return {
+                    "atr_14d": ATR_14D_DEFAULT_USD,
+                    "raw_atr_14d": ATR_14D_DEFAULT_USD,
+                    "samples_used": 0,
+                    "is_default_fallback": True,
+                }
+            raw_mean = sum(abs_changes) / float(len(abs_changes))
+            if math.isnan(raw_mean) or math.isinf(raw_mean) or raw_mean <= 0.0:
+                return {
+                    "atr_14d": ATR_14D_DEFAULT_USD,
+                    "raw_atr_14d": ATR_14D_DEFAULT_USD,
+                    "samples_used": 0,
+                    "is_default_fallback": True,
+                }
+            clamped = round(max(ATR_14D_MIN_USD, min(ATR_14D_MAX_USD, raw_mean)), 2)
+            return {
+                "atr_14d": clamped,
+                "raw_atr_14d": round(raw_mean, 2),
+                "samples_used": len(abs_changes),
+                "is_default_fallback": False,
+            }
+        except Exception:
+            return {
+                "atr_14d": ATR_14D_DEFAULT_USD,
+                "raw_atr_14d": ATR_14D_DEFAULT_USD,
+                "samples_used": 0,
+                "is_default_fallback": True,
+            }
+
+    def _fetch_1700_et_opening_candle_btc_price(
+        self,
+        dt_1700_et: datetime.datetime,
+    ) -> Optional[float]:
+        """
+        Attempt a strict `3.0s` timeout read-only fetch of the `17:00 ET` `T-1` BTC/USD 1-hour
+        opening candle when the server starts mid-day without a saved `anchor_price_p0`.
+        Never raises; returns `None` on timeout, offline, or test environment so caller cleanly
+        falls back to `FALLBACK_LIVE_ATM`.
+        """
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return None
+        try:
+            start_utc = dt_1700_et.astimezone(datetime.timezone.utc).replace(minute=0, second=0, microsecond=0)
+            end_utc = start_utc + datetime.timedelta(hours=1)
+            resp = httpx.get(
+                "https://api.exchange.coinbase.com/products/BTC-USD/candles",
+                params={
+                    "start": start_utc.isoformat(),
+                    "end": end_utc.isoformat(),
+                    "granularity": 3600,
+                },
+                headers={"Accept": "application/json", "User-Agent": "BTC-FILTER-PRIORITY/2.0"},
+                timeout=3.0,
+            )
+            if resp.status_code != 200:
+                return None
+            rows = resp.json()
+            if not isinstance(rows, list) or not rows:
+                return None
+            target_epoch = int(start_utc.timestamp())
+            chosen = next(
+                (r for r in rows if isinstance(r, list) and len(r) >= 4 and int(r[0]) == target_epoch),
+                rows[-1] if isinstance(rows[-1], list) and len(rows[-1]) >= 4 else None,
+            )
+            if chosen is None:
+                return None
+            # Coinbase candle schema: `[time, low, high, open, close, volume]`
+            open_p = float(chosen[3])
+            if math.isnan(open_p) or math.isinf(open_p) or open_p <= 100.0:
+                return None
+            return round(open_p, 2)
+        except Exception:
+            return None
+
+    def _estimate_event_live_spot(
+        self,
+        open_ev: Dict[str, Any],
+        event_ticker: str,
+        series_ticker: str,
+    ) -> Optional[float]:
+        mkts = list(open_ev.get("markets") or [])
+        est = self.kalshi_manager._estimate_implied_spot_from_markets(mkts)
+        if est is not None and est > 0:
+            return round(float(est), 2)
+        try:
+            det = self.kalshi_manager._cached_public_get(
+                cache_key=f"event_detail:{event_ticker}",
+                endpoint_path=f"/events/{event_ticker}",
+                force_refresh=False,
+            )
+            raw_m = (det.get("markets") or (det.get("event") or {}).get("markets") or []) if isinstance(det, dict) else []
+            norm_m = [
+                self.kalshi_manager._normalize_market_dict(m, series_ticker=series_ticker)
+                for m in raw_m
+                if is_1700_et_settlement_event(m, event_ticker=event_ticker)
+            ]
+            est2 = self.kalshi_manager._estimate_implied_spot_from_markets(
+                [m for m in norm_m if m.get("is_tradable")]
+            )
+            if est2 is not None and est2 > 0:
+                return round(float(est2), 2)
+        except Exception:
+            pass
+        try:
+            m_res = self.kalshi_manager._cached_public_get(
+                cache_key=f"markets:{event_ticker}",
+                endpoint_path="/markets",
+                params={"event_ticker": event_ticker, "limit": 200},
+                force_refresh=False,
+            )
+            raw_m2 = (m_res.get("markets") or []) if isinstance(m_res, dict) else []
+            norm_m2 = [
+                self.kalshi_manager._normalize_market_dict(m, series_ticker=series_ticker)
+                for m in raw_m2
+                if is_1700_et_settlement_event(m, event_ticker=event_ticker)
+            ]
+            est3 = self.kalshi_manager._estimate_implied_spot_from_markets(
+                [m for m in norm_m2 if m.get("is_tradable")]
+            )
+            if est3 is not None and est3 > 0:
+                return round(float(est3), 2)
+        except Exception:
+            pass
+        return None
+
+    def _resolve_or_lock_daily_anchor(
+        self,
+        *,
+        target_date: str,
+        event_ticker: str,
+        series_ticker: str,
+        open_ev: Dict[str, Any],
+        dt_now: datetime.datetime,
+        live_spot_override: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Resolve or atomically persist the fixed daily reference anchor `anchor_price_p0`
+        for `target_date` (`KXBTCD`) in `/app/data/daily_anchors.json`:
+          - Once recorded for `target_date`, every subsequent tick reuses the exact same `anchor_price_p0`.
+          - From `17:05 ET` onward on `T-1` during the evening opening cycle (`<= 20:30 ET T-1`),
+            records live BTC index / Kalshi 50¢ ATM crossing (`EVENING_1705_LIVE_ATM`).
+          - If the server boots mid-cycle / mid-day (`> 20:30 ET T-1`) without a saved `P0`,
+            first attempts `_fetch_1700_et_opening_candle_btc_price` (`3.0s` timeout -> `CANDLE_1700_T_MINUS_1`),
+            and on timeout/unavailability falls back cleanly without crashing to live ATM (`FALLBACK_LIVE_ATM`).
+        """
+        with self._file_lock:
+            existing_anchors = self._load_daily_anchors()
+            saved = existing_anchors.get(target_date)
+            if isinstance(saved, dict) and _clean_num(saved.get("anchor_price_p0"), 0.0, 2) > 0.0:
+                return dict(saved)
+
+        live_spot = (
+            round(float(live_spot_override), 2)
+            if (live_spot_override is not None and live_spot_override > 0)
+            else self._estimate_event_live_spot(open_ev, event_ticker, series_ticker)
+        )
+
+        try:
+            d_target = datetime.date.fromisoformat(target_date.strip())
+        except ValueError:
+            return None
+
+        t_minus_1 = d_target - datetime.timedelta(days=1)
+        evening_1705_dt = datetime.datetime.combine(t_minus_1, datetime.time(17, 5, 0), tzinfo=NY_TZ)
+        t_minus_1_1700_dt = datetime.datetime.combine(t_minus_1, datetime.time(17, 0, 0), tzinfo=NY_TZ)
+        evening_fresh_cutoff_dt = datetime.datetime.combine(t_minus_1, datetime.time(20, 30, 0), tzinfo=NY_TZ)
+        now_et_dt = dt_now.astimezone(NY_TZ)
+
+        if now_et_dt < evening_1705_dt:
+            if live_spot is not None and live_spot > 0:
+                return {
+                    "target_date": target_date,
+                    "event_ticker": event_ticker,
+                    "anchor_price_p0": live_spot,
+                    "anchor_source": "PRE_1705_TRANSIENT",
+                    "recorded_at_utc": dt_now.isoformat(),
+                    "recorded_at_et": _format_et_str(dt_now),
+                    "persisted": False,
+                }
+            return None
+
+        anchor_p0: Optional[float] = None
+        anchor_src = "EVENING_1705_LIVE_ATM"
+        if now_et_dt <= evening_fresh_cutoff_dt:
+            if live_spot is not None and live_spot > 0:
+                anchor_p0 = live_spot
+                anchor_src = "EVENING_1705_LIVE_ATM"
+        else:
+            candle_open = self._fetch_1700_et_opening_candle_btc_price(t_minus_1_1700_dt)
+            if candle_open is not None and candle_open > 0:
+                anchor_p0 = round(float(candle_open), 2)
+                anchor_src = "CANDLE_1700_T_MINUS_1"
+            elif live_spot is not None and live_spot > 0:
+                anchor_p0 = live_spot
+                anchor_src = "FALLBACK_LIVE_ATM"
+
+        if anchor_p0 is None or anchor_p0 <= 0:
+            return None
+
+        rec = {
+            "target_date": target_date,
+            "event_ticker": event_ticker,
+            "anchor_price_p0": round(float(anchor_p0), 2),
+            "anchor_source": anchor_src,
+            "recorded_at_utc": dt_now.isoformat(),
+            "recorded_at_et": _format_et_str(dt_now),
+            "persisted": True,
+        }
+        with self._file_lock:
+            anchors_now = self._load_daily_anchors()
+            prev = anchors_now.get(target_date)
+            if isinstance(prev, dict) and _clean_num(prev.get("anchor_price_p0"), 0.0, 2) > 0.0:
+                return dict(prev)
+            anchors_now[target_date] = rec
+            self._save_daily_anchors(anchors_now)
+        self._push_event(
+            "INFO",
+            f"لنگر مرجع روزانه P₀ برای {target_date} ({event_ticker}) ثبت و قفل شد: ${rec['anchor_price_p0']:,.2f} ({anchor_src}).",
+            now_utc=dt_now,
+            timeframe="daily",
+            target_date=target_date,
+            event_ticker=event_ticker,
+        )
+        return dict(rec)
+
+    @staticmethod
+    def _matches_cycle_key(rep: Dict[str, Any], cycle_key: str) -> bool:
+        if rep.get("source") != "AUTOPILOT":
+            return False
+        if str(rep.get("cycle_key") or "") == cycle_key:
+            return True
+        ik = str(rep.get("idempotency_key") or "")
+        return ik == cycle_key or ik == f"{cycle_key}:T2"
+
+    @classmethod
+    def _resolve_cycle_tranche_state(
+        cls,
+        reports: List[Dict[str, Any]],
+        cycle_key: str,
+        two_tranche_active: bool,
+    ) -> Dict[str, Any]:
+        """
+        Tranche-Aware Anti-Duplicate State Machine for `(timeframe, target_date, event_ticker, execution_mode)`:
+          - Legacy records WITHOUT `tranche_stage` (including live open `2026-12-21` positions)
+            are strictly treated as `CYCLE_COMPLETE` and NEVER traded again.
+          - Terminal skipped records (`SKIPPED_*` with `is_locked_final=True`), `T1_FULL`, `CYCLE_COMPLETE`,
+            `T2_SKIPPED_*`, or 2 executed tranche records (`T1` + `T2`) resolve to `CYCLE_COMPLETE`.
+          - Single executed Tranche 1 with `tranche_stage == "TRANCHE_1_OPEN"` (when `two_tranche_active`)
+            resolves to `TRANCHE_1_OPEN`.
+          - Otherwise resolves to `NO_POSITION` (carrying any unlocked waiting report).
+        """
+        matching = [r for r in reports if cls._matches_cycle_key(r, cycle_key)]
+        terminal_skipped = next(
+            (
+                r
+                for r in matching
+                if r.get("status") in SKIPPED_POSITION_STATUSES and r.get("is_locked_final")
+            ),
+            None,
+        )
+        if terminal_skipped is not None:
+            return {
+                "state": "CYCLE_COMPLETE",
+                "primary_report": terminal_skipped,
+                "t1_report": None,
+                "t2_report": None,
+                "waiting_report": None,
+                "reason": str(terminal_skipped.get("status") or "SKIPPED_FINAL"),
+            }
+
+        exec_reps = [r for r in matching if r.get("status") in EXECUTED_POSITION_STATUSES]
+        if len(exec_reps) >= 2:
+            t1_r = next((r for r in exec_reps if int(r.get("tranche_number") or 1) == 1), exec_reps[-1])
+            t2_r = next((r for r in exec_reps if int(r.get("tranche_number") or 0) == 2), exec_reps[0])
+            return {
+                "state": "CYCLE_COMPLETE",
+                "primary_report": t2_r,
+                "t1_report": t1_r,
+                "t2_report": t2_r,
+                "waiting_report": None,
+                "reason": "TWO_TRANCHES_COMPLETE",
+            }
+
+        if len(exec_reps) == 1:
+            rep1 = exec_reps[0]
+            raw_stage = str(rep1.get("tranche_stage") or "").strip().upper()
+            # Backward-compatibility lock: missing `tranche_stage` => `CYCLE_COMPLETE`!
+            if (
+                not two_tranche_active
+                or raw_stage == ""
+                or raw_stage
+                in (
+                    "CYCLE_COMPLETE",
+                    "T1_FULL",
+                    "T2_EXECUTED",
+                    "T2_SKIPPED_ANTI_CHASE",
+                    "T2_SKIPPED_NO_EDGE",
+                    "T2_SKIPPED_CUTOFF",
+                )
+            ):
+                return {
+                    "state": "CYCLE_COMPLETE",
+                    "primary_report": rep1,
+                    "t1_report": rep1,
+                    "t2_report": None,
+                    "waiting_report": None,
+                    "reason": raw_stage or "LEGACY_RECORD_CYCLE_COMPLETE",
+                }
+            if raw_stage == "TRANCHE_1_OPEN":
+                return {
+                    "state": "TRANCHE_1_OPEN",
+                    "primary_report": rep1,
+                    "t1_report": rep1,
+                    "t2_report": None,
+                    "waiting_report": None,
+                    "reason": "TRANCHE_1_OPEN",
+                }
+            return {
+                "state": "CYCLE_COMPLETE",
+                "primary_report": rep1,
+                "t1_report": rep1,
+                "t2_report": None,
+                "waiting_report": None,
+                "reason": raw_stage,
+            }
+
+        waiting_rep = next(
+            (
+                r
+                for r in matching
+                if r.get("status") in ("WAITING_FOR_EDGE", "WAITING_PULLBACK_ANTI_CHASE")
+                and not r.get("is_locked_final")
+            ),
+            None,
+        )
+        return {
+            "state": "NO_POSITION",
+            "primary_report": None,
+            "t1_report": None,
+            "t2_report": None,
+            "waiting_report": waiting_rep,
+            "reason": "NO_POSITION",
+        }
 
     # ---- Atomic Reports Load / Save / Delete ----
     def _load_reports(self) -> List[Dict[str, Any]]:
@@ -493,6 +1002,14 @@ class AutoPilotScheduler:
 
                 canceled_paper = self._cancel_linked_dry_run_orders(target_rep)
                 removed = reports.pop(idx_found)
+                parent_id = removed.get("parent_report_id")
+                if is_dry_run and parent_id:
+                    for r_other in reports:
+                        if str(r_other.get("report_id") or "") == str(parent_id):
+                            if str(r_other.get("linked_tranche2_report_id") or "") == clean_id:
+                                r_other["linked_tranche2_report_id"] = None
+                                if r_other.get("status") in EXECUTED_POSITION_STATUSES:
+                                    r_other["tranche_stage"] = "TRANCHE_1_OPEN"
                 self._save_reports(reports)
 
         idem_released = removed.get("idempotency_key")
@@ -1380,7 +1897,7 @@ class AutoPilotScheduler:
 
         return None, None, "رویداد باز هفتگی ۱۷:۰۰ نیویورک منطبق با هفته PENDING بیت‌کوین یافت نشد.", False
 
-    # ---- Finalize Expired `WAITING_FOR_EDGE` Using Strictly Date-Aware Target Cutoff ----
+    # ---- Finalize Expired `WAITING_*` & Unfilled `TRANCHE_1_OPEN` Using Strictly Date-Aware Target Cutoff ----
     def _finalize_expired_waiting_reports(
         self,
         dt_now: datetime.datetime,
@@ -1393,8 +1910,15 @@ class AutoPilotScheduler:
         finalized_cnt = 0
 
         for rep in reports:
-            if rep.get("status") != "WAITING_FOR_EDGE":
+            rep_st = str(rep.get("status") or "")
+            rep_tstage = str(rep.get("tranche_stage") or "").upper()
+            is_waiting_edge = rep_st == "WAITING_FOR_EDGE"
+            is_waiting_anti_chase = rep_st == "WAITING_PULLBACK_ANTI_CHASE"
+            is_t1_waiting_t2 = rep_st in EXECUTED_POSITION_STATUSES and rep_tstage == "TRANCHE_1_OPEN"
+
+            if not (is_waiting_edge or is_waiting_anti_chase or is_t1_waiting_t2):
                 continue
+
             anchor_date = str(
                 rep.get("window_anchor_date")
                 or rep.get("event_settlement_date")
@@ -1413,10 +1937,40 @@ class AutoPilotScheduler:
                 continue
 
             # Strictly compare full NY datetime against the target day's own cutoff datetime!
-            if now_et_dt > rep_cutoff_dt:
+            if now_et_dt <= rep_cutoff_dt:
+                continue
+
+            if is_waiting_anti_chase:
+                rep["status"] = "SKIPPED_ANTI_CHASE"
+                rep["status_label_fa"] = STATUS_LABELS_FA["SKIPPED_ANTI_CHASE"]
+                rep["is_locked_final"] = True
+                rep["tranche_stage"] = "CYCLE_COMPLETE"
+                rep["exit_reason_fa"] = (
+                    f"پنجره ورود تاریخ هدف {anchor_date} ({cfg['entry_window_cutoff_et']} ET) به پایان رسید "
+                    "و قیمت از محدوده Anti-Chase به زیر ۰.۴۵ ATR اصلاح نکرد (SKIPPED_ANTI_CHASE)."
+                )
+                rep["updated_at_utc"] = now_iso
+                rep["updated_at_et"] = now_et_str
+                rep["closed_at_utc"] = now_iso
+                rep["closed_at_et"] = now_et_str
+                rep.setdefault("decision_log", []).append(
+                    f"[{now_et_str}] عبور از کات‌آف روز هدف ({anchor_date} {cfg['entry_window_cutoff_et']} ET) "
+                    "بدون پولبک به ≤ ۰.۴۵ ATR ➔ وضعیت نهایی: SKIPPED_ANTI_CHASE."
+                )
+                finalized_cnt += 1
+                self._push_event(
+                    "INFO",
+                    f"پایان پنجره ورود {anchor_date} برای {rep.get('event_ticker')} تحت قفل Anti-Chase ➔ SKIPPED_ANTI_CHASE ثبت شد.",
+                    now_utc=dt_now,
+                    timeframe=rep.get("timeframe"),
+                    target_date=rep.get("target_date"),
+                    event_ticker=rep.get("event_ticker"),
+                )
+            elif is_waiting_edge:
                 rep["status"] = "SKIPPED_NO_EDGE"
                 rep["status_label_fa"] = STATUS_LABELS_FA["SKIPPED_NO_EDGE"]
                 rep["is_locked_final"] = True
+                rep["tranche_stage"] = "CYCLE_COMPLETE"
                 rep["exit_reason_fa"] = (
                     f"پنجره ورود تاریخ هدف {anchor_date} ({cfg['entry_window_cutoff_et']} ET) به پایان رسید "
                     "و هیچ استرایکی به حد نصاب برتری خالص (Min Net Edge) نرسید."
@@ -1433,6 +1987,30 @@ class AutoPilotScheduler:
                 self._push_event(
                     "INFO",
                     f"پایان پنجره ورود {anchor_date} برای {rep.get('event_ticker')} بدون Net Edge کافی ➔ SKIPPED_NO_EDGE ثبت شد.",
+                    now_utc=dt_now,
+                    timeframe=rep.get("timeframe"),
+                    target_date=rep.get("target_date"),
+                    event_ticker=rep.get("event_ticker"),
+                )
+            elif is_t1_waiting_t2:
+                # Close Tranche 2 entry window permanently while keeping Tranche 1's `OPEN` position alive!
+                t2_final_stage = (
+                    "T2_SKIPPED_ANTI_CHASE"
+                    if rep.get("t2_anti_chase_triggered")
+                    else "T2_SKIPPED_NO_EDGE"
+                )
+                rep["tranche_stage"] = t2_final_stage
+                rep["t2_waiting_status"] = t2_final_stage
+                rep["updated_at_utc"] = now_iso
+                rep["updated_at_et"] = now_et_str
+                rep.setdefault("decision_log", []).append(
+                    f"[{now_et_str}] عبور از کات‌آف ۱۵:۴۵ ET روز هدف ({anchor_date}) بدون شکار قسط دوم ➔ "
+                    f"وضعیت چرخه: {t2_final_stage} (پوزیشن قسط اول تا تسویه ۱۷:۰۰ فعال می‌ماند)."
+                )
+                finalized_cnt += 1
+                self._push_event(
+                    "INFO",
+                    f"کات‌آف قسط دوم {anchor_date} ({rep.get('event_ticker')}) بسته شد ({t2_final_stage})؛ قسط اول باز است.",
                     now_utc=dt_now,
                     timeframe=rep.get("timeframe"),
                     target_date=rep.get("target_date"),
@@ -1464,7 +2042,7 @@ class AutoPilotScheduler:
             # Step A: Always monitor, mark-to-market, Auto-TP & settle open positions 24/7
             reconcile_summary = self.reconcile_open_positions(now_utc=dt_now)
 
-            # Finalize any WAITING_FOR_EDGE records whose own target_date cutoff has genuinely passed
+            # Finalize any WAITING_FOR_EDGE / WAITING_PULLBACK_ANTI_CHASE / TRANCHE_1_OPEN records past target cutoff
             expired_waiting_cnt = self._finalize_expired_waiting_reports(dt_now, cfg)
 
             is_manual_run_now = trigger_source == "RUN_NOW"
@@ -1603,46 +2181,73 @@ class AutoPilotScheduler:
             cfg["entry_window_start_et"],
             cfg["entry_window_cutoff_et"],
         )
+        _, cutoff_mins, _, _ = _parse_hhmm_minutes(cfg["entry_window_cutoff_et"], "cutoff")
         before_target_window = now_et_dt < target_window_start_dt
         in_target_window = target_window_start_dt <= now_et_dt <= target_window_cutoff_dt
         past_target_cutoff = now_et_dt > target_window_cutoff_dt
 
+        two_tranche_active = bool(timeframe == "daily" and cfg.get("anchor_two_tranche_enabled", True))
+
+        # Step 1 (Part 1): Capture daily reference anchor `$P_0$` from `17:05 ET` `T-1` onward
+        # (even before the `19:30 ET` entry window starts!) & compute local 14-day Parquet ATR.
+        atr_info = self.compute_atr_14d(prof["id"], pq_path, target_date=target_date)
+        atr_14d = float(atr_info["atr_14d"])
+        anchor_rec: Optional[Dict[str, Any]] = None
+        if timeframe == "daily":
+            anchor_rec = self._resolve_or_lock_daily_anchor(
+                target_date=target_date,
+                event_ticker=event_ticker,
+                series_ticker=series_ticker,
+                open_ev=open_ev,
+                dt_now=dt_now,
+            )
+
         idem_key = f"{timeframe}:{target_date}:{event_ticker}:{exec_mode}"
         reports = self._load_reports()
-        existing_locked = next(
-            (
-                r
-                for r in reports
-                if r.get("idempotency_key") == idem_key
-                and r.get("source") == "AUTOPILOT"
-                and (r.get("is_locked_final") or r.get("status") in TERMINAL_LOCKED_STATUSES)
-            ),
-            None,
-        )
 
-        if existing_locked is not None and not reset_day_lock:
+        if reset_day_lock:
+            changed_reset = False
+            for r_old in reports:
+                if self._matches_cycle_key(r_old, idem_key) and (
+                    r_old.get("is_locked_final") or r_old.get("status") in TERMINAL_LOCKED_STATUSES
+                ):
+                    self._cancel_linked_dry_run_orders(r_old)
+                    r_old["idempotency_key"] = f"{r_old.get('idempotency_key')}:reset-{uuid.uuid4().hex[:6]}"
+                    r_old["cycle_key"] = f"{idem_key}:reset-{uuid.uuid4().hex[:6]}"
+                    changed_reset = True
+            if changed_reset:
+                self._save_reports(reports)
+
+        cycle_state_info = self._resolve_cycle_tranche_state(
+            reports=reports,
+            cycle_key=idem_key,
+            two_tranche_active=two_tranche_active,
+        )
+        cycle_state = str(cycle_state_info["state"])
+
+        if cycle_state == "CYCLE_COMPLETE":
+            primary_locked = cycle_state_info.get("primary_report") or {}
             return {
                 "action": "IDEMPOTENT_SKIP",
                 "idempotency_key": idem_key,
-                "existing_report_id": existing_locked.get("report_id"),
-                "existing_status": existing_locked.get("status"),
+                "tranche_stage": "CYCLE_COMPLETE",
+                "cycle_reason": cycle_state_info.get("reason"),
+                "existing_report_id": primary_locked.get("report_id"),
+                "existing_status": primary_locked.get("status"),
                 "target_date": target_date,
                 "event_ticker": event_ticker,
+                "anchor_price_p0": (anchor_rec or {}).get("anchor_price_p0"),
+                "atr_14d": atr_14d,
                 "message": (
-                    f"قفل ضدتکرار فعال است ({idem_key}) — وضعیت ثبت‌شده قبلی: "
-                    f"{existing_locked.get('status_label_fa') or existing_locked.get('status')}."
+                    f"قفل ضدتکرار چرخه کامل است ({idem_key} · {cycle_state_info.get('reason')}) — وضعیت ثبت‌شده: "
+                    f"{primary_locked.get('status_label_fa') or primary_locked.get('status')}."
                 ),
             }
 
-        if existing_locked is not None and reset_day_lock:
-            self._cancel_linked_dry_run_orders(existing_locked)
-            existing_locked["idempotency_key"] = f"{idem_key}:reset-{uuid.uuid4().hex[:6]}"
-            self._save_reports(reports)
-
         # Date-Aware Window Guard on normal scheduler ticks (`ignore_time_window == False`):
-        # When `T`'s contract opens at `T-1 18:00 ET`, `now_et_dt < target_window_start_dt` is True ->
-        # report `WAITING_FOR_WINDOW` without burning any lock or marking `SKIPPED_NO_EDGE`!
-        if not ignore_time_window and before_target_window:
+        # When `T`'s contract opens at `T-1 17:05..19:29 ET`, `anchor_price_p0` is already locked above,
+        # and `WAITING_FOR_WINDOW` is returned without burning any lock!
+        if not ignore_time_window and before_target_window and cycle_state == "NO_POSITION":
             msg_wait_win = (
                 f"رویداد {event_ticker} برای تاریخ هدف {window_anchor_date} باز شده اما هنوز به پنجره ورود "
                 f"({target_window_start_dt.strftime('%Y-%m-%d %H:%M')} تا "
@@ -1658,6 +2263,9 @@ class AutoPilotScheduler:
                 "window_start_et": _format_et_str(target_window_start_dt),
                 "window_cutoff_et": _format_et_str(target_window_cutoff_dt),
                 "event_ticker": event_ticker,
+                "anchor_price_p0": (anchor_rec or {}).get("anchor_price_p0"),
+                "anchor_source": (anchor_rec or {}).get("anchor_source"),
+                "atr_14d": atr_14d,
                 "message": msg_wait_win,
             }
 
@@ -1684,9 +2292,13 @@ class AutoPilotScheduler:
         ord_m = str(target_chain.get("order_mode") or "priority")
         cs_enabled = bool(cfg["consensus_sizing_enabled"])
 
-        live_spot_est = self.kalshi_manager._estimate_implied_spot_from_markets(
-            open_ev.get("markets") or []
+        live_spot_est = self._estimate_event_live_spot(open_ev, event_ticker, series_ticker)
+        locked_anchor_p0 = (
+            float(anchor_rec["anchor_price_p0"])
+            if (anchor_rec and _clean_num(anchor_rec.get("anchor_price_p0"), 0.0, 2) > 0.0)
+            else None
         )
+        daily_ref_p0 = locked_anchor_p0 if locked_anchor_p0 is not None else live_spot_est
 
         # Strict Walk-Forward execution (`include_today=False` -> `Date < Target` across all 7 days / `Week_End_Date < Target`)
         initial_auto = self.smart_engine.run_auto_for_target(
@@ -1701,7 +2313,7 @@ class AutoPilotScheduler:
             include_today=False,
             order_mode=ord_m,
             timeframe=timeframe,
-            live_implied_spot=live_spot_est,
+            live_implied_spot=daily_ref_p0,
             reference_chains=chains_state["chains"],
             ensemble_id=ens_id,
             consensus_sizing_enabled=cs_enabled,
@@ -1711,10 +2323,13 @@ class AutoPilotScheduler:
         use_live_daily_p0 = (
             timeframe == "daily"
             and init_kt.get("actual_open_price") is None
-            and live_spot_est is not None
-            and live_spot_est > 0
+            and daily_ref_p0 is not None
+            and daily_ref_p0 > 0
         )
-        if use_live_daily_p0 and init_kt.get("base_price_source") != "kalshi_implied_spot":
+        if use_live_daily_p0 and (
+            init_kt.get("base_price_source") != "kalshi_implied_spot"
+            or abs(float(init_kt.get("base_price") or 0.0) - float(daily_ref_p0)) > 1e-2
+        ):
             auto_res = self.smart_engine.run_auto_for_target(
                 profile_id=prof["id"],
                 parquet_path=pq_path,
@@ -1726,9 +2341,9 @@ class AutoPilotScheduler:
                 max_cap=max_c,
                 include_today=False,
                 order_mode=ord_m,
-                custom_base_price=live_spot_est,
+                custom_base_price=daily_ref_p0,
                 timeframe=timeframe,
-                live_implied_spot=live_spot_est,
+                live_implied_spot=daily_ref_p0,
                 reference_chains=chains_state["chains"],
                 ensemble_id=ens_id,
                 consensus_sizing_enabled=cs_enabled,
@@ -1744,6 +2359,7 @@ class AutoPilotScheduler:
         member_votes = self._extract_member_votes_snapshot(auto_res)
 
         def _recompute_targets(live_spot: float) -> Dict[str, Any]:
+            eff_p0 = locked_anchor_p0 if (timeframe == "daily" and locked_anchor_p0 is not None) else live_spot
             r_upd = self.smart_engine.run_auto_for_target(
                 profile_id=prof["id"],
                 parquet_path=pq_path,
@@ -1755,9 +2371,9 @@ class AutoPilotScheduler:
                 max_cap=max_c,
                 include_today=False,
                 order_mode=ord_m,
-                custom_base_price=live_spot if timeframe == "daily" else None,
+                custom_base_price=eff_p0 if timeframe == "daily" else None,
                 timeframe=timeframe,
-                live_implied_spot=live_spot,
+                live_implied_spot=eff_p0,
                 reference_chains=chains_state["chains"],
                 ensemble_id=ens_id,
                 consensus_sizing_enabled=cs_enabled,
@@ -1824,6 +2440,7 @@ class AutoPilotScheduler:
 
         tradable_markets = [m for m in (board.get("markets") or []) if m.get("is_tradable")]
         ask_key = "yes_ask_cents" if recommended_side == "YES" else "no_ask_cents"
+        bid_key = "yes_bid_cents" if recommended_side == "YES" else "no_bid_cents"
         active_ask_markets = [
             m
             for m in tradable_markets
@@ -1852,30 +2469,713 @@ class AutoPilotScheduler:
                 "message": msg_no_ask,
             }
 
-        eff_cs = board.get("consensus_sizing") or consensus_sizing
+        # Ensure `anchor_rec` & `spot_now` & `favorable_move_atr` are resolved once live board quotes are confirmed
+        board_implied_spot = _clean_opt_num(board.get("implied_spot_price"), 2) or live_spot_est
+        if timeframe == "daily" and (anchor_rec is None or _clean_num(anchor_rec.get("anchor_price_p0"), 0.0, 2) <= 0.0):
+            anchor_rec = self._resolve_or_lock_daily_anchor(
+                target_date=target_date,
+                event_ticker=event_ticker,
+                series_ticker=series_ticker,
+                open_ev=open_ev,
+                dt_now=dt_now,
+                live_spot_override=board_implied_spot or _clean_num(board.get("base_price"), 0.0, 2),
+            )
 
-        waiting_existing = next(
-            (
-                r
-                for r in reports
-                if r.get("idempotency_key") == idem_key
-                and r.get("source") == "AUTOPILOT"
-                and r.get("status") == "WAITING_FOR_EDGE"
-            ),
-            None,
+        anchor_p0_val = float(
+            (anchor_rec or {}).get("anchor_price_p0")
+            or board.get("base_price")
+            or kalshi_targets.get("base_price")
+            or 95000.0
         )
+        anchor_source_val = str((anchor_rec or {}).get("anchor_source") or "FALLBACK_LIVE_ATM")
+        spot_now_val = float(board_implied_spot or anchor_p0_val)
+        favorable_move_atr = compute_favorable_move_atr(
+            predicted_dir=predicted_dir,
+            spot_now=spot_now_val,
+            anchor_p0=anchor_p0_val,
+            atr_14d=atr_14d,
+        )
+
+        anti_chase_max = float(cfg.get("anti_chase_max_atr", 0.60))
+        anti_chase_recovery = min(ANTI_CHASE_RECOVERY_ATR, anti_chase_max)
+        gift_boost_thresh = float(cfg.get("gift_boost_atr", 0.25))
+        w1_cfg = float(cfg.get("tranche1_weight", 0.60))
+        w2_cfg = round(max(0.0, 1.0 - w1_cfg), 4)
+
+        if timeframe == "daily":
+            self._last_anchor_telemetry = {
+                "target_date": target_date,
+                "event_ticker": event_ticker,
+                "predicted_dir": predicted_dir,
+                "anchor_price_p0": round(anchor_p0_val, 2),
+                "anchor_source": anchor_source_val,
+                "spot_now": round(spot_now_val, 2),
+                "atr_14d": atr_14d,
+                "atr_samples": int(atr_info.get("samples_used") or 0),
+                "favorable_move_atr": favorable_move_atr,
+                "updated_at_et": now_et_str,
+            }
+
+        eff_cs = board.get("consensus_sizing") or consensus_sizing
+        min_edge_c = float(cfg["min_net_edge_cents"])
+        min_ev_d = float(cfg.get("min_ev_per_dollar", STRATEGY4_DEFAULT_MIN_EV_PER_DOLLAR))
+        k_st = self.kalshi_manager.get_public_status()
+        eff_max_budget = min(float(cfg["max_budget_usd"]), float(k_st["max_order_usd"]))
+        sizing_ctx = board.get("sizing_context") or {}
+        bankroll_usd = float(sizing_ctx.get("bankroll_usd") or k_st["paper_available_usd"] or 1000.0)
+        rem_daily_usd = float(sizing_ctx.get("remaining_daily_exposure_usd") or k_st["max_daily_exposure_usd"] or 200.0)
+        eff_mult_val = float(eff_cs.get("effective_multiplier") or 1.0) if cs_enabled else 1.0
+        full_effective_budget_usd = round(
+            max(
+                0.0,
+                min(
+                    eff_max_budget * eff_mult_val,
+                    rem_daily_usd,
+                    bankroll_usd,
+                    float(k_st["max_order_usd"]),
+                ),
+            ),
+            2,
+        )
+
+        # Near-`$P_0$` qualifying strike detector (`EV/$ >= 15%` within `max($1,000, 0.75 * ATR)` of `anchor_p0`)
+        near_p0_band_usd = max(1000.0, round(0.75 * atr_14d, 2))
+        near_p0_markets: List[Dict[str, Any]] = []
+        has_near_p0_ev_strike = False
+        for m_cand in active_ask_markets:
+            if not is_directional_threshold_market(m_cand):
+                continue
+            fl_s = m_cand.get("floor_strike")
+            if fl_s is None or abs(float(fl_s) - anchor_p0_val) > near_p0_band_usd + 1e-6:
+                continue
+            near_p0_markets.append(m_cand)
+            s_ask = m_cand.get(ask_key)
+            s_bid = m_cand.get(bid_key)
+            if s_ask is None or s_bid is None:
+                continue
+            s_ask_i = int(round(float(s_ask)))
+            s_spread = float(s_ask) - float(s_bid)
+            if s_ask_i < STRATEGY4_MIN_ASK_CENTS or s_ask_i > STRATEGY4_MAX_ASK_CENTS or s_spread > 12.0 + 1e-9:
+                continue
+            q_m = float(m_cand["fair_yes_prob"] if recommended_side == "YES" else m_cand["fair_no_prob"])
+            ev_chk_m = compute_strategy4_ev_metrics(q_model=q_m, ask_cents=s_ask_i, contracts=1)
+            if (
+                ev_chk_m["net_edge_cents"] >= min_edge_c - 1e-9
+                and ev_chk_m["ev_per_dollar"] >= max(0.15, min_ev_d) - 1e-9
+            ):
+                has_near_p0_ev_strike = True
+
+        best_cand_snap: Optional[Dict[str, Any]] = None
+        clamp_t_cands = [
+            m
+            for m in active_ask_markets
+            if is_directional_threshold_market(m)
+            and m.get(ask_key) is not None
+            and float(STRATEGY4_MIN_ASK_CENTS) - 1e-9 <= float(m[ask_key]) <= float(STRATEGY4_MAX_ASK_CENTS) + 1e-9
+        ]
+        snap_pool = clamp_t_cands if clamp_t_cands else [
+            m for m in active_ask_markets if m.get("signal_metrics", {}).get("net_edge_cents") is not None
+        ]
+        if snap_pool:
+            best_m = max(
+                snap_pool,
+                key=lambda m: (
+                    float(m.get("signal_ev_per_dollar") if m.get("signal_ev_per_dollar") is not None else -1.0),
+                    float((m.get("signal_metrics") or {}).get("net_edge_cents") or -100.0),
+                ),
+            )
+            sm = best_m.get("signal_metrics") or {}
+            best_cand_snap = {
+                "ticker": best_m["ticker"],
+                "strike_display": best_m["strike_display"],
+                "side": recommended_side,
+                "ask_cents": sm.get("price_cents"),
+                "fair_cents": best_m["fair_no_cents"] if recommended_side == "NO" else best_m["fair_yes_cents"],
+                "net_edge_cents": _clean_num(sm.get("net_edge_cents"), 0.0, 2),
+                "ev_per_dollar": _clean_num(best_m.get("signal_ev_per_dollar"), 0.0, 4),
+                "spread_cents": _clean_opt_num(best_m.get("signal_spread_cents"), 2),
+                "win_twins": best_m["no_win_count"] if recommended_side == "NO" else best_m["yes_win_count"],
+                "total_twins": best_m["total_twins"],
+            }
+
+        d_target_obj = datetime.date.fromisoformat(target_date.strip())
+        now_et_mins = now_et_dt.hour * 60 + now_et_dt.minute
+        is_target_day_et = now_et_dt.date() == d_target_obj
+
+        # =====================================================================
+        # BRANCH B: TRANCHE 2 (`40%`) EVALUATION WHEN `TRANCHE_1_OPEN`
+        # =====================================================================
+        if cycle_state == "TRANCHE_1_OPEN":
+            t1_report = cycle_state_info["t1_report"]
+            t1_id = str(t1_report["report_id"])
+            was_t2_ac = bool(t1_report.get("t2_anti_chase_triggered"))
+            t2_ac_blocked = (favorable_move_atr > anti_chase_max) or (
+                was_t2_ac and favorable_move_atr > anti_chase_recovery
+            )
+
+            if t2_ac_blocked:
+                if not ignore_time_window and past_target_cutoff:
+                    t1_report["tranche_stage"] = "T2_SKIPPED_ANTI_CHASE"
+                    t1_report["t2_anti_chase_triggered"] = True
+                    t1_report["t2_waiting_status"] = "T2_SKIPPED_ANTI_CHASE"
+                    t1_report["last_favorable_move_atr"] = favorable_move_atr
+                    t1_report["updated_at_utc"] = now_iso
+                    t1_report["updated_at_et"] = now_et_str
+                    msg_t2_skip_ac = (
+                        f"کات‌آف ۱۵:۴۵ ET گذشت و حرکت قیمت ({favorable_move_atr:+.2f} ATR) به زیر ۰.۴۵ ATR اصلاح نکرد؛ "
+                        "قسط دوم ۴۰٪ برای همیشه بسته شد (T2_SKIPPED_ANTI_CHASE) و پوزیشن قسط اول باز می‌ماند."
+                    )
+                    t1_report.setdefault("decision_log", []).append(f"[{now_et_str}] {msg_t2_skip_ac}")
+                    self._upsert_report(reports, t1_report)
+                    self._push_event(
+                        "WARN",
+                        f"{event_ticker} ({target_date}): {msg_t2_skip_ac}",
+                        now_utc=dt_now,
+                        timeframe=timeframe,
+                        target_date=target_date,
+                        event_ticker=event_ticker,
+                    )
+                    return {
+                        "action": "T2_SKIPPED_ANTI_CHASE",
+                        "status": "T2_SKIPPED_ANTI_CHASE",
+                        "report_id": t1_id,
+                        "is_locked_final": True,
+                        "tranche_stage": "T2_SKIPPED_ANTI_CHASE",
+                        "target_date": target_date,
+                        "event_ticker": event_ticker,
+                        "anchor_price_p0": anchor_p0_val,
+                        "atr_14d": atr_14d,
+                        "favorable_move_atr": favorable_move_atr,
+                        "message": msg_t2_skip_ac,
+                    }
+
+                msg_t2_wait_ac = (
+                    f"قفل ضدتعقیب ATR روی قسط دوم فعال شد (favorable_move_atr={favorable_move_atr:+.2f} > "
+                    f"{anti_chase_recovery:.2f} / سقف {anti_chase_max:.2f} ATR)؛ ورود قسط دوم ۴۰٪ تا پولبک به ≤ {anti_chase_recovery:.2f} ATR متوقف است."
+                )
+                t1_report["t2_anti_chase_triggered"] = True
+                t1_report["t2_waiting_status"] = "WAITING_PULLBACK_ANTI_CHASE"
+                t1_report["last_favorable_move_atr"] = favorable_move_atr
+                t1_report["updated_at_utc"] = now_iso
+                t1_report["updated_at_et"] = now_et_str
+                if not was_t2_ac:
+                    t1_report.setdefault("decision_log", []).append(f"[{now_et_str}] {msg_t2_wait_ac}")
+                self._upsert_report(reports, t1_report)
+                return {
+                    "action": "WAITING_PULLBACK_ANTI_CHASE",
+                    "status": "WAITING_PULLBACK_ANTI_CHASE",
+                    "report_id": t1_id,
+                    "is_locked_final": False,
+                    "tranche_stage": "TRANCHE_1_OPEN",
+                    "target_date": target_date,
+                    "event_ticker": event_ticker,
+                    "anchor_price_p0": anchor_p0_val,
+                    "atr_14d": atr_14d,
+                    "favorable_move_atr": favorable_move_atr,
+                    "message": msg_t2_wait_ac,
+                }
+
+            if was_t2_ac:
+                t1_report["t2_anti_chase_triggered"] = False
+                t1_report["t2_waiting_status"] = None
+
+            if not ignore_time_window and past_target_cutoff:
+                t1_report["tranche_stage"] = "T2_SKIPPED_NO_EDGE"
+                t1_report["t2_waiting_status"] = "T2_SKIPPED_NO_EDGE"
+                t1_report["updated_at_utc"] = now_iso
+                t1_report["updated_at_et"] = now_et_str
+                self._upsert_report(reports, t1_report)
+                return {
+                    "action": "PAST_ENTRY_CUTOFF",
+                    "report_id": t1_id,
+                    "is_locked_final": True,
+                    "tranche_stage": "T2_SKIPPED_NO_EDGE",
+                    "target_date": target_date,
+                    "event_ticker": event_ticker,
+                    "message": f"پنجره قسط دوم {target_date} در ساعت {cfg['entry_window_cutoff_et']} ET بسته شد.",
+                }
+
+            # Session Timing Rules for Tranche 2 (`40%`):
+            #   - London Open (`02:30..04:30 ET` on `T`): pullback `favorable_move_atr <= 0.10` OR `>= 6¢` Ask drop on T1 anchor strike in `[14..62¢]`.
+            #   - NY Session (`08:35..cutoff ET` on `T`, or `ignore_time_window=True`): `favorable_move_atr <= 0.35` OR (`<= 0.60` with near-`$P_0$` EV>15% strike).
+            is_london_t2 = is_target_day_et and (2 * 60 + 30 <= now_et_mins <= 4 * 60 + 30)
+            is_ny_t2 = ignore_time_window or (is_target_day_et and (8 * 60 + 35 <= now_et_mins <= cutoff_mins))
+
+            t1_legs = list(t1_report.get("legs") or [])
+            t1_anchor_leg = next(
+                (lg for lg in t1_legs if lg.get("role") == "anchor_atm"),
+                t1_legs[0] if t1_legs else None,
+            )
+            anchor_ask_dropped_6c = False
+            cur_t1_anchor_ask_c: Optional[int] = None
+            if t1_anchor_leg is not None:
+                t1_tkr = str(t1_anchor_leg.get("ticker") or "")
+                t1_side = str(t1_anchor_leg.get("side") or recommended_side).upper()
+                t1_entry_c = int(round(float(t1_anchor_leg.get("entry_price_cents") or 0)))
+                t1_m_now = next((m for m in tradable_markets if str(m.get("ticker")) == t1_tkr), None)
+                if t1_m_now is not None:
+                    raw_cur_a = t1_m_now.get("yes_ask_cents" if t1_side == "YES" else "no_ask_cents")
+                    if raw_cur_a is not None:
+                        cur_t1_anchor_ask_c = int(round(float(raw_cur_a)))
+                        if (
+                            STRATEGY4_MIN_ASK_CENTS <= cur_t1_anchor_ask_c <= STRATEGY4_MAX_ASK_CENTS
+                            and (t1_entry_c - cur_t1_anchor_ask_c) >= 6
+                        ):
+                            anchor_ask_dropped_6c = True
+
+            london_start_dt = datetime.datetime.combine(d_target_obj, datetime.time(2, 30, 0), tzinfo=NY_TZ)
+            t1_opened_before_london = True
+            try:
+                t1_created_raw = str(t1_report.get("created_at_utc") or "").replace("Z", "+00:00")
+                if t1_created_raw:
+                    t1_created_dt = datetime.datetime.fromisoformat(t1_created_raw)
+                    if t1_created_dt.tzinfo is None:
+                        t1_created_dt = t1_created_dt.replace(tzinfo=datetime.timezone.utc)
+                    t1_opened_before_london = t1_created_dt.astimezone(NY_TZ) < london_start_dt
+            except Exception:
+                t1_opened_before_london = True
+
+            t2_session_tag = "NY_0835"
+            if is_london_t2:
+                t2_session_tag = "LONDON_PULLBACK"
+                london_ok = (t1_opened_before_london and favorable_move_atr <= 0.10) or anchor_ask_dropped_6c
+                if not london_ok:
+                    msg_lnd = (
+                        f"قسط اول باز است (TRANCHE_1_OPEN)؛ در پنجره لندن (02:30..04:30 ET) منتظر پولبک "
+                        f"favorable_move_atr ≤ 0.10 (فعلی: {favorable_move_atr:+.2f}) یا افت ۶¢ استرایک لنگر هستیم."
+                    )
+                    return {
+                        "action": "WAITING_LONDON_PULLBACK",
+                        "status": "TRANCHE_1_OPEN",
+                        "report_id": t1_id,
+                        "is_locked_final": False,
+                        "tranche_stage": "TRANCHE_1_OPEN",
+                        "target_date": target_date,
+                        "event_ticker": event_ticker,
+                        "anchor_price_p0": anchor_p0_val,
+                        "atr_14d": atr_14d,
+                        "favorable_move_atr": favorable_move_atr,
+                        "message": msg_lnd,
+                    }
+            elif is_ny_t2:
+                t2_session_tag = "NY_0835"
+                ny_ok = (favorable_move_atr <= 0.35) or (
+                    favorable_move_atr <= anti_chase_max and has_near_p0_ev_strike
+                )
+                if not ny_ok:
+                    msg_ny_wait = (
+                        f"قسط اول باز است (TRANCHE_1_OPEN)؛ در سشن نیویورک حرکت فعلی ({favorable_move_atr:+.2f} ATR) بالای ۰.۳۵ ATR است "
+                        "و استرایک معتبر نزدیک P₀ با EV/$ ≥ ۱۵٪ یافت نشد (در انتظار اصلاح قیمت)."
+                    )
+                    return {
+                        "action": "WAITING_NY_PULLBACK",
+                        "status": "TRANCHE_1_OPEN",
+                        "report_id": t1_id,
+                        "is_locked_final": False,
+                        "tranche_stage": "TRANCHE_1_OPEN",
+                        "target_date": target_date,
+                        "event_ticker": event_ticker,
+                        "anchor_price_p0": anchor_p0_val,
+                        "atr_14d": atr_14d,
+                        "favorable_move_atr": favorable_move_atr,
+                        "message": msg_ny_wait,
+                    }
+            else:
+                msg_hold_t2 = (
+                    f"قسط اول ۶۰٪ فعال است (TRANCHE_1_OPEN)؛ در کمین پنجره پولبک لندن (02:30..04:30 ET) "
+                    f"یا سشن صبح نیویورک (08:35..{cfg['entry_window_cutoff_et']} ET) برای شلیک قسط دوم ۴۰٪."
+                )
+                return {
+                    "action": "WAITING_FOR_TRANCHE_2_WINDOW",
+                    "status": "TRANCHE_1_OPEN",
+                    "report_id": t1_id,
+                    "is_locked_final": False,
+                    "tranche_stage": "TRANCHE_1_OPEN",
+                    "target_date": target_date,
+                    "event_ticker": event_ticker,
+                    "anchor_price_p0": anchor_p0_val,
+                    "atr_14d": atr_14d,
+                    "favorable_move_atr": favorable_move_atr,
+                    "message": msg_hold_t2,
+                }
+
+            # Hard combined budget cap: `t1_spent_usd + t2_total_cost_usd <= full_effective_budget_usd <= max_order_usd`
+            t1_spent_usd = _clean_num(t1_report.get("total_cost_usd"), 0.0, 2)
+            saved_cycle_eff = _clean_num(
+                t1_report.get("cycle_effective_budget_usd"),
+                full_effective_budget_usd,
+                2,
+            )
+            cycle_hard_cap = min(
+                full_effective_budget_usd,
+                saved_cycle_eff if saved_cycle_eff > 0 else full_effective_budget_usd,
+                eff_max_budget,
+                float(k_st["max_order_usd"]),
+            )
+            hard_rem_usd = round(max(0.0, cycle_hard_cap - t1_spent_usd), 2)
+            t2_budget_usd = round(min(round(cycle_hard_cap * w2_cfg, 2), hard_rem_usd), 2)
+            if t2_budget_usd < 0.20:
+                t1_report["tranche_stage"] = "CYCLE_COMPLETE"
+                self._upsert_report(reports, t1_report)
+                return {
+                    "action": "IDEMPOTENT_SKIP",
+                    "report_id": t1_id,
+                    "tranche_stage": "CYCLE_COMPLETE",
+                    "target_date": target_date,
+                    "event_ticker": event_ticker,
+                    "message": "بودجه باقیمانده قسط دوم کمتر از حداقل ۱ قرارداد است؛ چرخه بسته شد.",
+                }
+
+            t2_markets_pool = (
+                near_p0_markets
+                if (is_ny_t2 and favorable_move_atr > 0.35 and near_p0_markets)
+                else active_ask_markets
+            )
+            s4_t2_plan = KalshiTradingManager.select_adaptive_hybrid_strategy4(
+                markets=t2_markets_pool,
+                predicted_dir=predicted_dir,
+                bankroll_usd=bankroll_usd,
+                max_order_usd=float(k_st["max_order_usd"]),
+                remaining_daily_exposure_usd=rem_daily_usd,
+                max_budget_usd=eff_max_budget,
+                consensus_sizing=eff_cs,
+                smart_sizing_enabled=cs_enabled,
+                min_net_edge_cents=min_edge_c,
+                min_ev_per_dollar=min_ev_d,
+                auto_tp_enabled=bool(cfg["auto_tp_enabled"]),
+                max_spread_cents=12.0,
+                tranche_budget_override_usd=t2_budget_usd,
+            )
+            t2_plan_legs = [
+                lg
+                for lg in (s4_t2_plan.get("legs") or [])
+                if lg is not None and int(lg.get("contracts") or 0) >= 1
+            ]
+            if not s4_t2_plan.get("available") or not t2_plan_legs:
+                msg_t2_no_edge = (
+                    f"پنجره قسط دوم فعال است اما در بودجه ${t2_budget_usd:.2f} استرایک واجد شرایط [۱۴¢..۶۲¢] با EV/$ ≥ +{min_ev_d*100:.0f}% یافت نشد (تلاش مجدد در تیک بعد)."
+                )
+                return {
+                    "action": "WAITING_FOR_EDGE",
+                    "status": "WAITING_FOR_EDGE",
+                    "report_id": t1_id,
+                    "is_locked_final": False,
+                    "tranche_stage": "TRANCHE_1_OPEN",
+                    "target_date": target_date,
+                    "event_ticker": event_ticker,
+                    "anchor_price_p0": anchor_p0_val,
+                    "atr_14d": atr_14d,
+                    "favorable_move_atr": favorable_move_atr,
+                    "message": msg_t2_no_edge,
+                }
+
+            t2_payload: List[Dict[str, Any]] = [
+                {
+                    "bucket_index": lg.get("bucket_index"),
+                    "role": lg["role"],
+                    "ticker": lg["ticker"],
+                    "side": lg["side"],
+                    "count": int(lg["contracts"]),
+                    "price_cents": int(lg["price_cents"]),
+                    "bid_cents": lg.get("bid_cents"),
+                    "time_in_force": "good_till_canceled",
+                    "strike_type": lg.get("strike_type"),
+                    "floor_strike": lg.get("floor_strike"),
+                    "cap_strike": lg.get("cap_strike"),
+                    "fair_cents": lg.get("fair_cents"),
+                    "total_twins": lg.get("total_twins"),
+                    "win_twins": lg.get("win_twins"),
+                }
+                for lg in t2_plan_legs
+            ]
+            exec_t2 = self.kalshi_manager.execute_strategy4_basket(
+                mode=kalshi_mode,
+                legs=t2_payload,
+                confirm_live=(exec_mode == "LIVE"),
+                target_date=target_date,
+                predicted_dir=predicted_dir,
+                auto_tp_enabled=bool(cfg["auto_tp_enabled"]),
+                maker_first_enabled=bool(cfg.get("maker_first_enabled", True)),
+                maker_wait_sec=float(cfg.get("maker_wait_sec", 5.0)),
+                max_budget_usd=t2_budget_usd,
+                attempt_seed=f"{idem_key}:T2",
+                sleep_fn=time.sleep,
+                allow_additional_tranche=True,
+            )
+
+            mkt_by_tkr = {m["ticker"]: m for m in tradable_markets}
+            t2_journal_legs: List[Dict[str, Any]] = []
+            for plan_lg, pay_lg, ord_res in zip(t2_plan_legs, t2_payload, exec_t2["results"]):
+                tkr = str(plan_lg["ticker"])
+                side = str(plan_lg["side"]).upper()
+                live_m = mkt_by_tkr.get(tkr) or {}
+                cur_bid = live_m.get("yes_bid_cents") if side == "YES" else live_m.get("no_bid_cents")
+                if kalshi_mode == "dry_run":
+                    rec = ord_res["order"]
+                    oid = str(rec["order_id"])
+                    tp_oid = None
+                    filled_cnt = int(ord_res.get("filled_contracts") or pay_lg["count"])
+                    rem_cnt = 0
+                    exec_cnt = filled_cnt
+                    actual_p = int(rec["price_cents"])
+                    actual_fee = _clean_num(rec["fee_dollars"], 0.0, 2)
+                    actual_cost = _clean_num(rec["total_cost_usd"], 0.0, 2)
+                    l_stat = "RESTING" if rec.get("status") == "resting" else "OPEN"
+                    entry_mode_val = "DRY_RUN"
+                else:
+                    oid = str(ord_res.get("order_id") or "")
+                    tp_resp_obj = (ord_res.get("auto_tp_order") or {}).get("response") or {}
+                    tp_ord = tp_resp_obj.get("order") if isinstance(tp_resp_obj.get("order"), dict) else tp_resp_obj
+                    tp_oid = str(tp_ord.get("order_id") or "") or None
+                    filled_cnt = int(ord_res.get("filled_contracts") or ord_res.get("fill_count") or 0)
+                    rem_cnt = int(ord_res.get("remaining_count") or 0)
+                    exec_cnt = filled_cnt + rem_cnt
+                    if exec_cnt <= 0:
+                        continue
+                    actual_p = int(ord_res.get("avg_entry_price_cents") or pay_lg["price_cents"])
+                    actual_fee = _clean_num(ord_res.get("fee_dollars"), 0.0, 2)
+                    actual_cost = _clean_num(
+                        float(ord_res.get("total_cost_usd") or 0.0) + float(ord_res.get("resting_cost_usd") or 0.0),
+                        0.0,
+                        2,
+                    )
+                    l_stat = "OPEN" if filled_cnt > 0 else "RESTING"
+                    entry_mode_val = str(ord_res.get("entry_mode") or "TAKER")
+
+                tp_c_out = ord_res.get("auto_tp_cents")
+                tp_cnt_out = int(ord_res.get("auto_tp_contracts") or 0)
+                fr_cnt_out = int(ord_res.get("freeroll_contracts") or 0)
+                run_cnt_out = int(ord_res.get("runner_contracts") or 0)
+                unrl_init = (
+                    round(exec_cnt * (float(cur_bid) / 100.0) - actual_cost, 2)
+                    if cur_bid is not None
+                    else 0.0
+                )
+                t2_journal_legs.append(
+                    {
+                        "bucket_index": plan_lg.get("bucket_index"),
+                        "role": plan_lg["role"],
+                        "role_label": plan_lg["role_label"],
+                        "weight_pct": int(plan_lg.get("weight_pct") or 0),
+                        "entry_mode": entry_mode_val,
+                        "exit_strategy": ord_res.get("exit_strategy") or plan_lg.get("exit_strategy"),
+                        "order_id": oid,
+                        "maker_order_id": ord_res.get("maker_order_id"),
+                        "taker_order_id": ord_res.get("taker_order_id"),
+                        "auto_tp_order_id": tp_oid,
+                        "ticker": tkr,
+                        "strike_display": plan_lg["strike_display"],
+                        "strike_type": plan_lg.get("strike_type") or "greater",
+                        "floor_strike": plan_lg.get("floor_strike"),
+                        "cap_strike": plan_lg.get("cap_strike"),
+                        "side": side,
+                        "raw_contracts": int(plan_lg.get("raw_contracts") or exec_cnt),
+                        "contracts": exec_cnt,
+                        "filled_contracts": filled_cnt,
+                        "freeroll_contracts": fr_cnt_out,
+                        "runner_contracts": run_cnt_out,
+                        "auto_tp_contracts": tp_cnt_out if tp_c_out is not None else 0,
+                        "entry_price_cents": actual_p,
+                        "spread_cents": _clean_opt_num(plan_lg.get("spread_cents"), 2),
+                        "fair_cents": _clean_num(plan_lg.get("fair_cents"), 50.0, 2),
+                        "win_twins": int(plan_lg.get("win_twins") or 0),
+                        "total_twins": int(plan_lg.get("total_twins") or 0),
+                        "net_edge_cents": _clean_num(plan_lg.get("net_edge_cents"), 0.0, 2),
+                        "ev_per_dollar": _clean_num(plan_lg.get("ev_per_dollar"), 0.0, 4),
+                        "raw_quarter_kelly_pct": _clean_num(plan_lg.get("raw_quarter_kelly_pct"), 0.0, 2),
+                        "adjusted_quarter_kelly_pct": _clean_num(
+                            plan_lg.get("adjusted_quarter_kelly_pct") or plan_lg.get("quarter_kelly_pct"),
+                            0.0,
+                            2,
+                        ),
+                        "fee_dollars": actual_fee,
+                        "total_cost_usd": actual_cost,
+                        "max_payout_usd": round(float(exec_cnt), 2),
+                        "auto_tp_cents": tp_c_out,
+                        "current_bid_cents": _clean_opt_num(cur_bid, 2),
+                        "exit_price_cents": None,
+                        "exit_fee_usd": 0.0,
+                        "payout_usd": None,
+                        "unrealized_pnl_usd": unrl_init,
+                        "realized_pnl_usd": None,
+                        "leg_status": l_stat,
+                        "settlement_btc_price": None,
+                        "exited_at": None,
+                    }
+                )
+
+            if not t2_journal_legs:
+                return {
+                    "action": "WAITING_FOR_EDGE",
+                    "status": "WAITING_FOR_EDGE",
+                    "report_id": t1_id,
+                    "is_locked_final": False,
+                    "tranche_stage": "TRANCHE_1_OPEN",
+                    "target_date": target_date,
+                    "event_ticker": event_ticker,
+                    "message": "در حین اجرای قسط دوم، ۰ قرارداد پر شد؛ قفل قسط دوم نسوخت و مجدداً بررسی می‌شود.",
+                }
+
+            t2_pct_int = int(round(w2_cfg * 100))
+            t2_label = f"T2 ({t2_pct_int}%)"
+            t2_rep_id = f"rep-{target_date.replace('-', '')}-t2-{uuid.uuid4().hex[:6]}"
+            target_day_name_t2 = str((auto_res.get("target_row") or {}).get("day") or "")
+            t2_report: Dict[str, Any] = {
+                "report_id": t2_rep_id,
+                "idempotency_key": f"{idem_key}:T2",
+                "cycle_key": idem_key,
+                "parent_report_id": t1_id,
+                "tranche_number": 2,
+                "tranche_label": t2_label,
+                "tranche_stage": "CYCLE_COMPLETE",
+                "tranche_trigger": t2_session_tag,
+                "cycle_effective_budget_usd": cycle_hard_cap,
+                "anchor_price_p0": round(anchor_p0_val, 2),
+                "anchor_source": anchor_source_val,
+                "atr_14d": atr_14d,
+                "favorable_move_atr": favorable_move_atr,
+                "is_locked_final": True,
+                "created_at_utc": now_iso,
+                "created_at_et": now_et_str,
+                "updated_at_utc": now_iso,
+                "updated_at_et": now_et_str,
+                "closed_at_utc": None,
+                "closed_at_et": None,
+                "source": "AUTOPILOT",
+                "trigger_source": trigger_source,
+                "execution_mode": exec_mode,
+                "profile_id": prof["id"],
+                "timeframe": timeframe,
+                "target_date": target_date,
+                "target_day": target_day_name_t2,
+                "event_settlement_date": event_settlement_date,
+                "window_anchor_date": window_anchor_date,
+                "event_ticker": event_ticker,
+                "series_ticker": series_ticker,
+                "configured_chain_id": conf_chain_id,
+                "auto_top1_meta": top1_meta,
+                "chain_id": str(target_chain["id"]),
+                "chain_name": str(target_chain["name"]),
+                "is_ensemble": bool(auto_res.get("is_ensemble")),
+                "predicted_dir": predicted_dir,
+                "recommended_side": recommended_side,
+                "unique_twins_count": int(auto_res.get("final_count") or 0),
+                "up_twins": int(auto_res.get("up_count") or 0),
+                "down_twins": int(auto_res.get("down_count") or 0),
+                "confidence_pct": _clean_num(auto_res.get("win_rate_pct"), 0.0, 2),
+                "base_price": _clean_num(anchor_p0_val, 0.0, 2),
+                "base_price_source": str(
+                    board.get("base_price_source") or kalshi_targets.get("base_price_source") or "kalshi_implied_spot"
+                ),
+                "implied_spot_price": round(spot_now_val, 2),
+                "tp1": self._compact_target_level(kalshi_targets.get("tp1")),
+                "tp2": self._compact_target_level(kalshi_targets.get("tp2")),
+                "tp3": self._compact_target_level(kalshi_targets.get("tp3")),
+                "adverse_bound": self._compact_target_level(kalshi_targets.get("adverse_bound")),
+                "consensus_sizing": eff_cs,
+                "strategy_version": "STRATEGY4_ADAPTIVE_HYBRID_FREEROLL",
+                "strategy_layout_mode": s4_t2_plan.get("layout_mode"),
+                "strategy_split_label": s4_t2_plan.get("active_split_label") or s4_t2_plan.get("template_split_label"),
+                "waterfall_reallocated": bool(s4_t2_plan.get("waterfall_reallocated", False)),
+                "member_votes": member_votes,
+                "best_candidate_snapshot": best_cand_snap,
+                "legs": t2_journal_legs,
+                "total_contracts": 0,
+                "total_cost_usd": 0.0,
+                "total_fee_usd": 0.0,
+                "open_exposure_usd": 0.0,
+                "unrealized_pnl_usd": 0.0,
+                "realized_pnl_usd": None,
+                "net_pnl_usd": 0.0,
+                "roi_pct": 0.0,
+                "settlement_btc_price": None,
+                "status": "OPEN",
+                "status_label_fa": STATUS_LABELS_FA["OPEN"],
+                "decision_log": [],
+            }
+            self._recompute_report_aggregates(t2_report, dt_now)
+            t2_legs_desc = " + ".join(
+                f"{lg['contracts']}× {lg['side']} {lg['ticker']} @ {lg['entry_price_cents']}¢"
+                + (
+                    f" (Free-Roll:{lg['freeroll_contracts']}×@{lg['auto_tp_cents']}¢ + Runner:{lg['runner_contracts']}×)"
+                    if lg.get("role") == "anchor_atm" and lg.get("auto_tp_cents")
+                    else (f" (TP:{lg['auto_tp_cents']}¢)" if lg.get("auto_tp_cents") else "")
+                )
+                for lg in t2_journal_legs
+            )
+            t2_msg = (
+                f"شلیک قسط دوم {t2_label} ({t2_session_tag} · {exec_mode} · لینک به {t1_id}) انجام شد: "
+                f"{t2_legs_desc} · جابه‌جایی {favorable_move_atr:+.2f} ATR · "
+                f"هزینه قسط دوم: ${t2_report['total_cost_usd']:.2f} "
+                f"(جمع کل چرخه ۱+۲: ${round(t1_spent_usd + t2_report['total_cost_usd'], 2):.2f} ≤ ${cycle_hard_cap:.2f})."
+            )
+            t2_report["exit_reason_fa"] = f"پوزیشن فعال {t2_label} استراتژی ۴ — Free-Roll مستقل بدون تداخل با قسط اول"
+            t2_report["decision_log"].append(f"[{now_et_str}] {t2_msg}")
+
+            t1_report["tranche_stage"] = "CYCLE_COMPLETE"
+            t1_report["linked_tranche2_report_id"] = t2_rep_id
+            t1_report["t2_waiting_status"] = "EXECUTED"
+            t1_report["updated_at_utc"] = now_iso
+            t1_report["updated_at_et"] = now_et_str
+            t1_report.setdefault("decision_log", []).append(
+                f"[{now_et_str}] قسط دوم {t2_label} ثبت شد ({t2_rep_id}) ➔ چرخه روزانه کامل شد (CYCLE_COMPLETE)."
+            )
+            self._upsert_report(reports, t1_report)
+            self._upsert_report(reports, t2_report)
+            self._push_event(
+                "SUCCESS",
+                t2_msg,
+                now_utc=dt_now,
+                timeframe=timeframe,
+                target_date=target_date,
+                event_ticker=event_ticker,
+            )
+            return {
+                "action": "ORDER_PLACED",
+                "report_id": t2_rep_id,
+                "parent_report_id": t1_id,
+                "tranche_number": 2,
+                "tranche_label": t2_label,
+                "tranche_stage": "CYCLE_COMPLETE",
+                "tranche_trigger": t2_session_tag,
+                "target_date": target_date,
+                "target_day": target_day_name_t2,
+                "event_ticker": event_ticker,
+                "legs_count": len(t2_journal_legs),
+                "strategy_split_label": t2_report["strategy_split_label"],
+                "waterfall_reallocated": t2_report["waterfall_reallocated"],
+                "total_cost_usd": t2_report["total_cost_usd"],
+                "combined_cycle_cost_usd": round(t1_spent_usd + t2_report["total_cost_usd"], 2),
+                "anchor_price_p0": anchor_p0_val,
+                "atr_14d": atr_14d,
+                "favorable_move_atr": favorable_move_atr,
+                "message": t2_msg,
+            }
+
+        # =====================================================================
+        # BRANCH A: `NO_POSITION` (TRANCHE 1 `60%` OR `T1_FULL` `100%`)
+        # =====================================================================
+        waiting_existing = cycle_state_info.get("waiting_report")
         report_id = (
             str(waiting_existing["report_id"])
             if waiting_existing
             else f"rep-{target_date.replace('-', '')}-{uuid.uuid4().hex[:8]}"
         )
         prior_logs: List[str] = list(waiting_existing.get("decision_log") or []) if waiting_existing else []
-
         target_day_name = str((auto_res.get("target_row") or {}).get("day") or "")
 
         base_report: Dict[str, Any] = {
             "report_id": report_id,
             "idempotency_key": idem_key,
+            "cycle_key": idem_key,
+            "tranche_number": 1,
+            "tranche_label": "T1_FULL (100%)",
+            "tranche_stage": "CYCLE_COMPLETE",
+            "cycle_effective_budget_usd": full_effective_budget_usd,
+            "anchor_price_p0": round(anchor_p0_val, 2) if timeframe == "daily" else None,
+            "anchor_source": anchor_source_val if timeframe == "daily" else None,
+            "atr_14d": atr_14d if timeframe == "daily" else None,
+            "favorable_move_atr": favorable_move_atr if timeframe == "daily" else None,
             "is_locked_final": True,
             "created_at_utc": waiting_existing["created_at_utc"] if waiting_existing else now_iso,
             "created_at_et": waiting_existing["created_at_et"] if waiting_existing else now_et_str,
@@ -1916,7 +3216,7 @@ class AutoPilotScheduler:
             "adverse_bound": self._compact_target_level(kalshi_targets.get("adverse_bound")),
             "consensus_sizing": eff_cs,
             "member_votes": member_votes,
-            "best_candidate_snapshot": None,
+            "best_candidate_snapshot": best_cand_snap,
             "legs": [],
             "total_contracts": 0,
             "total_cost_usd": 0.0,
@@ -1943,6 +3243,7 @@ class AutoPilotScheduler:
             base_report["status_label_fa"] = STATUS_LABELS_FA["SKIPPED_LOW_CONSENSUS"]
             base_report["exit_reason_fa"] = reason
             base_report["is_locked_final"] = True
+            base_report["tranche_stage"] = "CYCLE_COMPLETE"
             base_report["closed_at_utc"] = now_iso
             base_report["closed_at_et"] = now_et_str
             base_report["decision_log"].append(f"[{now_et_str}] {reason}")
@@ -1963,6 +3264,89 @@ class AutoPilotScheduler:
                 "message": reason,
             }
 
+        # ---- Gate 1B (Part 3.4): Anti-Chase ATR Guard (`favorable_move_atr > 0.60` + `<= 0.45` hysteresis) ----
+        if two_tranche_active:
+            was_ac_triggered = bool(waiting_existing and waiting_existing.get("anti_chase_triggered"))
+            is_ac_blocked = (favorable_move_atr > anti_chase_max) or (
+                was_ac_triggered and favorable_move_atr > anti_chase_recovery
+            )
+            if is_ac_blocked:
+                base_report["anti_chase_triggered"] = True
+                if not ignore_time_window and past_target_cutoff:
+                    reason_ac_skip = (
+                        f"قفل ضدتعقیب ATR: قیمت بیت‌کوین ({spot_now_val:,.2f} در برابر P₀={anchor_p0_val:,.2f} · "
+                        f"favorable_move_atr={favorable_move_atr:+.2f} > {anti_chase_recovery:.2f} ATR) تا کات‌آف ۱۵:۴۵ ET "
+                        "اصلاح نکرد؛ برای جلوگیری از خرید در انتهای حرکت، روز بسته شد (SKIPPED_ANTI_CHASE)."
+                    )
+                    base_report["status"] = "SKIPPED_ANTI_CHASE"
+                    base_report["status_label_fa"] = STATUS_LABELS_FA["SKIPPED_ANTI_CHASE"]
+                    base_report["exit_reason_fa"] = reason_ac_skip
+                    base_report["is_locked_final"] = True
+                    base_report["tranche_stage"] = "CYCLE_COMPLETE"
+                    base_report["closed_at_utc"] = now_iso
+                    base_report["closed_at_et"] = now_et_str
+                    base_report["decision_log"].append(f"[{now_et_str}] {reason_ac_skip}")
+                    self._upsert_report(reports, base_report)
+                    self._push_event(
+                        "WARN",
+                        f"{event_ticker} ({target_date}): {reason_ac_skip}",
+                        now_utc=dt_now,
+                        timeframe=timeframe,
+                        target_date=target_date,
+                        event_ticker=event_ticker,
+                    )
+                    return {
+                        "action": "SKIPPED_ANTI_CHASE",
+                        "status": "SKIPPED_ANTI_CHASE",
+                        "report_id": report_id,
+                        "is_locked_final": True,
+                        "tranche_stage": "CYCLE_COMPLETE",
+                        "target_date": target_date,
+                        "event_ticker": event_ticker,
+                        "anchor_price_p0": anchor_p0_val,
+                        "atr_14d": atr_14d,
+                        "favorable_move_atr": favorable_move_atr,
+                        "message": reason_ac_skip,
+                    }
+
+                reason_ac_wait = (
+                    f"قفل ضدتعقیب ATR فعال است: حرکت جهت‌دار قیمت ({favorable_move_atr:+.2f} ATR · "
+                    f"Spot=${spot_now_val:,.2f} vs P₀=${anchor_p0_val:,.2f} · ATR=${atr_14d:,.0f}) از سقف مجاز "
+                    f"({anti_chase_max:.2f} ATR) عبور کرده؛ ورود تا پولبک به ≤ {anti_chase_recovery:.2f} ATR مسدود شد."
+                )
+                base_report["status"] = "WAITING_PULLBACK_ANTI_CHASE"
+                base_report["status_label_fa"] = STATUS_LABELS_FA["WAITING_PULLBACK_ANTI_CHASE"]
+                base_report["exit_reason_fa"] = reason_ac_wait
+                base_report["is_locked_final"] = False
+                base_report["tranche_stage"] = "WAITING_T1"
+                if not was_ac_triggered:
+                    base_report["decision_log"].append(f"[{now_et_str}] {reason_ac_wait}")
+                self._upsert_report(reports, base_report)
+                self._push_event(
+                    "WARN",
+                    f"{event_ticker} ({target_date}): {reason_ac_wait}",
+                    now_utc=dt_now,
+                    timeframe=timeframe,
+                    target_date=target_date,
+                    event_ticker=event_ticker,
+                )
+                return {
+                    "action": "WAITING_PULLBACK_ANTI_CHASE",
+                    "status": "WAITING_PULLBACK_ANTI_CHASE",
+                    "report_id": report_id,
+                    "is_locked_final": False,
+                    "tranche_stage": "WAITING_T1",
+                    "target_date": target_date,
+                    "event_ticker": event_ticker,
+                    "anchor_price_p0": anchor_p0_val,
+                    "atr_14d": atr_14d,
+                    "favorable_move_atr": favorable_move_atr,
+                    "message": reason_ac_wait,
+                }
+
+        # Anti-Chase cleared (or never triggered)
+        base_report["anti_chase_triggered"] = False
+
         # If normal scheduler tick arrived AFTER target_date's cutoff and no entry was made earlier, do not open new trades late
         if not ignore_time_window and not in_target_window and past_target_cutoff:
             return {
@@ -1975,51 +3359,58 @@ class AutoPilotScheduler:
                 ),
             }
 
-        # ---- Gate 2: Strategy 4 Hard Ask Clamp [14¢..62¢] + Spread <= 12¢ + EV_per_dollar >= 0.15 + Waterfall ----
-        min_edge_c = float(cfg["min_net_edge_cents"])
-        min_ev_d = float(cfg.get("min_ev_per_dollar", STRATEGY4_DEFAULT_MIN_EV_PER_DOLLAR))
-        k_st = self.kalshi_manager.get_public_status()
-        eff_max_budget = min(float(cfg["max_budget_usd"]), float(k_st["max_order_usd"]))
-        sizing_ctx = board.get("sizing_context") or {}
-        bankroll_usd = float(sizing_ctx.get("bankroll_usd") or k_st["paper_available_usd"] or 1000.0)
-        rem_daily_usd = float(sizing_ctx.get("remaining_daily_exposure_usd") or k_st["max_daily_exposure_usd"] or 200.0)
+        # ---- Step 2 (Parts 2 & 3): Determine Tranche 1 Sizing (`60%` vs `100%` Gift Boost / `<$18` / NY Full) & Spread Cap ----
+        t_minus_1_2030_dt = datetime.datetime.combine(
+            d_target_obj - datetime.timedelta(days=1),
+            datetime.time(20, 30, 0),
+            tzinfo=NY_TZ,
+        )
+        in_ny_final_session = ignore_time_window or (
+            is_target_day_et and (8 * 60 + 35 <= now_et_mins <= cutoff_mins)
+        )
+        eff_max_spread = 12.0
+        tranche_trigger_tag = "SINGLE_FULL"
+        candidate_markets_t1 = active_ask_markets
 
-        best_cand_snap: Optional[Dict[str, Any]] = None
-        clamp_t_cands = [
-            m
-            for m in active_ask_markets
-            if is_directional_threshold_market(m)
-            and m.get(ask_key) is not None
-            and float(STRATEGY4_MIN_ASK_CENTS) - 1e-9 <= float(m[ask_key]) <= float(STRATEGY4_MAX_ASK_CENTS) + 1e-9
-        ]
-        snap_pool = clamp_t_cands if clamp_t_cands else [
-            m for m in active_ask_markets if m.get("signal_metrics", {}).get("net_edge_cents") is not None
-        ]
-        if snap_pool:
-            best_m = max(
-                snap_pool,
-                key=lambda m: (
-                    float(m.get("signal_ev_per_dollar") if m.get("signal_ev_per_dollar") is not None else -1.0),
-                    float((m.get("signal_metrics") or {}).get("net_edge_cents") or -100.0),
-                ),
-            )
-            sm = best_m.get("signal_metrics") or {}
-            best_cand_snap = {
-                "ticker": best_m["ticker"],
-                "strike_display": best_m["strike_display"],
-                "side": recommended_side,
-                "ask_cents": sm.get("price_cents"),
-                "fair_cents": best_m["fair_no_cents"] if recommended_side == "NO" else best_m["fair_yes_cents"],
-                "net_edge_cents": _clean_num(sm.get("net_edge_cents"), 0.0, 2),
-                "ev_per_dollar": _clean_num(best_m.get("signal_ev_per_dollar"), 0.0, 4),
-                "spread_cents": _clean_opt_num(best_m.get("signal_spread_cents"), 2),
-                "win_twins": best_m["no_win_count"] if recommended_side == "NO" else best_m["yes_win_count"],
-                "total_twins": best_m["total_twins"],
-            }
-        base_report["best_candidate_snapshot"] = best_cand_snap
+        if not two_tranche_active:
+            tranche_budget_usd = full_effective_budget_usd
+            next_tranche_stage = "T1_FULL"
+            tranche_label = "T1_FULL (100%)"
+        elif full_effective_budget_usd < SMALL_BUDGET_FULL_TRANCHE_USD:
+            tranche_budget_usd = full_effective_budget_usd
+            next_tranche_stage = "T1_FULL"
+            tranche_label = "T1_FULL (100% · بودجه <$18)"
+            tranche_trigger_tag = "SMALL_BUDGET_100"
+        elif favorable_move_atr <= -gift_boost_thresh:
+            tranche_budget_usd = full_effective_budget_usd
+            next_tranche_stage = "T1_FULL"
+            tranche_label = "T1_FULL (100% · Gift Boost)"
+            tranche_trigger_tag = "COUNTER_TREND_GIFT_BOOST"
+        elif in_ny_final_session and (
+            favorable_move_atr <= 0.35 or (favorable_move_atr <= anti_chase_max and has_near_p0_ev_strike)
+        ):
+            tranche_budget_usd = full_effective_budget_usd
+            next_tranche_stage = "T1_FULL"
+            tranche_label = "T1_FULL (100%)"
+            tranche_trigger_tag = "NY_SESSION_FULL"
+            if favorable_move_atr > 0.35 and near_p0_markets:
+                candidate_markets_t1 = near_p0_markets
+        else:
+            # Overnight Anchor Window (`19:30 ET T-1` onward): `<= 8¢` spread before `20:30 ET T-1`, `<= 12¢` after `20:30 ET`
+            if not ignore_time_window and now_et_dt < t_minus_1_2030_dt:
+                eff_max_spread = 8.0
+            t1_pct_int = int(round(w1_cfg * 100))
+            tranche_budget_usd = round(full_effective_budget_usd * w1_cfg, 2)
+            next_tranche_stage = "TRANCHE_1_OPEN"
+            tranche_label = f"T1 ({t1_pct_int}%)"
+            tranche_trigger_tag = "OVERNIGHT_ANCHOR_T1"
 
+        base_report["tranche_label"] = tranche_label
+        base_report["tranche_trigger"] = tranche_trigger_tag
+
+        # ---- Gate 2: Strategy 4 Hard Ask Clamp [14¢..62¢] + Spread <= 8¢/12¢ + EV_per_dollar >= 0.15 + Waterfall ----
         s4_plan = KalshiTradingManager.select_adaptive_hybrid_strategy4(
-            markets=active_ask_markets,
+            markets=candidate_markets_t1,
             predicted_dir=predicted_dir,
             bankroll_usd=bankroll_usd,
             max_order_usd=float(k_st["max_order_usd"]),
@@ -2030,6 +3421,8 @@ class AutoPilotScheduler:
             min_net_edge_cents=min_edge_c,
             min_ev_per_dollar=min_ev_d,
             auto_tp_enabled=bool(cfg["auto_tp_enabled"]),
+            max_spread_cents=eff_max_spread,
+            tranche_budget_override_usd=tranche_budget_usd,
         )
 
         selected_plan_legs = [
@@ -2045,17 +3438,18 @@ class AutoPilotScheduler:
 
         if not s4_plan.get("available") or not selected_plan_legs:
             best_edge_txt = (
-                f"{best_cand_snap['net_edge_cents']:+.2f}¢ (EV/$={best_cand_snap.get('ev_per_dollar', 0.0) * 100:+.1f}%) روی {best_cand_snap['ticker']}"
+                f"{best_cand_snap['net_edge_cents']:+.2f}¢ (EV/$={best_cand_snap.get('ev_per_dollar', 0.0) * 100:+.1f}% · اسپرد={best_cand_snap.get('spread_cents')}¢) روی {best_cand_snap['ticker']}"
                 if best_cand_snap
-                else "بدون استرایک T واجد شرایط در [۱۴¢..۶۲¢]"
+                else f"بدون استرایک T واجد شرایط در [۱۴¢..۶۲¢] با اسپرد ≤ {eff_max_spread:g}¢"
             )
             # Strictly date-aware: only lock `SKIPPED_NO_EDGE` if `now_et_dt > target_window_cutoff_dt`!
             if past_target_cutoff:
                 status_no_edge = "SKIPPED_NO_EDGE"
                 locked_flag = True
+                base_report["tranche_stage"] = "CYCLE_COMPLETE"
                 reason = (
                     f"عبور از کات‌آف پنجره ورود روز هدف ({window_anchor_date} {cfg['entry_window_cutoff_et']} ET) "
-                    f"بدون یافتن استرایک T در بازه [۱۴¢..۶۲¢] با Net Edge ≥ {min_edge_c:.1f}¢ و EV/$ ≥ +{min_ev_d * 100:.0f}% "
+                    f"بدون یافتن استرایک T در بازه [۱۴¢..۶۲¢] با اسپرد ≤ {eff_max_spread:g}¢، Net Edge ≥ {min_edge_c:.1f}¢ و EV/$ ≥ +{min_ev_d * 100:.0f}% "
                     f"(بهترین کاندیدا: {best_edge_txt})."
                 )
                 base_report["closed_at_utc"] = now_iso
@@ -2063,9 +3457,10 @@ class AutoPilotScheduler:
             else:
                 status_no_edge = "WAITING_FOR_EDGE"
                 locked_flag = False
+                base_report["tranche_stage"] = "WAITING_T1"
                 reason = (
                     f"در حال رصد تابلوی زنده تا کات‌آف روز هدف ({window_anchor_date} {cfg['entry_window_cutoff_et']} ET) "
-                    f"برای شکار استرایک در [۱۴¢..۶۲¢] با Net Edge ≥ {min_edge_c:.1f}¢ و EV/$ ≥ +{min_ev_d * 100:.0f}% "
+                    f"برای شکار استرایک در [۱۴¢..۶۲¢] با اسپرد ≤ {eff_max_spread:g}¢، Net Edge ≥ {min_edge_c:.1f}¢ و EV/$ ≥ +{min_ev_d * 100:.0f}% "
                     f"(بهترین کاندیدا: {best_edge_txt})."
                 )
 
@@ -2087,8 +3482,12 @@ class AutoPilotScheduler:
                 "action": status_no_edge,
                 "report_id": report_id,
                 "is_locked_final": locked_flag,
+                "max_spread_cents": eff_max_spread,
                 "target_date": target_date,
                 "event_ticker": event_ticker,
+                "anchor_price_p0": anchor_p0_val if timeframe == "daily" else None,
+                "atr_14d": atr_14d if timeframe == "daily" else None,
+                "favorable_move_atr": favorable_move_atr if timeframe == "daily" else None,
                 "message": reason,
             }
 
@@ -2141,9 +3540,10 @@ class AutoPilotScheduler:
             auto_tp_enabled=bool(cfg["auto_tp_enabled"]),
             maker_first_enabled=bool(cfg.get("maker_first_enabled", True)),
             maker_wait_sec=float(cfg.get("maker_wait_sec", 5.0)),
-            max_budget_usd=float(s4_plan.get("effective_budget_usd") or eff_max_budget),
+            max_budget_usd=float(s4_plan.get("effective_budget_usd") or tranche_budget_usd),
             attempt_seed=idem_key,
             sleep_fn=time.sleep,
+            allow_additional_tranche=False,
         )
 
         mkt_by_tkr = {m["ticker"]: m for m in tradable_markets}
@@ -2259,6 +3659,7 @@ class AutoPilotScheduler:
             base_report["status_label_fa"] = STATUS_LABELS_FA["WAITING_FOR_EDGE"]
             base_report["exit_reason_fa"] = reason_retry
             base_report["is_locked_final"] = False
+            base_report["tranche_stage"] = "WAITING_T1"
             base_report["decision_log"].append(f"[{now_et_str}] {reason_retry}")
             self._upsert_report(reports, base_report)
             return {
@@ -2274,6 +3675,7 @@ class AutoPilotScheduler:
         base_report["status"] = "OPEN"
         base_report["status_label_fa"] = STATUS_LABELS_FA["OPEN"]
         base_report["is_locked_final"] = True
+        base_report["tranche_stage"] = next_tranche_stage
         base_report["realized_pnl_usd"] = None
         self._recompute_report_aggregates(base_report, dt_now)
         legs_desc = " + ".join(
@@ -2286,13 +3688,22 @@ class AutoPilotScheduler:
             for lg in journal_legs
         )
         wf_tag = " · بازتوزیع آبشاری" if base_report["waterfall_reallocated"] else ""
-        entry_msg = (
-            f"ورود خودکار استراتژی ۴ بیت‌کوین ({exec_mode}) انجام شد: {legs_desc} · "
-            f"ضریب توافق {eff_cs.get('effective_multiplier', 1.0):.2f}x "
-            f"(چینش {base_report['strategy_split_label']}{wf_tag}) · "
-            f"هزینه کل: ${base_report['total_cost_usd']:.2f}."
+        atr_tag = (
+            f" · P₀=${anchor_p0_val:,.2f} ({favorable_move_atr:+.2f} ATR)"
+            if timeframe == "daily"
+            else ""
         )
-        base_report["exit_reason_fa"] = "پوزیشن فعال استراتژی ۴ — در انتظار خروج Free-Roll یا تسویه ساعت ۱۷:۰۰ نیویورک"
+        entry_msg = (
+            f"ورود خودکار استراتژی ۴ بیت‌کوین ({tranche_label} · {exec_mode}) انجام شد: {legs_desc} · "
+            f"ضریب توافق {eff_cs.get('effective_multiplier', 1.0):.2f}x "
+            f"(چینش {base_report['strategy_split_label']}{wf_tag}){atr_tag} · "
+            f"هزینه: ${base_report['total_cost_usd']:.2f}."
+        )
+        base_report["exit_reason_fa"] = (
+            f"پوزیشن فعال {tranche_label} استراتژی ۴ — در انتظار شکار قسط دوم ۴۰٪ (لندن/نیویورک) و خروج Free-Roll"
+            if next_tranche_stage == "TRANCHE_1_OPEN"
+            else f"پوزیشن فعال {tranche_label} استراتژی ۴ — در انتظار خروج Free-Roll یا تسویه ساعت ۱۷:۰۰ نیویورک"
+        )
         base_report["decision_log"].append(f"[{now_et_str}] {entry_msg}")
 
         self._upsert_report(reports, base_report)
@@ -2307,6 +3718,10 @@ class AutoPilotScheduler:
         return {
             "action": "ORDER_PLACED",
             "report_id": report_id,
+            "tranche_number": 1,
+            "tranche_label": tranche_label,
+            "tranche_stage": next_tranche_stage,
+            "tranche_trigger": tranche_trigger_tag,
             "target_date": target_date,
             "target_day": target_day_name,
             "event_ticker": event_ticker,
@@ -2314,6 +3729,10 @@ class AutoPilotScheduler:
             "strategy_split_label": base_report["strategy_split_label"],
             "waterfall_reallocated": base_report["waterfall_reallocated"],
             "total_cost_usd": base_report["total_cost_usd"],
+            "cycle_effective_budget_usd": full_effective_budget_usd,
+            "anchor_price_p0": anchor_p0_val if timeframe == "daily" else None,
+            "atr_14d": atr_14d if timeframe == "daily" else None,
+            "favorable_move_atr": favorable_move_atr if timeframe == "daily" else None,
             "message": entry_msg,
         }
 
@@ -2599,6 +4018,201 @@ class AutoPilotScheduler:
             return manual_report
 
     # ---- Status, KPI Summary, Querying & 3-Sheet Excel (.xlsx) Export ----
+    def _build_anchor_telemetry_snapshot(
+        self,
+        cfg: Dict[str, Any],
+        reports: List[Dict[str, Any]],
+        today_et: str,
+        now_et_dt: datetime.datetime,
+    ) -> Dict[str, Any]:
+        w1_pct = int(round(float(cfg.get("tranche1_weight", 0.60)) * 100))
+        w2_pct = max(0, 100 - w1_pct)
+        anti_max = float(cfg.get("anti_chase_max_atr", 0.60))
+        gift_atr = float(cfg.get("gift_boost_atr", 0.25))
+        two_tr = bool(cfg.get("anchor_two_tranche_enabled", True))
+
+        atr_val = ATR_14D_DEFAULT_USD
+        atr_samples = 0
+        try:
+            prof, pq_path = self._resolve_active_profile_and_parquet()
+            atr_info = self.compute_atr_14d(prof["id"], pq_path)
+            atr_val = float(atr_info["atr_14d"])
+            atr_samples = int(atr_info.get("samples_used") or 0)
+        except Exception:
+            atr_val = ATR_14D_DEFAULT_USD
+
+        # Active target date: after 17:00 ET, the active daily cycle is tomorrow (`T+1`); otherwise today (`T`)
+        default_active_target = (
+            (now_et_dt.date() + datetime.timedelta(days=1)).isoformat()
+            if (now_et_dt.hour > 17 or (now_et_dt.hour == 17 and now_et_dt.minute >= 5))
+            else today_et
+        )
+
+        last_tel = dict(self._last_anchor_telemetry) if isinstance(self._last_anchor_telemetry, dict) else {}
+        anchors_map = self._load_daily_anchors()
+
+        active_target = str(last_tel.get("target_date") or "")
+        if not active_target:
+            if default_active_target in anchors_map:
+                active_target = default_active_target
+            elif today_et in anchors_map:
+                active_target = today_et
+            elif anchors_map:
+                active_target = sorted(anchors_map.keys())[-1]
+            else:
+                active_target = default_active_target
+
+        saved_anchor = anchors_map.get(active_target) if isinstance(anchors_map.get(active_target), dict) else {}
+        daily_cycle_reps = [
+            r
+            for r in reports
+            if r.get("source") == "AUTOPILOT"
+            and r.get("timeframe") == "daily"
+            and str(r.get("target_date") or "") == active_target
+            and str(r.get("execution_mode") or "").upper() == str(cfg.get("execution_mode") or "DRY_RUN").upper()
+        ]
+        latest_rep = daily_cycle_reps[0] if daily_cycle_reps else None
+
+        anchor_p0 = _clean_opt_num(
+            saved_anchor.get("anchor_price_p0")
+            or (last_tel.get("anchor_price_p0") if last_tel.get("target_date") == active_target else None)
+            or (latest_rep.get("anchor_price_p0") if latest_rep else None)
+            or (latest_rep.get("base_price") if latest_rep else None),
+            2,
+        )
+        anchor_src = (
+            saved_anchor.get("anchor_source")
+            or (last_tel.get("anchor_source") if last_tel.get("target_date") == active_target else None)
+            or (latest_rep.get("anchor_source") if latest_rep else None)
+        )
+        spot_now = _clean_opt_num(
+            (last_tel.get("spot_now") if last_tel.get("target_date") == active_target else None)
+            or (latest_rep.get("implied_spot_price") if latest_rep else None)
+            or anchor_p0,
+            2,
+        )
+        pred_dir = (
+            (last_tel.get("predicted_dir") if last_tel.get("target_date") == active_target else None)
+            or (latest_rep.get("predicted_dir") if latest_rep else None)
+        )
+        ev_ticker = (
+            saved_anchor.get("event_ticker")
+            or (last_tel.get("event_ticker") if last_tel.get("target_date") == active_target else None)
+            or (latest_rep.get("event_ticker") if latest_rep else None)
+            or build_1700_et_event_ticker("KXBTCD", active_target)
+        )
+
+        fav_atr: Optional[float] = None
+        if anchor_p0 is not None and spot_now is not None and pred_dir in ("UP", "DOWN"):
+            fav_atr = compute_favorable_move_atr(str(pred_dir), float(spot_now), float(anchor_p0), atr_val)
+        elif last_tel.get("target_date") == active_target and last_tel.get("favorable_move_atr") is not None:
+            fav_atr = _clean_opt_num(last_tel.get("favorable_move_atr"), 4)
+        elif latest_rep and latest_rep.get("favorable_move_atr") is not None:
+            fav_atr = _clean_opt_num(latest_rep.get("favorable_move_atr"), 4)
+
+        exec_reps = [r for r in daily_cycle_reps if r.get("status") in EXECUTED_POSITION_STATUSES]
+        t1_rep = next((r for r in exec_reps if int(r.get("tranche_number") or 1) == 1), None)
+        t2_rep = next((r for r in exec_reps if int(r.get("tranche_number") or 0) == 2), None)
+        wait_ac_rep = next((r for r in daily_cycle_reps if r.get("status") == "WAITING_PULLBACK_ANTI_CHASE"), None)
+        skip_ac_rep = next((r for r in daily_cycle_reps if r.get("status") == "SKIPPED_ANTI_CHASE"), None)
+
+        anti_chase_active = bool(
+            wait_ac_rep is not None
+            or (t1_rep is not None and t1_rep.get("t2_anti_chase_triggered") and str(t1_rep.get("tranche_stage") or "") == "TRANCHE_1_OPEN")
+            or (fav_atr is not None and fav_atr > anti_max)
+        )
+        gift_boost_active = bool(fav_atr is not None and fav_atr <= -gift_atr)
+
+        if t1_rep is not None and t2_rep is not None:
+            cycle_stage = "CYCLE_COMPLETE"
+            cycle_stage_fa = f"تکمیل هر دو قسط ({w1_pct}% + {w2_pct}%) ✓"
+            t1_status = str(t1_rep.get("status") or "OPEN")
+            t1_fa = f"{t1_rep.get('tranche_label') or f'T1 ({w1_pct}%)'} · ${float(t1_rep.get('total_cost_usd') or 0):.2f}"
+            t2_status = str(t2_rep.get("status") or "OPEN")
+            t2_fa = f"{t2_rep.get('tranche_label') or f'T2 ({w2_pct}%)'} · ${float(t2_rep.get('total_cost_usd') or 0):.2f}"
+        elif t1_rep is not None:
+            raw_ts = str(t1_rep.get("tranche_stage") or "").upper()
+            t1_status = str(t1_rep.get("status") or "OPEN")
+            t1_fa = f"{t1_rep.get('tranche_label') or 'T1 (100%)'} · ${float(t1_rep.get('total_cost_usd') or 0):.2f}"
+            if raw_ts == "TRANCHE_1_OPEN" and two_tr:
+                cycle_stage = "TRANCHE_1_OPEN"
+                cycle_stage_fa = f"قسط ۱ ({w1_pct}%) فعال · در کمین قسط ۲ ({w2_pct}%)"
+                t2_status = "BLOCKED_ANTI_CHASE" if anti_chase_active else "ARMED_LONDON_NY"
+                t2_fa = (
+                    "مسدود موقت Anti-Chase (انتظار ≤ ۰.۴۵ ATR)"
+                    if anti_chase_active
+                    else f"آماده شکار {w2_pct}% (لندن ۰۲:۳۰ یا نیویورک ۰۸:۳۵)"
+                )
+            elif raw_ts == "T2_SKIPPED_ANTI_CHASE":
+                cycle_stage = "T2_SKIPPED_ANTI_CHASE"
+                cycle_stage_fa = "قسط ۱ فعال · قسط ۲ ردشده توسط Anti-Chase"
+                t2_status = "SKIPPED_ANTI_CHASE"
+                t2_fa = "ردشده تا ۱۵:۴۵ ET (فرار بالای ATR)"
+            else:
+                cycle_stage = "CYCLE_COMPLETE"
+                cycle_stage_fa = "تکمیل چرخه روزانه (T1_FULL / ۱۰۰٪) ✓"
+                t2_status = "NOT_NEEDED_100"
+                t2_fa = "ادغام در ۱۰۰٪ قسط اول (چرخه بسته)"
+        elif skip_ac_rep is not None:
+            cycle_stage = "SKIPPED_ANTI_CHASE"
+            cycle_stage_fa = "ردشده توسط Anti-Chase تا ۱۵:۴۵ ET"
+            t1_status = "SKIPPED_ANTI_CHASE"
+            t1_fa = "ردشده (فرار بالای ۰.۶۰ ATR)"
+            t2_status = "SKIPPED_ANTI_CHASE"
+            t2_fa = "ردشده (فرار بالای ۰.۶۰ ATR)"
+        elif anti_chase_active:
+            cycle_stage = "WAITING_PULLBACK_ANTI_CHASE"
+            cycle_stage_fa = "قفل Anti-Chase فعال (انتظار پولبک ≤ ۰.۴۵ ATR)"
+            t1_status = "BLOCKED_ANTI_CHASE"
+            t1_fa = f"منتظر اصلاح قیمت به ≤ ۰.۴۵ ATR ({w1_pct}%)"
+            t2_status = "WAITING_T1"
+            t2_fa = f"پس از قسط اول ({w2_pct}%)"
+        else:
+            cycle_stage = "NO_POSITION"
+            cycle_stage_fa = (
+                f"آماده شکار ۲قسطی ({w1_pct}% از ۱۹:۳۰ + {w2_pct}% لندن/نیویورک)"
+                if two_tr
+                else "آماده ورود تک‌قسطی ۱۰۰٪"
+            )
+            t1_status = "ARMED"
+            t1_fa = (
+                f"Gift Boost ۱۰۰٪ (≤ -{gift_atr:.2f} ATR)"
+                if gift_boost_active
+                else f"آماده قسط ۱ ({w1_pct}% از ۱۹:۳۰ ET)"
+            )
+            t2_status = "WAITING_T1"
+            t2_fa = f"کمین لندن ۰۲:۳۰ / نیویورک ۰۸:۳۵ ({w2_pct}%)"
+
+        return {
+            "enabled": two_tr,
+            "target_date": active_target,
+            "event_ticker": ev_ticker,
+            "predicted_dir": pred_dir,
+            "anchor_price_p0": anchor_p0,
+            "anchor_source": anchor_src,
+            "spot_now": spot_now,
+            "atr_14d": atr_val,
+            "atr_samples": atr_samples,
+            "favorable_move_atr": fav_atr,
+            "anti_chase_max_atr": round(anti_max, 2),
+            "anti_chase_recovery_atr": round(min(ANTI_CHASE_RECOVERY_ATR, anti_max), 2),
+            "gift_boost_atr": round(gift_atr, 2),
+            "anti_chase_active": anti_chase_active,
+            "gift_boost_active": gift_boost_active,
+            "tranche1_weight_pct": w1_pct,
+            "tranche2_weight_pct": w2_pct,
+            "cycle_stage": cycle_stage,
+            "cycle_stage_label_fa": cycle_stage_fa,
+            "tranche1_status": t1_status,
+            "tranche1_label_fa": t1_fa,
+            "tranche1_report_id": t1_rep.get("report_id") if t1_rep else None,
+            "tranche1_cost_usd": _clean_opt_num(t1_rep.get("total_cost_usd"), 2) if t1_rep else None,
+            "tranche2_status": t2_status,
+            "tranche2_label_fa": t2_fa,
+            "tranche2_report_id": t2_rep.get("report_id") if t2_rep else None,
+            "tranche2_cost_usd": _clean_opt_num(t2_rep.get("total_cost_usd"), 2) if t2_rep else None,
+        }
+
     def get_status(self) -> Dict[str, Any]:
         dt_now = datetime.datetime.now(datetime.timezone.utc)
         now_et_dt = dt_now.astimezone(NY_TZ)
@@ -2627,16 +4241,40 @@ class AutoPilotScheduler:
             )
         ]
 
+        anchor_telemetry = self._build_anchor_telemetry_snapshot(
+            cfg=cfg,
+            reports=reports,
+            today_et=today_et,
+            now_et_dt=now_et_dt,
+        )
+
         last_daily_action = ((self._last_cycle_summary or {}).get("timeframes") or {}).get("daily") or {}
+        has_t1_waiting_t2 = any(
+            r.get("status") in EXECUTED_POSITION_STATUSES
+            and str(r.get("tranche_stage") or "").upper() == "TRANCHE_1_OPEN"
+            for r in today_reports
+        )
         if not cfg["enabled"]:
             today_cycle_code = "DISABLED"
             today_cycle_label_fa = "ربات خاموش است"
+        elif has_t1_waiting_t2:
+            today_cycle_code = "TRANCHE_1_OPEN"
+            today_cycle_label_fa = (
+                "قسط ۱ باز شد · مسدود موقت Anti-Chase برای قسط ۲"
+                if anchor_telemetry.get("anti_chase_active")
+                else "قسط ۱ (۶۰٪) فعال ✓ · در کمین قسط ۲ (۴۰٪ لندن/نیویورک)"
+            )
         elif any(r.get("status") in EXECUTED_POSITION_STATUSES for r in today_reports):
             today_cycle_code = "POSITION_ENTERED"
             today_cycle_label_fa = "پوزیشن فعال ثبت شد ✓"
         elif last_daily_action.get("action") == "MARKET_DATA_UNAVAILABLE":
             today_cycle_code = "MARKET_DATA_UNAVAILABLE"
             today_cycle_label_fa = "مظنه تابلو موقتاً ناموجود (تلاش مجدد در تیک بعد)"
+        elif last_daily_action.get("action") == "WAITING_PULLBACK_ANTI_CHASE" or any(
+            r.get("status") == "WAITING_PULLBACK_ANTI_CHASE" for r in today_reports
+        ):
+            today_cycle_code = "WAITING_PULLBACK_ANTI_CHASE"
+            today_cycle_label_fa = "قفل ضدتعقیب ATR فعال (در انتظار پولبک ≤ ۰.۴۵ ATR)"
         elif last_daily_action.get("action") == "WAITING_FOR_WINDOW":
             today_cycle_code = "WAITING_FOR_WINDOW"
             today_cycle_label_fa = f"در انتظار شروع پنجره ورود روز هدف ({cfg['entry_window_start_et']} ET)"
@@ -2645,7 +4283,7 @@ class AutoPilotScheduler:
             today_cycle_label_fa = "در حال رصد زنده Net Edge..."
         elif any(r.get("status") in SKIPPED_POSITION_STATUSES for r in today_reports if str(r.get("target_date")) == today_et):
             today_cycle_code = "SKIPPED_SAFETY_GATE"
-            today_cycle_label_fa = "ردشده توسط فیلتر ایمنی"
+            today_cycle_label_fa = "ردشده توسط فیلتر ایمنی / Anti-Chase"
         elif not in_window_clock:
             today_cycle_code = "WAITING_FOR_WINDOW"
             today_cycle_label_fa = (
@@ -2675,6 +4313,7 @@ class AutoPilotScheduler:
             "today_cycle_label_fa": today_cycle_label_fa,
             "open_positions_count": open_positions_count,
             "total_reports_count": len(reports),
+            "anchor_telemetry": anchor_telemetry,
             "last_cycle_summary": self._last_cycle_summary,
             "recent_events": events_copy,
         }
@@ -2703,7 +4342,12 @@ class AutoPilotScheduler:
                 open_cnt += 1
                 open_exposure += _clean_num(r.get("open_exposure_usd") or r.get("total_cost_usd"), 0.0, 2)
                 unrealized_pnl += _clean_num(r.get("unrealized_pnl_usd"), 0.0, 2)
-            elif st in ("WAITING_FOR_EDGE", "WAITING_FOR_WINDOW", "MARKET_DATA_UNAVAILABLE"):
+            elif st in (
+                "WAITING_FOR_EDGE",
+                "WAITING_PULLBACK_ANTI_CHASE",
+                "WAITING_FOR_WINDOW",
+                "MARKET_DATA_UNAVAILABLE",
+            ):
                 waiting_cnt += 1
             elif st == "TP_HIT":
                 tp_hit_cnt += 1

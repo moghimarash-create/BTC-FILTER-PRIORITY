@@ -1598,10 +1598,44 @@ export interface AutoPilotConfig {
   max_budget_usd: number;
   consensus_sizing_enabled: boolean;
   smart_sizing_enabled?: boolean;
+  anchor_two_tranche_enabled?: boolean;
+  tranche1_weight?: number;
+  anti_chase_max_atr?: number;
+  gift_boost_atr?: number;
   auto_tp_enabled: boolean;
   maker_first_enabled?: boolean;
   maker_wait_sec?: number;
   auto_sync_sheets: boolean;
+}
+
+export interface AutoPilotAnchorTelemetry {
+  enabled: boolean;
+  target_date: string | null;
+  event_ticker: string | null;
+  predicted_dir: 'UP' | 'DOWN' | string | null;
+  anchor_price_p0: number | null;
+  anchor_source: string | null;
+  spot_now: number | null;
+  atr_14d: number;
+  atr_samples: number;
+  favorable_move_atr: number | null;
+  anti_chase_max_atr: number;
+  anti_chase_recovery_atr: number;
+  gift_boost_atr: number;
+  anti_chase_active: boolean;
+  gift_boost_active: boolean;
+  tranche1_weight_pct: number;
+  tranche2_weight_pct: number;
+  cycle_stage: string;
+  cycle_stage_label_fa: string;
+  tranche1_status: string;
+  tranche1_label_fa: string;
+  tranche1_report_id: string | null;
+  tranche1_cost_usd: number | null;
+  tranche2_status: string;
+  tranche2_label_fa: string;
+  tranche2_report_id: string | null;
+  tranche2_cost_usd: number | null;
 }
 
 export interface AutoPilotEventLogItem {
@@ -1631,6 +1665,7 @@ export interface AutoPilotStatusResponse {
   today_cycle_label_fa: string;
   open_positions_count: number;
   total_reports_count: number;
+  anchor_telemetry?: AutoPilotAnchorTelemetry | null;
   last_cycle_summary?: Record<string, unknown> | null;
   recent_events: AutoPilotEventLogItem[];
 }
@@ -1709,6 +1744,18 @@ export interface DailyReportPositionLeg {
 export interface DailyPositionReport {
   report_id: string;
   idempotency_key: string;
+  cycle_key?: string;
+  parent_report_id?: string | null;
+  linked_tranche2_report_id?: string | null;
+  tranche_number?: number;
+  tranche_label?: string;
+  tranche_stage?: string;
+  tranche_trigger?: string;
+  cycle_effective_budget_usd?: number;
+  anchor_price_p0?: number | null;
+  anchor_source?: string | null;
+  atr_14d?: number | null;
+  favorable_move_atr?: number | null;
   is_locked_final: boolean;
   created_at_utc: string;
   created_at_et: string;
@@ -1786,9 +1833,11 @@ export interface DailyPositionReport {
     | 'SETTLED_LOSS'
     | 'WAITING_FOR_WINDOW'
     | 'WAITING_FOR_EDGE'
+    | 'WAITING_PULLBACK_ANTI_CHASE'
     | 'MARKET_DATA_UNAVAILABLE'
     | 'SKIPPED_LOW_CONSENSUS'
     | 'SKIPPED_NO_EDGE'
+    | 'SKIPPED_ANTI_CHASE'
     | string;
   status_label_fa: string;
   exit_reason_fa?: string;

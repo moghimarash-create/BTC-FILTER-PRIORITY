@@ -689,6 +689,10 @@ class AutoPilotConfigRequest(BaseModel):
     max_budget_usd: Optional[float] = None
     consensus_sizing_enabled: Optional[bool] = None
     smart_sizing_enabled: Optional[bool] = None
+    anchor_two_tranche_enabled: Optional[bool] = None
+    tranche1_weight: Optional[float] = None
+    anti_chase_max_atr: Optional[float] = None
+    gift_boost_atr: Optional[float] = None
     auto_tp_enabled: Optional[bool] = None
     maker_first_enabled: Optional[bool] = None
     maker_wait_sec: Optional[float] = None
