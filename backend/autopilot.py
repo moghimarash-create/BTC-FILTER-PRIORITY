@@ -15,6 +15,7 @@ import math
 import os
 import re
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -26,13 +27,18 @@ from openpyxl.utils import get_column_letter
 
 from .engine import DuckDBEngine
 from .kalshi_client import (
+    STRATEGY4_DEFAULT_MIN_EV_PER_DOLLAR,
+    STRATEGY4_MAX_ASK_CENTS,
+    STRATEGY4_MIN_ASK_CENTS,
     KalshiTradingManager,
     build_1700_et_event_ticker,
     compute_kalshi_maker_fee_dollars,
+    compute_strategy4_ev_metrics,
     evaluate_strike_on_twins,
     extract_event_ticker_from_market_ticker,
     extract_ny_settlement_date_and_time,
     is_1700_et_settlement_event,
+    is_directional_threshold_market,
 )
 from .smart_narrowing import SmartNarrowingEngine
 from .storage import StorageManager
@@ -85,8 +91,12 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "poll_interval_sec": 60,
     "min_consensus_level": "CAUTIOUS",
     "min_net_edge_cents": 2.0,
+    "min_ev_per_dollar": STRATEGY4_DEFAULT_MIN_EV_PER_DOLLAR,
     "max_budget_usd": 50.0,
     "consensus_sizing_enabled": True,
+    "smart_sizing_enabled": True,
+    "maker_first_enabled": True,
+    "maker_wait_sec": 5.0,
     "auto_tp_enabled": True,
     "auto_sync_sheets": True,
 }
@@ -193,7 +203,7 @@ class AutoPilotScheduler:
         self.reports_file = self.data_dir / "daily_position_reports.json"
 
         self._file_lock = threading.RLock()
-        self._cycle_thread_lock = threading.Lock()
+        self._cycle_thread_lock = threading.RLock()
         self._cycle_async_lock = asyncio.Lock()
 
         self._bg_task: Optional[asyncio.Task] = None
@@ -254,6 +264,10 @@ class AutoPilotScheduler:
                 except Exception:
                     raw = {}
             merged = {**DEFAULT_AUTOPILOT_CONFIG, **raw}
+            if "smart_sizing_enabled" not in raw and "consensus_sizing_enabled" in raw:
+                merged["smart_sizing_enabled"] = bool(raw["consensus_sizing_enabled"])
+            elif "consensus_sizing_enabled" not in raw and "smart_sizing_enabled" in raw:
+                merged["consensus_sizing_enabled"] = bool(raw["smart_sizing_enabled"])
             return self._normalize_config_dict(merged, enforce_live_key_check=False)
 
     def _normalize_config_dict(
@@ -314,6 +328,28 @@ class AutoPilotScheduler:
             raise ValueError("حداقل برتری خالص (Min Net Edge ¢) باید بین ۰ تا ۹۵ سنت باشد.")
 
         try:
+            min_ev = float(
+                candidate.get("min_ev_per_dollar")
+                if candidate.get("min_ev_per_dollar") is not None
+                else STRATEGY4_DEFAULT_MIN_EV_PER_DOLLAR
+            )
+        except (TypeError, ValueError):
+            raise ValueError("حداقل بازده هر دلار (Min EV/$) باید عدد معتبر باشد.")
+        if math.isnan(min_ev) or math.isinf(min_ev) or min_ev < 0.0 or min_ev > 10.0:
+            raise ValueError("حداقل بازده هر دلار (Min EV/$) باید بین ۰ تا ۱۰ باشد.")
+
+        try:
+            maker_wait = float(
+                candidate.get("maker_wait_sec")
+                if candidate.get("maker_wait_sec") is not None
+                else 5.0
+            )
+        except (TypeError, ValueError):
+            raise ValueError("زمان انتظار Maker-First (ثانیه) باید عدد معتبر باشد.")
+        if math.isnan(maker_wait) or math.isinf(maker_wait) or maker_wait < 0.0 or maker_wait > 5.0:
+            raise ValueError("زمان انتظار Maker-First باید بین ۰ تا ۵ ثانیه باشد.")
+
+        try:
             max_budget = float(
                 candidate.get("max_budget_usd")
                 if candidate.get("max_budget_usd") is not None
@@ -329,6 +365,12 @@ class AutoPilotScheduler:
             str(candidate.get("weekly_chain_id") or "weekly_ens_ref3_aligned").strip()
             or "weekly_ens_ref3_aligned"
         )
+        smart_sz = bool(
+            candidate.get(
+                "consensus_sizing_enabled",
+                candidate.get("smart_sizing_enabled", True),
+            )
+        )
 
         return {
             "enabled": bool(candidate.get("enabled", False)),
@@ -342,8 +384,12 @@ class AutoPilotScheduler:
             "poll_interval_sec": poll_sec,
             "min_consensus_level": min_cons,
             "min_net_edge_cents": round(min_edge, 2),
+            "min_ev_per_dollar": round(min_ev, 4),
             "max_budget_usd": round(max_budget, 2),
-            "consensus_sizing_enabled": bool(candidate.get("consensus_sizing_enabled", True)),
+            "consensus_sizing_enabled": smart_sz,
+            "smart_sizing_enabled": smart_sz,
+            "maker_first_enabled": bool(candidate.get("maker_first_enabled", True)),
+            "maker_wait_sec": round(maker_wait, 2),
             "auto_tp_enabled": bool(candidate.get("auto_tp_enabled", True)),
             "auto_sync_sheets": bool(candidate.get("auto_sync_sheets", True)),
         }
@@ -351,13 +397,18 @@ class AutoPilotScheduler:
     def save_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
         with self._file_lock:
             current = self.get_config()
-            merged = {**current, **{k: v for k, v in updates.items() if v is not None}}
+            clean_updates = {k: v for k, v in updates.items() if v is not None}
+            if "smart_sizing_enabled" in clean_updates and "consensus_sizing_enabled" not in clean_updates:
+                clean_updates["consensus_sizing_enabled"] = bool(clean_updates["smart_sizing_enabled"])
+            elif "consensus_sizing_enabled" in clean_updates and "smart_sizing_enabled" not in clean_updates:
+                clean_updates["smart_sizing_enabled"] = bool(clean_updates["consensus_sizing_enabled"])
+            merged = {**current, **clean_updates}
             validated = self._normalize_config_dict(merged, enforce_live_key_check=True)
             _atomic_write_json(self.config_file, validated)
             state_txt = f"روشن ({validated['execution_mode']})" if validated["enabled"] else "خاموش"
             self._push_event(
                 "INFO",
-                f"تنظیمات اتوپایلوت ۲۴/۷ بیت‌کوین ذخیره شد: وضعیت={state_txt} · پنجره={validated['entry_window_start_et']}..{validated['entry_window_cutoff_et']} ET · حداقل برتری={validated['min_net_edge_cents']}¢.",
+                f"تنظیمات اتوپایلوت ۲۴/۷ بیت‌کوین ذخیره شد: وضعیت={state_txt} · پنجره={validated['entry_window_start_et']}..{validated['entry_window_cutoff_et']} ET · حداقل برتری={validated['min_net_edge_cents']}¢ · EV/$≥+{validated['min_ev_per_dollar']*100:.0f}%.",
             )
             return validated
 
@@ -414,34 +465,35 @@ class AutoPilotScheduler:
         if not clean_id:
             raise ValueError("شناسه گزارش (`report_id`) الزامی است.")
 
-        with self._file_lock:
-            reports = self._load_reports()
-            idx_found = next(
-                (i for i, r in enumerate(reports) if str(r.get("report_id") or "") == clean_id),
-                None,
-            )
-            if idx_found is None:
-                raise KeyError(f"گزارش پوزیشن با شناسه '{clean_id}' یافت نشد.")
-
-            target_rep = reports[idx_found]
-            exec_mode = str(target_rep.get("execution_mode") or "DRY_RUN").upper()
-            st = str(target_rep.get("status") or "").upper()
-            is_non_executed_status = (
-                st.startswith("SKIPPED_")
-                or st.startswith("WAITING_")
-                or st == "MARKET_DATA_UNAVAILABLE"
-            )
-            is_dry_run = exec_mode == "DRY_RUN"
-
-            if not (is_non_executed_status or is_dry_run):
-                raise ValueError(
-                    "حذف گزارش پوزیشن‌های اجراشده در حالت واقعی (LIVE) برای حفظ حسابرسی مالی مجاز نیست. "
-                    "فقط رکوردهای ردشده (SKIPPED)، در انتظار (WAITING) یا آزمایشی (DRY-RUN) قابل حذف و ریست قفل هستند."
+        with self._cycle_thread_lock:
+            with self._file_lock:
+                reports = self._load_reports()
+                idx_found = next(
+                    (i for i, r in enumerate(reports) if str(r.get("report_id") or "") == clean_id),
+                    None,
                 )
+                if idx_found is None:
+                    raise KeyError(f"گزارش پوزیشن با شناسه '{clean_id}' یافت نشد.")
 
-            canceled_paper = self._cancel_linked_dry_run_orders(target_rep)
-            removed = reports.pop(idx_found)
-            self._save_reports(reports)
+                target_rep = reports[idx_found]
+                exec_mode = str(target_rep.get("execution_mode") or "DRY_RUN").upper()
+                st = str(target_rep.get("status") or "").upper()
+                is_non_executed_status = (
+                    st.startswith("SKIPPED_")
+                    or st.startswith("WAITING_")
+                    or st == "MARKET_DATA_UNAVAILABLE"
+                )
+                is_dry_run = exec_mode == "DRY_RUN"
+
+                if not (is_non_executed_status or is_dry_run):
+                    raise ValueError(
+                        "حذف گزارش پوزیشن‌های اجراشده در حالت واقعی (LIVE) برای حفظ حسابرسی مالی مجاز نیست. "
+                        "فقط رکوردهای ردشده (SKIPPED)، در انتظار (WAITING) یا آزمایشی (DRY-RUN) قابل حذف و ریست قفل هستند."
+                    )
+
+                canceled_paper = self._cancel_linked_dry_run_orders(target_rep)
+                removed = reports.pop(idx_found)
+                self._save_reports(reports)
 
         idem_released = removed.get("idempotency_key")
         self._push_event(
@@ -525,6 +577,13 @@ class AutoPilotScheduler:
                 now_utc=now_utc,
                 trigger_source=trigger_source,
             )
+
+    async def reconcile_open_positions_async(
+        self,
+        now_utc: Optional[datetime.datetime] = None,
+    ) -> Dict[str, Any]:
+        async with self._cycle_async_lock:
+            return await asyncio.to_thread(self.reconcile_open_positions, now_utc)
 
     # ---- Active Profile & Chain Resolution Helpers ----
     def _resolve_active_profile_and_parquet(self) -> Tuple[Dict[str, Any], Path]:
@@ -639,163 +698,274 @@ class AutoPilotScheduler:
         self,
         now_utc: Optional[datetime.datetime] = None,
     ) -> Dict[str, Any]:
-        dt_now = now_utc or datetime.datetime.now(datetime.timezone.utc)
-        now_iso = dt_now.isoformat()
-        now_et_str = _format_et_str(dt_now)
+        with self._cycle_thread_lock:
+            dt_now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+            now_iso = dt_now.isoformat()
+            now_et_str = _format_et_str(dt_now)
 
-        settled_map: Dict[str, float] = {}
-        prefixes = ["KXBTCD", "KXBTCW"]
-        try:
-            prof, pq_path = self._resolve_active_profile_and_parquet()
-            settled_map = self.smart_engine.get_settled_closes_map(prof["id"], pq_path)
-            d_pref = str(prof.get("kalshi_daily_series") or "KXBTCD").strip().upper()
-            w_pref = str(prof.get("kalshi_weekly_series") or "KXBTCW").strip().upper()
-            prefixes = list(dict.fromkeys([p for p in [d_pref, w_pref, "KXBTCD", "KXBTCW"] if p]))
-        except Exception:
-            pass
+            settled_map: Dict[str, float] = {}
+            prefixes = ["KXBTCD", "KXBTCW"]
+            try:
+                prof, pq_path = self._resolve_active_profile_and_parquet()
+                settled_map = self.smart_engine.get_settled_closes_map(prof["id"], pq_path)
+                d_pref = str(prof.get("kalshi_daily_series") or "KXBTCD").strip().upper()
+                w_pref = str(prof.get("kalshi_weekly_series") or "KXBTCW").strip().upper()
+                prefixes = list(dict.fromkeys([p for p in [d_pref, w_pref, "KXBTCD", "KXBTCW"] if p]))
+            except Exception:
+                pass
 
-        try:
-            self.kalshi_manager.reconcile_paper_trades_settlement(settled_close_by_date=settled_map)
-        except Exception:
-            pass
+            try:
+                self.kalshi_manager.reconcile_paper_trades_settlement(settled_close_by_date=settled_map)
+            except Exception:
+                pass
 
-        reports = self._load_reports()
-        if not reports:
-            return {"checked_open_reports": 0, "updated_reports": 0, "closed_now": 0}
+            reports = self._load_reports()
+            if not reports:
+                return {"checked_open_reports": 0, "updated_reports": 0, "closed_now": 0}
 
-        live_resting_ids: Optional[set[str]] = None
-        live_positions_by_ticker: Dict[str, Dict[str, Any]] = {}
+            live_resting_ids: Optional[set[str]] = None
+            live_positions_by_ticker: Dict[str, Dict[str, Any]] = {}
 
-        checked_open = 0
-        updated_cnt = 0
-        closed_now_cnt = 0
-        paper_trades = self.kalshi_manager._load_paper_trades()
-        paper_by_id = {str(t.get("order_id")): t for t in paper_trades if t.get("order_id")}
-        paper_changed = False
+            checked_open = 0
+            updated_cnt = 0
+            closed_now_cnt = 0
+            paper_trades = self.kalshi_manager._load_paper_trades()
+            paper_by_id = {str(t.get("order_id")): t for t in paper_trades if t.get("order_id")}
+            paper_changed = False
 
-        for rep in reports:
-            if rep.get("status") != "OPEN":
-                continue
-            legs = rep.get("legs") or []
-            if not legs:
-                continue
-            checked_open += 1
-            rep_changed = False
-            exec_mode = str(rep.get("execution_mode") or "DRY_RUN").upper()
-            t_date = str(rep.get("target_date") or "")
-
-            if exec_mode == "LIVE" and live_resting_ids is None:
-                try:
-                    pf = self.kalshi_manager.fetch_portfolio_blotter(settled_map, prefixes)
-                    if pf.get("connected") and not pf.get("live_error"):
-                        live_resting_ids = {
-                            str(o.get("order_id")) for o in (pf.get("resting_orders") or []) if o.get("order_id")
-                        }
-                        live_positions_by_ticker = {
-                            str(p.get("ticker")): p for p in (pf.get("positions") or []) if p.get("ticker")
-                        }
-                    else:
-                        live_resting_ids = set()
-                except Exception:
-                    live_resting_ids = set()
-
-            for lg in legs:
-                l_status = str(lg.get("leg_status") or "OPEN").upper()
-                if l_status in ("TP_HIT", "SETTLED_WIN", "SETTLED_LOSS", "CANCELED"):
+            for rep in reports:
+                if rep.get("status") != "OPEN":
                     continue
+                legs = rep.get("legs") or []
+                if not legs:
+                    continue
+                checked_open += 1
+                rep_changed = False
+                exec_mode = str(rep.get("execution_mode") or "DRY_RUN").upper()
+                t_date = str(rep.get("target_date") or "")
 
-                tkr = str(lg.get("ticker") or "").strip()
-                side = str(lg.get("side") or "YES").upper()
-                cnt = max(1, int(lg.get("contracts") or 1))
-                cost_usd = _clean_num(lg.get("total_cost_usd"), 0.0, 2)
-                tp_cents = lg.get("auto_tp_cents")
-
-                norm_mkt: Optional[Dict[str, Any]] = None
-                cur_bid: Optional[float] = None
-                mkt_result = ""
-                mkt_exp_val: Optional[float] = None
-                mkt_is_tradable = True
-
-                if tkr:
+                if exec_mode == "LIVE" and live_resting_ids is None:
                     try:
-                        m_raw = self.kalshi_manager._cached_public_get(
-                            cache_key=f"mkt_single:{tkr}",
-                            endpoint_path=f"/markets/{tkr}",
-                            force_refresh=True,
-                        )
-                        m_obj = m_raw.get("market") if isinstance(m_raw.get("market"), dict) else m_raw
-                        if isinstance(m_obj, dict) and m_obj:
-                            s_pref = tkr.split("-", 1)[0] if "-" in tkr else ""
-                            norm_mkt = self.kalshi_manager._normalize_market_dict(m_obj, series_ticker=s_pref)
-                            cur_bid = (
-                                norm_mkt.get("yes_bid_cents")
-                                if side == "YES"
-                                else norm_mkt.get("no_bid_cents")
-                            )
-                            mkt_result = str(norm_mkt.get("result") or "").strip().lower()
-                            mkt_is_tradable = bool(norm_mkt.get("is_tradable", True))
-                            raw_exp = norm_mkt.get("expiration_value")
-                            if raw_exp is not None and str(raw_exp).strip() != "":
-                                m_num = re.search(r"[-+]?\d+(?:\.\d+)?", str(raw_exp).replace(",", ""))
-                                if m_num:
-                                    mkt_exp_val = _clean_opt_num(m_num.group(0), 2)
+                        pf = self.kalshi_manager.fetch_portfolio_blotter(settled_map, prefixes)
+                        if pf.get("connected") and not pf.get("live_error"):
+                            live_resting_ids = {
+                                str(o.get("order_id")) for o in (pf.get("resting_orders") or []) if o.get("order_id")
+                            }
+                            live_positions_by_ticker = {
+                                str(p.get("ticker")): p for p in (pf.get("positions") or []) if p.get("ticker")
+                            }
+                        else:
+                            live_resting_ids = set()
                     except Exception:
-                        pass
+                        live_resting_ids = set()
 
-                    if cur_bid is None and mkt_is_tradable and mkt_result not in ("yes", "no"):
+                for lg in legs:
+                    l_status = str(lg.get("leg_status") or "OPEN").upper()
+                    if l_status in ("TP_HIT", "SETTLED_WIN", "SETTLED_LOSS", "CANCELED"):
+                        continue
+
+                    tkr = str(lg.get("ticker") or "").strip()
+                    side = str(lg.get("side") or "YES").upper()
+                    cnt = max(1, int(lg.get("contracts") or 1))
+                    cost_usd = _clean_num(lg.get("total_cost_usd"), 0.0, 2)
+                    tp_cents = lg.get("auto_tp_cents")
+                    already_freerolled = bool(lg.get("freeroll_hit", False))
+
+                    norm_mkt: Optional[Dict[str, Any]] = None
+                    cur_bid: Optional[float] = None
+                    mkt_result = ""
+                    mkt_exp_val: Optional[float] = None
+                    mkt_is_tradable = True
+
+                    if tkr:
                         try:
-                            ob = self.kalshi_manager.fetch_orderbook(tkr, force_refresh=True)
-                            cur_bid = (
-                                ob.get("best_yes_bid_cents")
-                                if side == "YES"
-                                else ob.get("best_no_bid_cents")
+                            m_raw = self.kalshi_manager._cached_public_get(
+                                cache_key=f"mkt_single:{tkr}",
+                                endpoint_path=f"/markets/{tkr}",
+                                force_refresh=True,
                             )
+                            m_obj = m_raw.get("market") if isinstance(m_raw.get("market"), dict) else m_raw
+                            if isinstance(m_obj, dict) and m_obj:
+                                s_pref = tkr.split("-", 1)[0] if "-" in tkr else ""
+                                norm_mkt = self.kalshi_manager._normalize_market_dict(m_obj, series_ticker=s_pref)
+                                cur_bid = (
+                                    norm_mkt.get("yes_bid_cents")
+                                    if side == "YES"
+                                    else norm_mkt.get("no_bid_cents")
+                                )
+                                mkt_result = str(norm_mkt.get("result") or "").strip().lower()
+                                mkt_is_tradable = bool(norm_mkt.get("is_tradable", True))
+                                raw_exp = norm_mkt.get("expiration_value")
+                                if raw_exp is not None and str(raw_exp).strip() != "":
+                                    m_num = re.search(r"[-+]?\d+(?:\.\d+)?", str(raw_exp).replace(",", ""))
+                                    if m_num:
+                                        mkt_exp_val = _clean_opt_num(m_num.group(0), 2)
                         except Exception:
                             pass
 
-                if cur_bid is not None:
-                    cur_bid = _clean_num(cur_bid, 0.0, 2)
-                    if lg.get("current_bid_cents") != cur_bid:
-                        lg["current_bid_cents"] = cur_bid
-                        rep_changed = True
+                        if cur_bid is None and mkt_is_tradable and mkt_result not in ("yes", "no"):
+                            try:
+                                ob = self.kalshi_manager.fetch_orderbook(tkr, force_refresh=True)
+                                cur_bid = (
+                                    ob.get("best_yes_bid_cents")
+                                    if side == "YES"
+                                    else ob.get("best_no_bid_cents")
+                                )
+                            except Exception:
+                                pass
 
-                # 1) Check Auto-TP Hit (Bid reached tp_cents in DRY_RUN, or live TP sell order filled)
-                tp_triggered = False
-                if tp_cents is not None and int(tp_cents) > int(lg.get("entry_price_cents") or 0):
-                    tp_int = int(tp_cents)
-                    if exec_mode == "DRY_RUN":
-                        if mkt_result not in ("yes", "no") and cur_bid is not None and cur_bid >= float(tp_int):
-                            tp_triggered = True
-                    elif exec_mode == "LIVE":
-                        tp_oid = str(lg.get("auto_tp_order_id") or "")
-                        if tp_oid and live_resting_ids is not None:
-                            if (
-                                tp_oid not in live_resting_ids
-                                and tkr not in live_positions_by_ticker
-                                and mkt_result not in ("yes", "no")
-                            ):
+                    if cur_bid is not None:
+                        cur_bid = _clean_num(cur_bid, 0.0, 2)
+                        if lg.get("current_bid_cents") != cur_bid:
+                            lg["current_bid_cents"] = cur_bid
+                            rep_changed = True
+
+                    # 1) Check Auto-TP / Smart Free-Roll Hit (supports both full-leg TP & partial Free-Roll on Leg 1)
+                    raw_tp_cnt = lg.get("auto_tp_contracts")
+                    tp_sell_cnt = max(
+                        0,
+                        min(cnt, int(raw_tp_cnt) if raw_tp_cnt is not None else cnt),
+                    )
+                    tp_triggered = False
+                    if (
+                        not already_freerolled
+                        and tp_cents is not None
+                        and tp_sell_cnt >= 1
+                        and int(tp_cents) > int(lg.get("entry_price_cents") or 0)
+                    ):
+                        tp_int = int(tp_cents)
+                        expected_runner_rem = max(0, cnt - tp_sell_cnt)
+                        if exec_mode == "DRY_RUN":
+                            if mkt_result not in ("yes", "no") and cur_bid is not None and cur_bid >= float(tp_int):
                                 tp_triggered = True
-                        elif mkt_result not in ("yes", "no") and cur_bid is not None and cur_bid >= float(tp_int):
-                            if tkr not in live_positions_by_ticker and live_resting_ids is not None:
-                                tp_triggered = True
+                        elif exec_mode == "LIVE":
+                            tp_oid = str(lg.get("auto_tp_order_id") or "")
+                            live_rem_pos = int((live_positions_by_ticker.get(tkr) or {}).get("contracts") or 0)
+                            if tp_oid and live_resting_ids is not None:
+                                if (
+                                    tp_oid not in live_resting_ids
+                                    and live_rem_pos <= expected_runner_rem
+                                    and mkt_result not in ("yes", "no")
+                                ):
+                                    tp_triggered = True
+                            elif mkt_result not in ("yes", "no") and cur_bid is not None and cur_bid >= float(tp_int):
+                                if live_rem_pos <= expected_runner_rem and live_resting_ids is not None:
+                                    tp_triggered = True
 
-                    if tp_triggered:
-                        exit_p_dollars = round(tp_int / 100.0, 4)
-                        exit_fee = compute_kalshi_maker_fee_dollars(cnt, exit_p_dollars)
-                        gross_payout = round(cnt * exit_p_dollars, 2)
-                        net_payout = round(gross_payout - exit_fee, 2)
-                        realized_pnl = round(net_payout - cost_usd, 2)
+                        if tp_triggered:
+                            exit_p_dollars = round(tp_int / 100.0, 4)
+                            if tp_sell_cnt >= cnt:
+                                # Full leg liquidated at TP (all contracts covered)
+                                exit_fee = compute_kalshi_maker_fee_dollars(cnt, exit_p_dollars)
+                                gross_payout = round(cnt * exit_p_dollars, 2)
+                                net_payout = round(gross_payout - exit_fee, 2)
+                                realized_pnl = round(net_payout - cost_usd, 2)
 
-                        lg["leg_status"] = "TP_HIT"
-                        lg["exit_price_cents"] = float(tp_int)
-                        lg["exit_fee_usd"] = round(exit_fee, 2)
-                        lg["payout_usd"] = net_payout
+                                lg["leg_status"] = "TP_HIT"
+                                lg["exit_price_cents"] = float(tp_int)
+                                lg["exit_fee_usd"] = round(exit_fee, 2)
+                                lg["payout_usd"] = net_payout
+                                lg["realized_pnl_usd"] = realized_pnl
+                                lg["unrealized_pnl_usd"] = 0.0
+                                lg["exited_at"] = now_iso
+                                rep.setdefault("decision_log", []).append(
+                                    f"[{now_et_str}] حد سود خودکار (Auto-TP) پایه {tkr} ({cnt}× قرارداد) در قیمت {tp_int}¢ فعال و نقد شد "
+                                    f"(سود خالص پایه: ${realized_pnl:+.2f})."
+                                )
+                                rep_changed = True
+
+                                p_oid = str(lg.get("order_id") or "")
+                                if exec_mode == "DRY_RUN" and p_oid in paper_by_id:
+                                    pt = paper_by_id[p_oid]
+                                    if pt.get("status") in ("open", "resting"):
+                                        pt["status"] = "settled"
+                                        pt["outcome"] = "WIN" if realized_pnl >= 0 else "LOSS"
+                                        pt["payout_usd"] = net_payout
+                                        pt["pnl_usd"] = realized_pnl
+                                        pt["settled_source"] = f"auto_tp_hit:{tp_int}c"
+                                        pt["settled_at"] = now_iso
+                                        paper_changed = True
+                                continue
+                            else:
+                                # Partial Free-Roll on Leg 1: `tp_sell_cnt` sold to recover basket cost,
+                                # `runner_rem` stays open risk-free until `17:00 ET` `$1.00` settlement!
+                                runner_rem = cnt - tp_sell_cnt
+                                fr_fee = compute_kalshi_maker_fee_dollars(tp_sell_cnt, exit_p_dollars)
+                                fr_net_payout = round(tp_sell_cnt * exit_p_dollars - fr_fee, 2)
+                                lg["freeroll_hit"] = True
+                                lg["freeroll_sold_contracts"] = tp_sell_cnt
+                                lg["runner_open_contracts"] = runner_rem
+                                lg["freeroll_payout_usd"] = fr_net_payout
+                                lg["exit_price_cents"] = float(tp_int)
+                                lg["exit_fee_usd"] = round(fr_fee, 2)
+                                lg["leg_status"] = "FREEROLL_OPEN"
+                                already_freerolled = True
+                                rep.setdefault("decision_log", []).append(
+                                    f"[{now_et_str}] خروج هوشمند Free-Roll پله ۱ ({tkr}) در {tp_int}¢ فعال شد: "
+                                    f"فروش {tp_sell_cnt}× قرارداد (${fr_net_payout:.2f} بازگشت اصل پول) · "
+                                    f"{runner_rem}× قرارداد Runner رایگان تا تسویه ۱۷:۰۰ ($1.00) باز ماند."
+                                )
+                                rep_changed = True
+
+                    # 2) Check 17:00 ET Settlement (Kalshi finalized result OR settled Close_Price in dataset)
+                    won_yes: Optional[bool] = None
+                    settle_btc_price: Optional[float] = mkt_exp_val
+
+                    if mkt_result in ("yes", "no"):
+                        won_yes = mkt_result == "yes"
+                        if settle_btc_price is None and t_date in settled_map:
+                            settle_btc_price = settled_map[t_date]
+                    elif t_date and t_date in settled_map and settled_map[t_date] > 0:
+                        settle_btc_price = round(float(settled_map[t_date]), 2)
+                        st_type = str(lg.get("strike_type") or "greater").lower()
+                        fl = lg.get("floor_strike")
+                        cp = lg.get("cap_strike")
+                        if fl is not None or cp is not None:
+                            yw, _, _, _ = evaluate_strike_on_twins(
+                                strike_type=st_type,
+                                floor_strike=float(fl) if fl is not None else None,
+                                cap_strike=float(cp) if cp is not None else None,
+                                projected_closes=[settle_btc_price],
+                            )
+                            won_yes = bool(yw == 1)
+
+                    if won_yes is not None:
+                        user_won = (won_yes and side == "YES") or ((not won_yes) and side == "NO")
+                        if already_freerolled:
+                            fr_net = _clean_num(lg.get("freeroll_payout_usd"), 0.0, 2)
+                            run_cnt = max(
+                                0,
+                                int(
+                                    lg.get("runner_open_contracts")
+                                    if lg.get("runner_open_contracts") is not None
+                                    else (cnt - int(lg.get("freeroll_sold_contracts") or 0))
+                                ),
+                            )
+                            runner_payout = round(float(run_cnt) if user_won else 0.0, 2)
+                            payout = round(fr_net + runner_payout, 2)
+                            realized_pnl = round(payout - cost_usd, 2)
+                            lg["leg_status"] = (
+                                "SETTLED_WIN"
+                                if user_won
+                                else ("TP_HIT" if realized_pnl >= 0 else "SETTLED_LOSS")
+                            )
+                            lg["exit_price_cents"] = 100.0 if user_won else float(lg.get("exit_price_cents") or 0.0)
+                        else:
+                            payout = round(float(cnt) if user_won else 0.0, 2)
+                            realized_pnl = round(payout - cost_usd, 2)
+                            lg["leg_status"] = "SETTLED_WIN" if user_won else "SETTLED_LOSS"
+                            lg["exit_price_cents"] = 100.0 if user_won else 0.0
+                            lg["exit_fee_usd"] = 0.0
+
+                        lg["payout_usd"] = payout
                         lg["realized_pnl_usd"] = realized_pnl
                         lg["unrealized_pnl_usd"] = 0.0
+                        lg["settlement_btc_price"] = settle_btc_price
                         lg["exited_at"] = now_iso
+                        btc_px_txt = f" (تسویه بیت‌کوین: ${settle_btc_price:,.2f})" if settle_btc_price else ""
                         rep.setdefault("decision_log", []).append(
-                            f"[{now_et_str}] حد سود خودکار (Auto-TP) پایه {tkr} در قیمت {tp_int}¢ فعال و نقد شد "
-                            f"(سود خالص پایه: ${realized_pnl:+.2f})."
+                            f"[{now_et_str}] تسویه نهایی ۱۷:۰۰ پایه {tkr}{btc_px_txt}: "
+                            f"{'برنده ✓' if user_won else 'بازنده ✕'} (PnL پایه: ${realized_pnl:+.2f})."
                         )
                         rep_changed = True
 
@@ -805,111 +975,63 @@ class AutoPilotScheduler:
                             if pt.get("status") in ("open", "resting"):
                                 pt["status"] = "settled"
                                 pt["outcome"] = "WIN" if realized_pnl >= 0 else "LOSS"
-                                pt["payout_usd"] = net_payout
+                                pt["payout_usd"] = payout
                                 pt["pnl_usd"] = realized_pnl
-                                pt["settled_source"] = f"auto_tp_hit:{tp_int}c"
+                                pt["settled_source"] = (
+                                    f"kalshi_finalized:{settle_btc_price or mkt_result}"
+                                    if mkt_result in ("yes", "no")
+                                    else f"excel_close:{settle_btc_price}"
+                                )
                                 pt["settled_at"] = now_iso
                                 paper_changed = True
                         continue
 
-                # 2) Check 17:00 ET Settlement (Kalshi finalized result OR settled Close_Price in dataset)
-                won_yes: Optional[bool] = None
-                settle_btc_price: Optional[float] = mkt_exp_val
+                    # 3) Still OPEN / FREEROLL_OPEN -> update mark-to-market unrealized_pnl_usd
+                    if already_freerolled:
+                        fr_net = _clean_num(lg.get("freeroll_payout_usd"), 0.0, 2)
+                        run_cnt = max(0, int(lg.get("runner_open_contracts") or 0))
+                        bid_eff = cur_bid if cur_bid is not None else _clean_num(lg.get("exit_price_cents"), 0.0, 2)
+                        mark_val = round(fr_net + run_cnt * (bid_eff / 100.0), 2)
+                        unrl = round(mark_val - cost_usd, 2)
+                    elif cur_bid is not None:
+                        mark_val = round(cnt * (cur_bid / 100.0), 2)
+                        unrl = round(mark_val - cost_usd, 2)
+                    else:
+                        unrl = _clean_num(lg.get("unrealized_pnl_usd"), 0.0, 2)
+                    if lg.get("unrealized_pnl_usd") != unrl:
+                        lg["unrealized_pnl_usd"] = unrl
+                        rep_changed = True
 
-                if mkt_result in ("yes", "no"):
-                    won_yes = mkt_result == "yes"
-                    if settle_btc_price is None and t_date in settled_map:
-                        settle_btc_price = settled_map[t_date]
-                elif t_date and t_date in settled_map and settled_map[t_date] > 0:
-                    settle_btc_price = round(float(settled_map[t_date]), 2)
-                    st_type = str(lg.get("strike_type") or "greater").lower()
-                    fl = lg.get("floor_strike")
-                    cp = lg.get("cap_strike")
-                    if fl is not None or cp is not None:
-                        yw, _, _, _ = evaluate_strike_on_twins(
-                            strike_type=st_type,
-                            floor_strike=float(fl) if fl is not None else None,
-                            cap_strike=float(cp) if cp is not None else None,
-                            projected_closes=[settle_btc_price],
-                        )
-                        won_yes = bool(yw == 1)
-
-                if won_yes is not None:
-                    user_won = (won_yes and side == "YES") or ((not won_yes) and side == "NO")
-                    payout = round(float(cnt) if user_won else 0.0, 2)
-                    realized_pnl = round(payout - cost_usd, 2)
-                    lg["leg_status"] = "SETTLED_WIN" if user_won else "SETTLED_LOSS"
-                    lg["exit_price_cents"] = 100.0 if user_won else 0.0
-                    lg["exit_fee_usd"] = 0.0
-                    lg["payout_usd"] = payout
-                    lg["realized_pnl_usd"] = realized_pnl
-                    lg["unrealized_pnl_usd"] = 0.0
-                    lg["settlement_btc_price"] = settle_btc_price
-                    lg["exited_at"] = now_iso
-                    btc_px_txt = f" (تسویه بیت‌کوین: ${settle_btc_price:,.2f})" if settle_btc_price else ""
-                    rep.setdefault("decision_log", []).append(
-                        f"[{now_et_str}] تسویه نهایی ۱۷:۰۰ پایه {tkr}{btc_px_txt}: "
-                        f"{'برنده ✓' if user_won else 'بازنده ✕'} (PnL پایه: ${realized_pnl:+.2f})."
+                was_closed = self._recompute_report_aggregates(rep, dt_now)
+                if was_closed:
+                    closed_now_cnt += 1
+                    rep_changed = True
+                    self._push_event(
+                        "INFO",
+                        f"پوزیشن {rep.get('event_ticker')} ({rep.get('target_date')}) بسته شد: "
+                        f"{rep.get('status_label_fa')} · PnL=${_clean_num(rep.get('realized_pnl_usd')):+,.2f} "
+                        f"({_clean_num(rep.get('roi_pct')):+.1f}%).",
+                        now_utc=dt_now,
+                        timeframe=rep.get("timeframe"),
+                        target_date=rep.get("target_date"),
+                        event_ticker=rep.get("event_ticker"),
                     )
-                    rep_changed = True
 
-                    p_oid = str(lg.get("order_id") or "")
-                    if exec_mode == "DRY_RUN" and p_oid in paper_by_id:
-                        pt = paper_by_id[p_oid]
-                        if pt.get("status") in ("open", "resting"):
-                            pt["status"] = "settled"
-                            pt["outcome"] = "WIN" if user_won else "LOSS"
-                            pt["payout_usd"] = payout
-                            pt["pnl_usd"] = realized_pnl
-                            pt["settled_source"] = (
-                                f"kalshi_finalized:{settle_btc_price or mkt_result}"
-                                if mkt_result in ("yes", "no")
-                                else f"excel_close:{settle_btc_price}"
-                            )
-                            pt["settled_at"] = now_iso
-                            paper_changed = True
-                    continue
+                if rep_changed:
+                    rep["updated_at_utc"] = now_iso
+                    rep["updated_at_et"] = now_et_str
+                    updated_cnt += 1
 
-                # 3) Still OPEN -> update mark-to-market unrealized_pnl_usd from current_bid_cents
-                if cur_bid is not None:
-                    mark_val = round(cnt * (cur_bid / 100.0), 2)
-                    unrl = round(mark_val - cost_usd, 2)
-                else:
-                    unrl = _clean_num(lg.get("unrealized_pnl_usd"), 0.0, 2)
-                if lg.get("unrealized_pnl_usd") != unrl:
-                    lg["unrealized_pnl_usd"] = unrl
-                    rep_changed = True
+            if paper_changed:
+                self.kalshi_manager._save_paper_trades(paper_trades)
+            if updated_cnt > 0:
+                self._save_reports(reports)
 
-            was_closed = self._recompute_report_aggregates(rep, dt_now)
-            if was_closed:
-                closed_now_cnt += 1
-                rep_changed = True
-                self._push_event(
-                    "INFO",
-                    f"پوزیشن {rep.get('event_ticker')} ({rep.get('target_date')}) بسته شد: "
-                    f"{rep.get('status_label_fa')} · PnL=${_clean_num(rep.get('realized_pnl_usd')):+,.2f} "
-                    f"({_clean_num(rep.get('roi_pct')):+.1f}%).",
-                    now_utc=dt_now,
-                    timeframe=rep.get("timeframe"),
-                    target_date=rep.get("target_date"),
-                    event_ticker=rep.get("event_ticker"),
-                )
-
-            if rep_changed:
-                rep["updated_at_utc"] = now_iso
-                rep["updated_at_et"] = now_et_str
-                updated_cnt += 1
-
-        if paper_changed:
-            self.kalshi_manager._save_paper_trades(paper_trades)
-        if updated_cnt > 0:
-            self._save_reports(reports)
-
-        return {
-            "checked_open_reports": checked_open,
-            "updated_reports": updated_cnt,
-            "closed_now": closed_now_cnt,
-        }
+            return {
+                "checked_open_reports": checked_open,
+                "updated_reports": updated_cnt,
+                "closed_now": closed_now_cnt,
+            }
 
     @staticmethod
     def _recompute_report_aggregates(rep: Dict[str, Any], dt_now: datetime.datetime) -> bool:
@@ -926,14 +1048,28 @@ class AutoPilotScheduler:
             ),
             2,
         )
-        open_legs = [lg for lg in legs if str(lg.get("leg_status") or "OPEN").upper() in ("OPEN", "RESTING")]
+        open_legs = [
+            lg
+            for lg in legs
+            if str(lg.get("leg_status") or "OPEN").upper() in ("OPEN", "RESTING", "FREEROLL_OPEN")
+        ]
         closed_legs = [
             lg
             for lg in legs
             if str(lg.get("leg_status") or "").upper() in ("TP_HIT", "SETTLED_WIN", "SETTLED_LOSS")
         ]
 
-        open_exp = round(sum(_clean_num(lg.get("total_cost_usd"), 0.0, 2) for lg in open_legs), 2)
+        open_exp = round(
+            sum(
+                max(
+                    0.0,
+                    _clean_num(lg.get("total_cost_usd"), 0.0, 2)
+                    - (_clean_num(lg.get("freeroll_payout_usd"), 0.0, 2) if lg.get("freeroll_hit") else 0.0),
+                )
+                for lg in open_legs
+            ),
+            2,
+        )
         unrealized = round(sum(_clean_num(lg.get("unrealized_pnl_usd"), 0.0, 2) for lg in open_legs), 2)
         realized_sum = round(
             sum(_clean_num(lg.get("realized_pnl_usd"), 0.0, 2) for lg in closed_legs),
@@ -960,14 +1096,17 @@ class AutoPilotScheduler:
             rep["net_pnl_usd"] = realized_sum
             rep["roi_pct"] = round((realized_sum / total_cost) * 100.0, 2) if total_cost > 0 else 0.0
             all_tp = all(str(lg.get("leg_status")).upper() == "TP_HIT" for lg in closed_legs)
-            any_tp = any(str(lg.get("leg_status")).upper() == "TP_HIT" for lg in closed_legs)
+            any_tp = any(
+                str(lg.get("leg_status")).upper() == "TP_HIT" or bool(lg.get("freeroll_hit"))
+                for lg in closed_legs
+            )
             if all_tp:
                 new_status = "TP_HIT"
-                reason_fa = "نقدشده کامل در قیمت ارزش منصفانه توسط حد سود خودکار (Auto-TP ✓)"
+                reason_fa = "نقدشده کامل توسط حد سود هوشمند استراتژی ۴ (Free-Roll / Auto-TP ✓)"
             elif realized_sum >= 0:
                 new_status = "SETTLED_WIN"
                 reason_fa = (
-                    "تسویه برنده ساعت ۱۷:۰۰ (به همراه نقدشدن بخشی با Auto-TP)"
+                    "تسویه برنده ساعت ۱۷:۰۰ (به همراه بازگشت اصل پول با Free-Roll ✓)"
                     if any_tp
                     else "تسویه برنده قرارداد بیت‌کوین در ساعت ۱۷:۰۰ نیویورک ✓"
                 )
@@ -1836,8 +1975,9 @@ class AutoPilotScheduler:
                 ),
             }
 
-        # ---- Gate 2: Minimum Fee-Adjusted Net Edge Check on Live Kalshi Board ----
+        # ---- Gate 2: Strategy 4 Hard Ask Clamp [14¢..62¢] + Spread <= 12¢ + EV_per_dollar >= 0.15 + Waterfall ----
         min_edge_c = float(cfg["min_net_edge_cents"])
+        min_ev_d = float(cfg.get("min_ev_per_dollar", STRATEGY4_DEFAULT_MIN_EV_PER_DOLLAR))
         k_st = self.kalshi_manager.get_public_status()
         eff_max_budget = min(float(cfg["max_budget_usd"]), float(k_st["max_order_usd"]))
         sizing_ctx = board.get("sizing_context") or {}
@@ -1845,12 +1985,25 @@ class AutoPilotScheduler:
         rem_daily_usd = float(sizing_ctx.get("remaining_daily_exposure_usd") or k_st["max_daily_exposure_usd"] or 200.0)
 
         best_cand_snap: Optional[Dict[str, Any]] = None
-        valid_priced = [
+        clamp_t_cands = [
+            m
+            for m in active_ask_markets
+            if is_directional_threshold_market(m)
+            and m.get(ask_key) is not None
+            and float(STRATEGY4_MIN_ASK_CENTS) - 1e-9 <= float(m[ask_key]) <= float(STRATEGY4_MAX_ASK_CENTS) + 1e-9
+        ]
+        snap_pool = clamp_t_cands if clamp_t_cands else [
             m for m in active_ask_markets if m.get("signal_metrics", {}).get("net_edge_cents") is not None
         ]
-        if valid_priced:
-            best_m = max(valid_priced, key=lambda m: float(m["signal_metrics"]["net_edge_cents"]))
-            sm = best_m["signal_metrics"]
+        if snap_pool:
+            best_m = max(
+                snap_pool,
+                key=lambda m: (
+                    float(m.get("signal_ev_per_dollar") if m.get("signal_ev_per_dollar") is not None else -1.0),
+                    float((m.get("signal_metrics") or {}).get("net_edge_cents") or -100.0),
+                ),
+            )
+            sm = best_m.get("signal_metrics") or {}
             best_cand_snap = {
                 "ticker": best_m["ticker"],
                 "strike_display": best_m["strike_display"],
@@ -1858,45 +2011,43 @@ class AutoPilotScheduler:
                 "ask_cents": sm.get("price_cents"),
                 "fair_cents": best_m["fair_no_cents"] if recommended_side == "NO" else best_m["fair_yes_cents"],
                 "net_edge_cents": _clean_num(sm.get("net_edge_cents"), 0.0, 2),
+                "ev_per_dollar": _clean_num(best_m.get("signal_ev_per_dollar"), 0.0, 4),
+                "spread_cents": _clean_opt_num(best_m.get("signal_spread_cents"), 2),
                 "win_twins": best_m["no_win_count"] if recommended_side == "NO" else best_m["yes_win_count"],
                 "total_twins": best_m["total_twins"],
             }
         base_report["best_candidate_snapshot"] = best_cand_snap
 
-        qualifying_markets = [
-            m
-            for m in active_ask_markets
-            if (m.get("signal_metrics", {}).get("net_edge_cents") is not None)
-            and float(m["signal_metrics"]["net_edge_cents"]) >= min_edge_c
-        ]
-
-        tp1_px = (kalshi_targets.get("tp1") or {}).get("price")
-        tp3_px = (kalshi_targets.get("tp3") or {}).get("price")
-        barbell_plan = KalshiTradingManager._select_barbell_pair(
-            markets=qualifying_markets,
+        s4_plan = KalshiTradingManager.select_adaptive_hybrid_strategy4(
+            markets=active_ask_markets,
             predicted_dir=predicted_dir,
-            tp1_price=tp1_px,
-            tp3_price=tp3_px,
             bankroll_usd=bankroll_usd,
-            max_order_usd=eff_max_budget,
+            max_order_usd=float(k_st["max_order_usd"]),
             remaining_daily_exposure_usd=rem_daily_usd,
+            max_budget_usd=eff_max_budget,
             consensus_sizing=eff_cs,
-            consensus_sizing_enabled=cs_enabled,
+            smart_sizing_enabled=cs_enabled,
+            min_net_edge_cents=min_edge_c,
+            min_ev_per_dollar=min_ev_d,
+            auto_tp_enabled=bool(cfg["auto_tp_enabled"]),
         )
 
         selected_plan_legs = [
             lg
-            for lg in [barbell_plan.get("safe_anchor"), barbell_plan.get("sniper_leg")]
-            if lg is not None
-            and int(lg.get("contracts") or 0) >= 1
-            and float(lg.get("net_edge_cents") or 0.0) >= min_edge_c
+            for lg in (s4_plan.get("legs") or [])
+            if lg is not None and int(lg.get("contracts") or 0) >= 1
         ]
 
-        if not selected_plan_legs:
+        base_report["strategy_version"] = "STRATEGY4_ADAPTIVE_HYBRID_FREEROLL"
+        base_report["strategy_layout_mode"] = s4_plan.get("layout_mode")
+        base_report["strategy_split_label"] = s4_plan.get("active_split_label") or s4_plan.get("template_split_label")
+        base_report["waterfall_reallocated"] = bool(s4_plan.get("waterfall_reallocated", False))
+
+        if not s4_plan.get("available") or not selected_plan_legs:
             best_edge_txt = (
-                f"{best_cand_snap['net_edge_cents']:+.2f}¢ روی {best_cand_snap['ticker']}"
+                f"{best_cand_snap['net_edge_cents']:+.2f}¢ (EV/$={best_cand_snap.get('ev_per_dollar', 0.0) * 100:+.1f}%) روی {best_cand_snap['ticker']}"
                 if best_cand_snap
-                else "بدون استرایک واجد شرایط"
+                else "بدون استرایک T واجد شرایط در [۱۴¢..۶۲¢]"
             )
             # Strictly date-aware: only lock `SKIPPED_NO_EDGE` if `now_et_dt > target_window_cutoff_dt`!
             if past_target_cutoff:
@@ -1904,7 +2055,8 @@ class AutoPilotScheduler:
                 locked_flag = True
                 reason = (
                     f"عبور از کات‌آف پنجره ورود روز هدف ({window_anchor_date} {cfg['entry_window_cutoff_et']} ET) "
-                    f"بدون یافتن استرایک با Net Edge ≥ {min_edge_c:.1f}¢ (بهترین برتری موجود: {best_edge_txt})."
+                    f"بدون یافتن استرایک T در بازه [۱۴¢..۶۲¢] با Net Edge ≥ {min_edge_c:.1f}¢ و EV/$ ≥ +{min_ev_d * 100:.0f}% "
+                    f"(بهترین کاندیدا: {best_edge_txt})."
                 )
                 base_report["closed_at_utc"] = now_iso
                 base_report["closed_at_et"] = now_et_str
@@ -1913,7 +2065,8 @@ class AutoPilotScheduler:
                 locked_flag = False
                 reason = (
                     f"در حال رصد تابلوی زنده تا کات‌آف روز هدف ({window_anchor_date} {cfg['entry_window_cutoff_et']} ET) "
-                    f"برای شکار Net Edge ≥ {min_edge_c:.1f}¢ (بهترین برتری فعلی: {best_edge_txt})."
+                    f"برای شکار استرایک در [۱۴¢..۶۲¢] با Net Edge ≥ {min_edge_c:.1f}¢ و EV/$ ≥ +{min_ev_d * 100:.0f}% "
+                    f"(بهترین کاندیدا: {best_edge_txt})."
                 )
 
             base_report["status"] = status_no_edge
@@ -1957,28 +2110,19 @@ class AutoPilotScheduler:
                 "message": msg_dup,
             }
 
-        # ---- Step C: Fire Barbell Order Basket + Resting Fair-Value Auto-TP ----
+        # ---- Step C: Fire Strategy 4 Basket (`Maker-First` Entry + Fill-Gated Smart `Free-Roll` Exit) ----
         order_legs_payload: List[Dict[str, Any]] = []
         for lg in selected_plan_legs:
-            p_c = int(lg["price_cents"])
-            tp_c: Optional[int] = None
-            if cfg["auto_tp_enabled"]:
-                cand_tp = int(
-                    lg.get("suggested_auto_tp_cents")
-                    or lg.get("auto_tp_cents")
-                    or min(99, max(p_c + 1, int(round(float(lg["fair_cents"])))))
-                )
-                if p_c < cand_tp <= 99:
-                    tp_c = cand_tp
             order_legs_payload.append(
                 {
+                    "bucket_index": lg.get("bucket_index"),
                     "role": lg["role"],
                     "ticker": lg["ticker"],
                     "side": lg["side"],
                     "count": int(lg["contracts"]),
-                    "price_cents": p_c,
+                    "price_cents": int(lg["price_cents"]),
+                    "bid_cents": lg.get("bid_cents"),
                     "time_in_force": "good_till_canceled",
-                    "auto_tp_cents": tp_c,
                     "strike_type": lg.get("strike_type"),
                     "floor_strike": lg.get("floor_strike"),
                     "cap_strike": lg.get("cap_strike"),
@@ -1988,12 +2132,18 @@ class AutoPilotScheduler:
                 }
             )
 
-        exec_resp = self.kalshi_manager.place_barbell_orders(
+        exec_resp = self.kalshi_manager.execute_strategy4_basket(
             mode=kalshi_mode,
             legs=order_legs_payload,
             confirm_live=(exec_mode == "LIVE"),
             target_date=target_date,
             predicted_dir=predicted_dir,
+            auto_tp_enabled=bool(cfg["auto_tp_enabled"]),
+            maker_first_enabled=bool(cfg.get("maker_first_enabled", True)),
+            maker_wait_sec=float(cfg.get("maker_wait_sec", 5.0)),
+            max_budget_usd=float(s4_plan.get("effective_budget_usd") or eff_max_budget),
+            attempt_seed=idem_key,
+            sleep_fn=time.sleep,
         )
 
         mkt_by_tkr = {m["ticker"]: m for m in tradable_markets}
@@ -2008,32 +2158,55 @@ class AutoPilotScheduler:
                 rec = ord_res["order"]
                 oid = str(rec["order_id"])
                 tp_oid = None
+                filled_cnt = int(ord_res.get("filled_contracts") or pay_lg["count"])
+                rem_cnt = 0
+                exec_cnt = filled_cnt
                 actual_p = int(rec["price_cents"])
                 actual_fee = _clean_num(rec["fee_dollars"], 0.0, 2)
                 actual_cost = _clean_num(rec["total_cost_usd"], 0.0, 2)
                 l_stat = "RESTING" if rec.get("status") == "resting" else "OPEN"
+                entry_mode_val = "DRY_RUN"
             else:
                 oid = str(ord_res.get("order_id") or "")
                 tp_resp_obj = (ord_res.get("auto_tp_order") or {}).get("response") or {}
                 tp_ord = tp_resp_obj.get("order") if isinstance(tp_resp_obj.get("order"), dict) else tp_resp_obj
                 tp_oid = str(tp_ord.get("order_id") or "") or None
-                actual_p = int(pay_lg["price_cents"])
-                actual_fee = _clean_num(plan_lg.get("fee_dollars"), 0.0, 2)
-                actual_cost = _clean_num(plan_lg.get("total_cost_usd"), 0.0, 2)
-                l_stat = "OPEN" if int(ord_res.get("fill_count") or 0) > 0 else "RESTING"
+                filled_cnt = int(ord_res.get("filled_contracts") or ord_res.get("fill_count") or 0)
+                rem_cnt = int(ord_res.get("remaining_count") or 0)
+                exec_cnt = filled_cnt + rem_cnt
+                if exec_cnt <= 0:
+                    continue
+                actual_p = int(ord_res.get("avg_entry_price_cents") or pay_lg["price_cents"])
+                actual_fee = _clean_num(ord_res.get("fee_dollars"), 0.0, 2)
+                actual_cost = _clean_num(
+                    float(ord_res.get("total_cost_usd") or 0.0) + float(ord_res.get("resting_cost_usd") or 0.0),
+                    0.0,
+                    2,
+                )
+                l_stat = "OPEN" if filled_cnt > 0 else "RESTING"
+                entry_mode_val = str(ord_res.get("entry_mode") or "TAKER")
 
-            cnt_i = int(pay_lg["count"])
+            tp_c_out = ord_res.get("auto_tp_cents")
+            tp_cnt_out = int(ord_res.get("auto_tp_contracts") or 0)
+            fr_cnt_out = int(ord_res.get("freeroll_contracts") or 0)
+            run_cnt_out = int(ord_res.get("runner_contracts") or 0)
+
             unrl_init = (
-                round(cnt_i * (float(cur_bid) / 100.0) - actual_cost, 2)
+                round(exec_cnt * (float(cur_bid) / 100.0) - actual_cost, 2)
                 if cur_bid is not None
                 else 0.0
             )
             journal_legs.append(
                 {
+                    "bucket_index": plan_lg.get("bucket_index"),
                     "role": plan_lg["role"],
                     "role_label": plan_lg["role_label"],
                     "weight_pct": int(plan_lg.get("weight_pct") or 0),
+                    "entry_mode": entry_mode_val,
+                    "exit_strategy": ord_res.get("exit_strategy") or plan_lg.get("exit_strategy"),
                     "order_id": oid,
+                    "maker_order_id": ord_res.get("maker_order_id"),
+                    "taker_order_id": ord_res.get("taker_order_id"),
                     "auto_tp_order_id": tp_oid,
                     "ticker": tkr,
                     "strike_display": plan_lg["strike_display"],
@@ -2041,13 +2214,19 @@ class AutoPilotScheduler:
                     "floor_strike": plan_lg.get("floor_strike"),
                     "cap_strike": plan_lg.get("cap_strike"),
                     "side": side,
-                    "raw_contracts": int(plan_lg.get("raw_contracts") or cnt_i),
-                    "contracts": cnt_i,
+                    "raw_contracts": int(plan_lg.get("raw_contracts") or exec_cnt),
+                    "contracts": exec_cnt,
+                    "filled_contracts": filled_cnt,
+                    "freeroll_contracts": fr_cnt_out,
+                    "runner_contracts": run_cnt_out,
+                    "auto_tp_contracts": tp_cnt_out if tp_c_out is not None else 0,
                     "entry_price_cents": actual_p,
+                    "spread_cents": _clean_opt_num(plan_lg.get("spread_cents"), 2),
                     "fair_cents": _clean_num(plan_lg.get("fair_cents"), 50.0, 2),
                     "win_twins": int(plan_lg.get("win_twins") or 0),
                     "total_twins": int(plan_lg.get("total_twins") or 0),
                     "net_edge_cents": _clean_num(plan_lg.get("net_edge_cents"), 0.0, 2),
+                    "ev_per_dollar": _clean_num(plan_lg.get("ev_per_dollar"), 0.0, 4),
                     "raw_quarter_kelly_pct": _clean_num(plan_lg.get("raw_quarter_kelly_pct"), 0.0, 2),
                     "adjusted_quarter_kelly_pct": _clean_num(
                         plan_lg.get("adjusted_quarter_kelly_pct") or plan_lg.get("quarter_kelly_pct"),
@@ -2056,8 +2235,8 @@ class AutoPilotScheduler:
                     ),
                     "fee_dollars": actual_fee,
                     "total_cost_usd": actual_cost,
-                    "max_payout_usd": round(float(cnt_i), 2),
-                    "auto_tp_cents": pay_lg.get("auto_tp_cents"),
+                    "max_payout_usd": round(float(exec_cnt), 2),
+                    "auto_tp_cents": tp_c_out,
                     "current_bid_cents": _clean_opt_num(cur_bid, 2),
                     "exit_price_cents": None,
                     "exit_fee_usd": 0.0,
@@ -2070,6 +2249,27 @@ class AutoPilotScheduler:
                 }
             )
 
+        if not journal_legs:
+            # All live legs finished with 0 filled & 0 resting (e.g. ask jumped > 62¢ during Maker window) -> do NOT burn day lock!
+            reason_retry = (
+                f"در حین ورود Maker-First قیمت Ask به بالای سقف ۶۲¢ پرش کرد و ۰ قرارداد پر شد؛ "
+                f"قفل روز نسوخت و در تیک بعدی بررسی می‌شود."
+            )
+            base_report["status"] = "WAITING_FOR_EDGE"
+            base_report["status_label_fa"] = STATUS_LABELS_FA["WAITING_FOR_EDGE"]
+            base_report["exit_reason_fa"] = reason_retry
+            base_report["is_locked_final"] = False
+            base_report["decision_log"].append(f"[{now_et_str}] {reason_retry}")
+            self._upsert_report(reports, base_report)
+            return {
+                "action": "WAITING_FOR_EDGE",
+                "report_id": report_id,
+                "is_locked_final": False,
+                "target_date": target_date,
+                "event_ticker": event_ticker,
+                "message": reason_retry,
+            }
+
         base_report["legs"] = journal_legs
         base_report["status"] = "OPEN"
         base_report["status_label_fa"] = STATUS_LABELS_FA["OPEN"]
@@ -2078,15 +2278,21 @@ class AutoPilotScheduler:
         self._recompute_report_aggregates(base_report, dt_now)
         legs_desc = " + ".join(
             f"{lg['contracts']}× {lg['side']} {lg['ticker']} @ {lg['entry_price_cents']}¢"
-            + (f" (TP:{lg['auto_tp_cents']}¢)" if lg.get("auto_tp_cents") else "")
+            + (
+                f" (Free-Roll:{lg['freeroll_contracts']}×@{lg['auto_tp_cents']}¢ + Runner:{lg['runner_contracts']}×)"
+                if lg.get("role") == "anchor_atm" and lg.get("auto_tp_cents")
+                else (f" (TP:{lg['auto_tp_cents']}¢)" if lg.get("auto_tp_cents") else "")
+            )
             for lg in journal_legs
         )
+        wf_tag = " · بازتوزیع آبشاری" if base_report["waterfall_reallocated"] else ""
         entry_msg = (
-            f"ورود خودکار اتوپایلوت ۲۴/۷ بیت‌کوین ({exec_mode}) انجام شد: {legs_desc} · "
-            f"ضریب توافق {eff_cs.get('effective_multiplier', 1.0):.2f}x (باربل {eff_cs.get('barbell_split_label')}) · "
+            f"ورود خودکار استراتژی ۴ بیت‌کوین ({exec_mode}) انجام شد: {legs_desc} · "
+            f"ضریب توافق {eff_cs.get('effective_multiplier', 1.0):.2f}x "
+            f"(چینش {base_report['strategy_split_label']}{wf_tag}) · "
             f"هزینه کل: ${base_report['total_cost_usd']:.2f}."
         )
-        base_report["exit_reason_fa"] = "پوزیشن فعال — در انتظار رسیدن به Auto-TP یا تسویه ساعت ۱۷:۰۰ نیویورک"
+        base_report["exit_reason_fa"] = "پوزیشن فعال استراتژی ۴ — در انتظار خروج Free-Roll یا تسویه ساعت ۱۷:۰۰ نیویورک"
         base_report["decision_log"].append(f"[{now_et_str}] {entry_msg}")
 
         self._upsert_report(reports, base_report)
@@ -2105,23 +2311,28 @@ class AutoPilotScheduler:
             "target_day": target_day_name,
             "event_ticker": event_ticker,
             "legs_count": len(journal_legs),
+            "strategy_split_label": base_report["strategy_split_label"],
+            "waterfall_reallocated": base_report["waterfall_reallocated"],
             "total_cost_usd": base_report["total_cost_usd"],
             "message": entry_msg,
         }
 
     def _upsert_report(self, reports: List[Dict[str, Any]], record: Dict[str, Any]) -> None:
-        rid = record["report_id"]
-        replaced = False
-        for i, item in enumerate(reports):
-            if item.get("report_id") == rid:
-                reports[i] = record
-                replaced = True
-                break
-        if not replaced:
-            reports.insert(0, record)
-        self._save_reports(reports)
+        with self._file_lock:
+            fresh_reports = self._load_reports()
+            rid = record["report_id"]
+            replaced = False
+            for i, item in enumerate(fresh_reports):
+                if item.get("report_id") == rid:
+                    fresh_reports[i] = record
+                    replaced = True
+                    break
+            if not replaced:
+                fresh_reports.insert(0, record)
+            reports[:] = fresh_reports
+            self._save_reports(fresh_reports)
 
-    # ---- Manual One-Click Order / Barbell Auto-Journaling (`source = "MANUAL"`) ----
+    # ---- Manual One-Click Order / Strategy 4 / Barbell Auto-Journaling (`source = "MANUAL"`) ----
     def record_manual_trade_report(
         self,
         *,
@@ -2135,217 +2346,257 @@ class AutoPilotScheduler:
     ) -> Optional[Dict[str, Any]]:
         if not legs_input or not order_results:
             return None
-        dt_now = datetime.datetime.now(datetime.timezone.utc)
-        now_iso = dt_now.isoformat()
-        now_et_str = _format_et_str(dt_now)
-        exec_mode = "LIVE" if str(mode or "dry_run").strip().lower() == "live" else "DRY_RUN"
+        with self._cycle_thread_lock:
+            dt_now = datetime.datetime.now(datetime.timezone.utc)
+            now_iso = dt_now.isoformat()
+            now_et_str = _format_et_str(dt_now)
+            exec_mode = "LIVE" if str(mode or "dry_run").strip().lower() == "live" else "DRY_RUN"
 
-        first_tkr = str(legs_input[0].get("ticker") or "").strip().upper()
-        event_ticker = extract_event_ticker_from_market_ticker(first_tkr)
-        series_ticker = event_ticker.split("-", 1)[0] if "-" in event_ticker else "KXBTCD"
+            first_tkr = str(legs_input[0].get("ticker") or "").strip().upper()
+            event_ticker = extract_event_ticker_from_market_ticker(first_tkr)
+            series_ticker = event_ticker.split("-", 1)[0] if "-" in event_ticker else "KXBTCD"
 
-        prof, pq_path = self._resolve_active_profile_and_parquet()
-        eff_tf = (
-            "weekly"
-            if (timeframe == "weekly" or (timeframe is None and series_ticker == "KXBTCW"))
-            else "daily"
-        )
-
-        chains_state = self.storage.load_chains_state(timeframe=eff_tf)
-        all_list = chains_state.get("all_chains") or chains_state.get("chains") or []
-        req_cid = chain_id or chains_state["active_chain_id"]
-        target_chain = next(
-            (c for c in all_list if c["id"] == req_cid),
-            chains_state["active_chain"],
-        )
-        ens_id = str(target_chain["id"]) if target_chain.get("is_ensemble") else None
-        fallback_builtin = next(
-            (c for c in chains_state["chains"] if c.get("locked_builtin") and not c.get("is_ensemble")),
-            target_chain,
-        )
-        steps = (
-            fallback_builtin["steps"]
-            if (target_chain.get("is_empty") and not target_chain.get("steps"))
-            else target_chain["steps"]
-        )
-
-        ev_sd, _ = extract_ny_settlement_date_and_time({}, event_ticker=event_ticker)
-        eff_date = target_date or ev_sd
-
-        auto_res: Optional[Dict[str, Any]] = None
-        try:
-            auto_res = self.smart_engine.run_auto_for_target(
-                profile_id=prof["id"],
-                parquet_path=pq_path,
-                conn=None,
-                tbl="",
-                target_date=eff_date,
-                chain_steps=steps,
-                min_samples=int(target_chain.get("min_samples", 4 if eff_tf == "weekly" else 5)),
-                max_cap=target_chain.get("max_cap"),
-                include_today=False,
-                order_mode=str(target_chain.get("order_mode") or "priority"),
-                timeframe=eff_tf,
-                reference_chains=chains_state["chains"],
-                ensemble_id=ens_id,
-                consensus_sizing_enabled=True,
-            )
-            eff_date = auto_res["target_date"]
-        except Exception:
-            auto_res = None
-
-        kt = (auto_res or {}).get("kalshi_targets") or {}
-        cs = (auto_res or {}).get("consensus_sizing") or kt.get("consensus_sizing") or {}
-        eff_dir = str(predicted_dir or (auto_res or {}).get("predicted_dir") or "UP").upper()
-        rec_side = "NO" if eff_dir == "DOWN" else "YES"
-        member_votes = self._extract_member_votes_snapshot(auto_res) if auto_res else []
-        target_day_name = str(((auto_res or {}).get("target_row") or {}).get("day") or "")
-
-        journal_legs: List[Dict[str, Any]] = []
-        for idx, (pay_lg, ord_res) in enumerate(zip(legs_input, order_results), start=1):
-            tkr = str(pay_lg.get("ticker") or "")
-            side = str(pay_lg.get("side") or rec_side).upper()
-            cnt_i = max(1, int(pay_lg.get("count") or 1))
-            role = str(pay_lg.get("role") or ("manual_single" if len(legs_input) == 1 else f"barbell_leg_{idx}"))
-            role_lbl = (
-                "سفارش تک‌کلیکی دستی"
-                if len(legs_input) == 1
-                else ("پایه ۱ · لنگر امن (دستی)" if "anchor" in role else "پایه ۲ · اسنایپر (دستی)")
+            prof, pq_path = self._resolve_active_profile_and_parquet()
+            eff_tf = (
+                "weekly"
+                if (timeframe == "weekly" or (timeframe is None and series_ticker == "KXBTCW"))
+                else "daily"
             )
 
-            if exec_mode == "DRY_RUN":
-                rec = ord_res.get("order") or {}
-                oid = str(rec.get("order_id") or "")
-                tp_oid = None
-                p_c = int(rec.get("price_cents") or pay_lg.get("price_cents") or 50)
-                fee_d = _clean_num(rec.get("fee_dollars"), 0.0, 2)
-                cost_d = _clean_num(rec.get("total_cost_usd"), round(cnt_i * (p_c / 100.0) + fee_d, 2), 2)
-                l_stat = "RESTING" if rec.get("status") == "resting" else "OPEN"
-                net_e = _clean_num(rec.get("net_edge_cents"), 0.0, 2)
-            else:
-                oid = str(ord_res.get("order_id") or "")
-                tp_resp_obj = (ord_res.get("auto_tp_order") or {}).get("response") or {}
-                tp_ord = tp_resp_obj.get("order") if isinstance(tp_resp_obj.get("order"), dict) else tp_resp_obj
-                tp_oid = str(tp_ord.get("order_id") or "") or None
-                p_c = int(pay_lg.get("price_cents") or 50)
-                fee_d = 0.0
-                cost_d = round(cnt_i * (p_c / 100.0), 2)
-                l_stat = "OPEN" if int(ord_res.get("fill_count") or 0) > 0 else "RESTING"
-                net_e = 0.0
-
-            fl_s = pay_lg.get("floor_strike")
-            cp_s = pay_lg.get("cap_strike")
-            st_t = str(pay_lg.get("strike_type") or "greater")
-            if st_t == "between" and fl_s is not None and cp_s is not None:
-                st_disp = f"${float(fl_s):,.2f} – ${float(cp_s):,.2f}"
-            elif fl_s is not None:
-                st_disp = f"> ${float(fl_s):,.2f}"
-            else:
-                st_disp = tkr
-
-            journal_legs.append(
-                {
-                    "role": role,
-                    "role_label": role_lbl,
-                    "weight_pct": round(100 / max(1, len(legs_input))),
-                    "order_id": oid,
-                    "auto_tp_order_id": tp_oid,
-                    "ticker": tkr,
-                    "strike_display": st_disp,
-                    "strike_type": st_t,
-                    "floor_strike": _clean_opt_num(fl_s, 2),
-                    "cap_strike": _clean_opt_num(cp_s, 2),
-                    "side": side,
-                    "raw_contracts": cnt_i,
-                    "contracts": cnt_i,
-                    "entry_price_cents": p_c,
-                    "fair_cents": _clean_num(pay_lg.get("fair_cents"), 50.0, 2),
-                    "win_twins": int(pay_lg.get("win_twins") or 0),
-                    "total_twins": int(pay_lg.get("total_twins") or 0),
-                    "net_edge_cents": net_e,
-                    "raw_quarter_kelly_pct": 0.0,
-                    "adjusted_quarter_kelly_pct": 0.0,
-                    "fee_dollars": fee_d,
-                    "total_cost_usd": cost_d,
-                    "max_payout_usd": round(float(cnt_i), 2),
-                    "auto_tp_cents": int(pay_lg["auto_tp_cents"]) if pay_lg.get("auto_tp_cents") else None,
-                    "current_bid_cents": None,
-                    "exit_price_cents": None,
-                    "exit_fee_usd": 0.0,
-                    "payout_usd": None,
-                    "unrealized_pnl_usd": 0.0,
-                    "realized_pnl_usd": None,
-                    "leg_status": l_stat,
-                    "settlement_btc_price": None,
-                    "exited_at": None,
-                }
+            chains_state = self.storage.load_chains_state(timeframe=eff_tf)
+            all_list = chains_state.get("all_chains") or chains_state.get("chains") or []
+            req_cid = chain_id or chains_state["active_chain_id"]
+            target_chain = next(
+                (c for c in all_list if c["id"] == req_cid),
+                chains_state["active_chain"],
+            )
+            ens_id = str(target_chain["id"]) if target_chain.get("is_ensemble") else None
+            fallback_builtin = next(
+                (c for c in chains_state["chains"] if c.get("locked_builtin") and not c.get("is_ensemble")),
+                target_chain,
+            )
+            steps = (
+                fallback_builtin["steps"]
+                if (target_chain.get("is_empty") and not target_chain.get("steps"))
+                else target_chain["steps"]
             )
 
-        rep_date = str(eff_date or dt_now.astimezone(NY_TZ).strftime("%Y-%m-%d"))
-        report_id = f"rep-man-{rep_date.replace('-', '')}-{uuid.uuid4().hex[:8]}"
-        manual_report: Dict[str, Any] = {
-            "report_id": report_id,
-            "idempotency_key": f"manual:{eff_tf}:{rep_date}:{event_ticker}:{exec_mode}:{uuid.uuid4().hex[:6]}",
-            "is_locked_final": True,
-            "created_at_utc": now_iso,
-            "created_at_et": now_et_str,
-            "updated_at_utc": now_iso,
-            "updated_at_et": now_et_str,
-            "closed_at_utc": None,
-            "closed_at_et": None,
-            "source": "MANUAL",
-            "trigger_source": "MANUAL_PANEL",
-            "execution_mode": exec_mode,
-            "profile_id": prof["id"],
-            "timeframe": eff_tf,
-            "target_date": rep_date,
-            "target_day": target_day_name,
-            "event_settlement_date": ev_sd or rep_date,
-            "window_anchor_date": (ev_sd or rep_date) if eff_tf == "weekly" else rep_date,
-            "event_ticker": event_ticker,
-            "series_ticker": series_ticker,
-            "configured_chain_id": str(target_chain["id"]),
-            "auto_top1_meta": None,
-            "chain_id": str(target_chain["id"]),
-            "chain_name": str(target_chain["name"]),
-            "is_ensemble": bool((auto_res or {}).get("is_ensemble")),
-            "predicted_dir": eff_dir,
-            "recommended_side": rec_side,
-            "unique_twins_count": int((auto_res or {}).get("final_count") or 0),
-            "up_twins": int((auto_res or {}).get("up_count") or 0),
-            "down_twins": int((auto_res or {}).get("down_count") or 0),
-            "confidence_pct": _clean_num((auto_res or {}).get("win_rate_pct"), 0.0, 2),
-            "base_price": _clean_num(kt.get("base_price"), 0.0, 2),
-            "base_price_source": str(kt.get("base_price_source") or "latest_settled_close"),
-            "implied_spot_price": None,
-            "tp1": self._compact_target_level(kt.get("tp1")),
-            "tp2": self._compact_target_level(kt.get("tp2")),
-            "tp3": self._compact_target_level(kt.get("tp3")),
-            "adverse_bound": self._compact_target_level(kt.get("adverse_bound")),
-            "consensus_sizing": cs,
-            "member_votes": member_votes,
-            "best_candidate_snapshot": None,
-            "legs": journal_legs,
-            "total_contracts": 0,
-            "total_cost_usd": 0.0,
-            "total_fee_usd": 0.0,
-            "open_exposure_usd": 0.0,
-            "unrealized_pnl_usd": 0.0,
-            "realized_pnl_usd": None,
-            "net_pnl_usd": 0.0,
-            "roi_pct": 0.0,
-            "settlement_btc_price": None,
-            "status": "OPEN",
-            "status_label_fa": STATUS_LABELS_FA["OPEN"],
-            "exit_reason_fa": "پوزیشن دستی ثبت‌شده — در انتظار Auto-TP یا تسویه ساعت ۱۷:۰۰ نیویورک",
-            "decision_log": [
-                f"[{now_et_str}] سفارش دستی کاربر ({exec_mode}) از پنل کالشی روی {event_ticker} ثبت شد."
-            ],
-        }
-        self._recompute_report_aggregates(manual_report, dt_now)
-        reports = self._load_reports()
-        self._upsert_report(reports, manual_report)
-        return manual_report
+            ev_sd, _ = extract_ny_settlement_date_and_time({}, event_ticker=event_ticker)
+            eff_date = target_date or ev_sd
+
+            auto_res: Optional[Dict[str, Any]] = None
+            try:
+                auto_res = self.smart_engine.run_auto_for_target(
+                    profile_id=prof["id"],
+                    parquet_path=pq_path,
+                    conn=None,
+                    tbl="",
+                    target_date=eff_date,
+                    chain_steps=steps,
+                    min_samples=int(target_chain.get("min_samples", 4 if eff_tf == "weekly" else 5)),
+                    max_cap=target_chain.get("max_cap"),
+                    include_today=False,
+                    order_mode=str(target_chain.get("order_mode") or "priority"),
+                    timeframe=eff_tf,
+                    reference_chains=chains_state["chains"],
+                    ensemble_id=ens_id,
+                    consensus_sizing_enabled=True,
+                )
+                eff_date = auto_res["target_date"]
+            except Exception:
+                auto_res = None
+
+            kt = (auto_res or {}).get("kalshi_targets") or {}
+            cs = (auto_res or {}).get("consensus_sizing") or kt.get("consensus_sizing") or {}
+            eff_dir = str(predicted_dir or (auto_res or {}).get("predicted_dir") or "UP").upper()
+            rec_side = "NO" if eff_dir == "DOWN" else "YES"
+            member_votes = self._extract_member_votes_snapshot(auto_res) if auto_res else []
+            target_day_name = str(((auto_res or {}).get("target_row") or {}).get("day") or "")
+
+            journal_legs: List[Dict[str, Any]] = []
+            for idx, (pay_lg, ord_res) in enumerate(zip(legs_input, order_results), start=1):
+                tkr = str(pay_lg.get("ticker") or "")
+                side = str(pay_lg.get("side") or rec_side).upper()
+                if "filled_contracts" in ord_res and ord_res["filled_contracts"] is not None:
+                    raw_filled = int(ord_res["filled_contracts"])
+                    raw_rem = int(ord_res.get("remaining_count") or 0)
+                    if exec_mode == "LIVE" and raw_filled <= 0 and raw_rem <= 0:
+                        continue
+                    cnt_i = max(1, raw_filled if raw_filled > 0 else raw_rem)
+                else:
+                    cnt_i = max(1, int(pay_lg.get("count") or 1))
+                role = str(pay_lg.get("role") or ("manual_single" if len(legs_input) == 1 else f"barbell_leg_{idx}"))
+                if pay_lg.get("role_label"):
+                    role_lbl = str(pay_lg["role_label"])
+                elif len(legs_input) == 1:
+                    role_lbl = "سفارش تک‌کلیکی دستی"
+                elif role == "anchor_atm" or "anchor" in role:
+                    role_lbl = "پله ۱ · Anchor ATM (دستی)"
+                elif role == "convex_runner":
+                    role_lbl = "پله ۳ · Convex Runner (دستی)"
+                else:
+                    role_lbl = "پله ۲ · Accelerator / Sniper (دستی)"
+
+                if exec_mode == "DRY_RUN":
+                    rec = ord_res.get("order") or {}
+                    oid = str(rec.get("order_id") or ord_res.get("order_id") or "")
+                    tp_oid = None
+                    p_c = int(rec.get("price_cents") or pay_lg.get("price_cents") or 50)
+                    fee_d = _clean_num(rec.get("fee_dollars"), 0.0, 2)
+                    cost_d = _clean_num(rec.get("total_cost_usd"), round(cnt_i * (p_c / 100.0) + fee_d, 2), 2)
+                    l_stat = "RESTING" if rec.get("status") == "resting" else "OPEN"
+                    net_e = _clean_num(rec.get("net_edge_cents"), 0.0, 2)
+                else:
+                    oid = str(ord_res.get("order_id") or "")
+                    tp_resp_obj = (ord_res.get("auto_tp_order") or {}).get("response") or {}
+                    tp_ord = tp_resp_obj.get("order") if isinstance(tp_resp_obj.get("order"), dict) else tp_resp_obj
+                    tp_oid = str(tp_ord.get("order_id") or "") or None
+                    p_c = int(ord_res.get("avg_entry_price_cents") or pay_lg.get("price_cents") or 50)
+                    fee_d = _clean_num(ord_res.get("fee_dollars"), 0.0, 2)
+                    cost_d = _clean_num(ord_res.get("total_cost_usd"), round(cnt_i * (p_c / 100.0), 2), 2)
+                    l_stat = "OPEN" if int(ord_res.get("fill_count") or 0) > 0 else "RESTING"
+                    net_e = 0.0
+
+                fl_s = pay_lg.get("floor_strike")
+                cp_s = pay_lg.get("cap_strike")
+                st_t = str(pay_lg.get("strike_type") or "greater")
+                if st_t == "between" and fl_s is not None and cp_s is not None:
+                    st_disp = f"${float(fl_s):,.2f} – ${float(cp_s):,.2f}"
+                elif fl_s is not None:
+                    st_disp = f"> ${float(fl_s):,.2f}"
+                else:
+                    st_disp = tkr
+
+                fair_c_val = _clean_num(pay_lg.get("fair_cents"), 50.0, 2)
+                ev_met = compute_strategy4_ev_metrics(
+                    q_model=fair_c_val / 100.0,
+                    ask_cents=p_c,
+                    contracts=cnt_i,
+                )
+                tp_val = (
+                    ord_res.get("auto_tp_cents")
+                    if ord_res.get("auto_tp_cents") is not None
+                    else (int(pay_lg["auto_tp_cents"]) if pay_lg.get("auto_tp_cents") else None)
+                )
+                tp_cnt_val = (
+                    int(ord_res["auto_tp_contracts"])
+                    if ord_res.get("auto_tp_contracts") is not None
+                    else (cnt_i if tp_val is not None else 0)
+                )
+
+                journal_legs.append(
+                    {
+                        "role": role,
+                        "role_label": role_lbl,
+                        "weight_pct": int(pay_lg.get("weight_pct") or round(100 / max(1, len(legs_input)))),
+                        "entry_mode": str(ord_res.get("entry_mode") or ("DRY_RUN" if exec_mode == "DRY_RUN" else "TAKER")),
+                        "exit_strategy": str(ord_res.get("exit_strategy") or ("AUTO_TP" if tp_val is not None else "HOLD_TO_SETTLEMENT")),
+                        "order_id": oid,
+                        "auto_tp_order_id": tp_oid,
+                        "ticker": tkr,
+                        "strike_display": st_disp,
+                        "strike_type": st_t,
+                        "floor_strike": _clean_opt_num(fl_s, 2),
+                        "cap_strike": _clean_opt_num(cp_s, 2),
+                        "side": side,
+                        "raw_contracts": cnt_i,
+                        "contracts": cnt_i,
+                        "filled_contracts": cnt_i,
+                        "freeroll_contracts": int(ord_res.get("freeroll_contracts") or 0),
+                        "runner_contracts": int(ord_res.get("runner_contracts") or (cnt_i if tp_val is None else 0)),
+                        "auto_tp_contracts": tp_cnt_val,
+                        "entry_price_cents": p_c,
+                        "fair_cents": fair_c_val,
+                        "win_twins": int(pay_lg.get("win_twins") or 0),
+                        "total_twins": int(pay_lg.get("total_twins") or 0),
+                        "net_edge_cents": net_e if net_e != 0.0 else _clean_num(ev_met["net_edge_cents"], 0.0, 2),
+                        "ev_per_dollar": _clean_num(ev_met["ev_per_dollar"], 0.0, 4),
+                        "raw_quarter_kelly_pct": 0.0,
+                        "adjusted_quarter_kelly_pct": 0.0,
+                        "fee_dollars": fee_d,
+                        "total_cost_usd": cost_d,
+                        "max_payout_usd": round(float(cnt_i), 2),
+                        "auto_tp_cents": tp_val,
+                        "current_bid_cents": None,
+                        "exit_price_cents": None,
+                        "exit_fee_usd": 0.0,
+                        "payout_usd": None,
+                        "unrealized_pnl_usd": 0.0,
+                        "realized_pnl_usd": None,
+                        "leg_status": l_stat,
+                        "settlement_btc_price": None,
+                        "exited_at": None,
+                    }
+                )
+
+            if not journal_legs:
+                return None
+
+            rep_date = str(eff_date or dt_now.astimezone(NY_TZ).strftime("%Y-%m-%d"))
+            report_id = f"rep-man-{rep_date.replace('-', '')}-{uuid.uuid4().hex[:8]}"
+            manual_report: Dict[str, Any] = {
+                "report_id": report_id,
+                "idempotency_key": f"manual:{eff_tf}:{rep_date}:{event_ticker}:{exec_mode}:{uuid.uuid4().hex[:6]}",
+                "is_locked_final": True,
+                "created_at_utc": now_iso,
+                "created_at_et": now_et_str,
+                "updated_at_utc": now_iso,
+                "updated_at_et": now_et_str,
+                "closed_at_utc": None,
+                "closed_at_et": None,
+                "source": "MANUAL",
+                "trigger_source": "MANUAL_PANEL",
+                "execution_mode": exec_mode,
+                "profile_id": prof["id"],
+                "timeframe": eff_tf,
+                "target_date": rep_date,
+                "target_day": target_day_name,
+                "event_settlement_date": ev_sd or rep_date,
+                "window_anchor_date": (ev_sd or rep_date) if eff_tf == "weekly" else rep_date,
+                "event_ticker": event_ticker,
+                "series_ticker": series_ticker,
+                "configured_chain_id": str(target_chain["id"]),
+                "auto_top1_meta": None,
+                "chain_id": str(target_chain["id"]),
+                "chain_name": str(target_chain["name"]),
+                "is_ensemble": bool((auto_res or {}).get("is_ensemble")),
+                "predicted_dir": eff_dir,
+                "recommended_side": rec_side,
+                "unique_twins_count": int((auto_res or {}).get("final_count") or 0),
+                "up_twins": int((auto_res or {}).get("up_count") or 0),
+                "down_twins": int((auto_res or {}).get("down_count") or 0),
+                "confidence_pct": _clean_num((auto_res or {}).get("win_rate_pct"), 0.0, 2),
+                "base_price": _clean_num(kt.get("base_price"), 0.0, 2),
+                "base_price_source": str(kt.get("base_price_source") or "latest_settled_close"),
+                "implied_spot_price": None,
+                "tp1": self._compact_target_level(kt.get("tp1")),
+                "tp2": self._compact_target_level(kt.get("tp2")),
+                "tp3": self._compact_target_level(kt.get("tp3")),
+                "adverse_bound": self._compact_target_level(kt.get("adverse_bound")),
+                "consensus_sizing": cs,
+                "member_votes": member_votes,
+                "best_candidate_snapshot": None,
+                "legs": journal_legs,
+                "total_contracts": 0,
+                "total_cost_usd": 0.0,
+                "total_fee_usd": 0.0,
+                "open_exposure_usd": 0.0,
+                "unrealized_pnl_usd": 0.0,
+                "realized_pnl_usd": None,
+                "net_pnl_usd": 0.0,
+                "roi_pct": 0.0,
+                "settlement_btc_price": None,
+                "status": "OPEN",
+                "status_label_fa": STATUS_LABELS_FA["OPEN"],
+                "exit_reason_fa": "پوزیشن دستی ثبت‌شده — در انتظار Free-Roll / Auto-TP یا تسویه ساعت ۱۷:۰۰ نیویورک",
+                "decision_log": [
+                    f"[{now_et_str}] سفارش دستی کاربر ({exec_mode}) از پنل کالشی روی {event_ticker} ثبت شد."
+                ],
+            }
+            self._recompute_report_aggregates(manual_report, dt_now)
+            reports = self._load_reports()
+            self._upsert_report(reports, manual_report)
+            return manual_report
 
     # ---- Status, KPI Summary, Querying & 3-Sheet Excel (.xlsx) Export ----
     def get_status(self) -> Dict[str, Any]:
@@ -2683,6 +2934,10 @@ class AutoPilotScheduler:
             "Unrealized_PnL_USD",
             "Realized_PnL_USD",
             "Settlement_BTC_Price",
+            "Entry_Mode",
+            "EV_Per_Dollar",
+            "FreeRoll_Contracts",
+            "Runner_Contracts",
         ]
         ws_legs.append(leg_headers)
         for col_idx in range(1, len(leg_headers) + 1):
@@ -2711,7 +2966,7 @@ class AutoPilotScheduler:
                     cs.get("tier"),
                     cs.get("vote_ratio") or cs.get("vote_ratio_label"),
                     cs.get("effective_multiplier"),
-                    cs.get("barbell_split_label"),
+                    r.get("strategy_split_label") or cs.get("barbell_split_label"),
                     r.get("base_price"),
                     (r.get("tp1") or {}).get("price"),
                     (r.get("tp2") or {}).get("price"),
@@ -2763,6 +3018,10 @@ class AutoPilotScheduler:
                         lg.get("unrealized_pnl_usd"),
                         lg.get("realized_pnl_usd"),
                         lg.get("settlement_btc_price"),
+                        lg.get("entry_mode"),
+                        lg.get("ev_per_dollar"),
+                        lg.get("freeroll_contracts"),
+                        lg.get("runner_contracts"),
                     ]
                 )
 

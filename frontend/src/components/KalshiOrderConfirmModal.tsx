@@ -45,14 +45,20 @@ export interface SingleOrderDraft {
 export interface BarbellLegDraft {
   role: string;
   roleLabel: string;
+  weightPct?: number;
   ticker: string;
   strikeDisplay: string;
   side: 'YES' | 'NO';
   count: number;
   priceCents: number;
+  bidCents?: number | null;
   fairCents: number;
   enableAutoTp: boolean;
   autoTpCents: number;
+  freerollContracts?: number;
+  runnerContracts?: number;
+  evPerDollarPct?: number;
+  exitStrategy?: string;
   strikeType?: string | null;
   floorStrike?: number | null;
   capStrike?: number | null;
@@ -64,9 +70,14 @@ export interface BarbellOrderDraft {
   kind: 'barbell';
   targetDate?: string;
   predictedDir?: string;
+  timeframe?: 'daily' | 'weekly';
+  chainId?: string;
   splitLabel?: string;
   consensusBadgeText?: string;
   effectiveMultiplier?: number;
+  useStrategy4?: boolean;
+  autoTpEnabled?: boolean;
+  makerFirstEnabled?: boolean;
   legs: BarbellLegDraft[];
 }
 
@@ -187,12 +198,20 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
           confirm_live: isLive,
           target_date: draft.targetDate,
           predicted_dir: draft.predictedDir,
+          timeframe: draft.timeframe,
+          chain_id: draft.chainId,
+          use_strategy4: draft.useStrategy4 ?? false,
+          auto_tp_enabled: draft.autoTpEnabled ?? true,
+          maker_first_enabled: draft.makerFirstEnabled ?? true,
           legs: draft.legs.map((lg) => ({
             role: lg.role,
+            role_label: lg.roleLabel,
+            weight_pct: lg.weightPct,
             ticker: lg.ticker,
             side: lg.side,
             count: lg.count,
             price_cents: lg.priceCents,
+            bid_cents: lg.bidCents ?? null,
             time_in_force: 'good_till_canceled',
             auto_tp_cents: lg.enableAutoTp ? lg.autoTpCents : null,
             strike_type: lg.strikeType,
@@ -515,11 +534,14 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
             </>
             )
           ) : (
-            /* Dynamic Consensus-Scaled Barbell Summary */
+            /* Dynamic Consensus-Scaled Barbell / Strategy 4 Hybrid + Free-Roll Summary */
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-extrabold text-slate-800">
-                  خلاصه سبد باربل {draft.splitLabel ? `(${draft.splitLabel})` : ''} · {draft.legs.length} پایه فعال هم‌جهت با سیگنال{' '}
+                  {draft.useStrategy4
+                    ? `خلاصه سبد استراتژی ۴ · هیبرید تطبیقی ${draft.splitLabel ? `(${draft.splitLabel})` : ''} + خروج Free-Roll`
+                    : `خلاصه سبد باربل ${draft.splitLabel ? `(${draft.splitLabel})` : ''}`}{' '}
+                  · {draft.legs.length} پله فعال هم‌جهت با سیگنال{' '}
                   <span className="font-mono">{draft.predictedDir}</span>:
                 </div>
                 {draft.consensusBadgeText && (
@@ -528,6 +550,23 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                   </span>
                 )}
               </div>
+
+              {draft.useStrategy4 && (
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50/75 px-3 py-2 text-[11px] font-bold text-indigo-950 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    🛡️ قفل سخت <span className="font-mono ltr-num">[14¢..62¢]</span> · فقط استرایک جهت‌دار{' '}
+                    <span className="font-mono">T</span> · رتبه‌بندی <span className="font-mono">EV/$ ≥ +15%</span>
+                  </span>
+                  {isLive && (
+                    <span className="rounded bg-indigo-700 text-white px-2 py-0.5 text-[10px] font-extrabold">
+                      {draft.makerFirstEnabled !== false
+                        ? '⚡ ورود Maker-First (ask - 1¢ ➔ 5s ➔ Cancel ➔ Remainder)'
+                        : 'ورود مستقیم Taker'}
+                    </span>
+                  )}
+                </div>
+              )}
+
               {draft.legs.map((lg) => {
                 const met = computeKalshiFeeAdjustedMetrics({
                   fairCents: lg.fairCents,
@@ -540,14 +579,25 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                   priceCents: lg.priceCents,
                   count: lg.count,
                 });
+                const hasFreeRollSplit =
+                  draft.useStrategy4 &&
+                  lg.role === 'anchor_atm' &&
+                  (lg.freerollContracts ?? 0) > 0;
                 return (
                   <div
                     key={lg.ticker}
                     className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5"
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
                       <span className="font-extrabold text-slate-900">{lg.roleLabel}</span>
-                      <span className="font-mono font-bold text-xs ltr-num">{lg.ticker}</span>
+                      <div className="flex items-center gap-1.5">
+                        {lg.evPerDollarPct !== undefined && (
+                          <span className="rounded bg-emerald-100 border border-emerald-300 text-emerald-900 px-1.5 py-0.5 font-mono text-[10px] font-extrabold ltr-num">
+                            EV/$: +{lg.evPerDollarPct.toFixed(1)}%
+                          </span>
+                        )}
+                        <span className="font-mono font-bold text-xs ltr-num">{lg.ticker}</span>
+                      </div>
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono ltr-num">
                       <span>
@@ -558,11 +608,48 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                         {met.totalCostDollars.toFixed(2)} | Payout: ${met.maxPayoutDollars.toFixed(2)}
                       </span>
                     </div>
+                    {draft.useStrategy4 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] font-bold">
+                        {hasFreeRollSplit ? (
+                          <>
+                            <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-2 py-0.5">
+                              🎯 Free-Roll فروش بازگشت کل سرمایه:{' '}
+                              <span className="font-mono ltr-num">
+                                {lg.freerollContracts}× @ {lg.autoTpCents}¢
+                              </span>
+                            </span>
+                            <span className="rounded bg-emerald-100 border border-emerald-300 text-emerald-950 px-2 py-0.5">
+                              🚀 Runner بدون ریسک تا تسویه ۱۷:۰۰:{' '}
+                              <span className="font-mono ltr-num">
+                                {lg.runnerContracts ?? Math.max(0, lg.count - (lg.freerollContracts ?? 0))}× ➔ $1.00
+                              </span>
+                            </span>
+                          </>
+                        ) : lg.enableAutoTp ? (
+                          <span className="rounded bg-indigo-100 border border-indigo-300 text-indigo-950 px-2 py-0.5">
+                            🚀 سقف سود جهشی (Convex Ceiling):{' '}
+                            <span className="font-mono ltr-num">
+                              {lg.count}× @ {lg.autoTpCents}¢ / $1.00
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="rounded bg-emerald-100 border border-emerald-300 text-emerald-950 px-2 py-0.5">
+                            ✓ نگهداری تا تسویه نقدی ۱۷:۰۰ ($1.00 بدون کارمزد خروج)
+                          </span>
+                        )}
+                      </div>
+                    )}
                     <div className="text-[10px] font-mono text-slate-500 ltr-num flex justify-between">
                       <span>
                         V2: side=&quot;{v2.side}&quot;, price=&quot;{v2.price}&quot;, count=&quot;{v2.count}&quot;
                       </span>
-                      {lg.enableAutoTp && <span className="text-amber-800 font-bold">Auto-TP @ {lg.autoTpCents}¢</span>}
+                      {lg.enableAutoTp && (
+                        <span className="text-amber-800 font-bold">
+                          {hasFreeRollSplit
+                            ? `Free-Roll ${lg.freerollContracts}× @ ${lg.autoTpCents}¢`
+                            : `Auto-TP @ ${lg.autoTpCents}¢`}
+                        </span>
+                      )}
                     </div>
                   </div>
                 );
@@ -585,7 +672,11 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                         : 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
                     }`}
                   >
-                    <span>جمع کل هزینه سبد باربل (شامل کارمزد کالشی):</span>
+                    <span>
+                      {draft.useStrategy4
+                        ? 'جمع کل هزینه سبد استراتژی ۴ (شامل کارمزد کالشی):'
+                        : 'جمع کل هزینه سبد باربل (شامل کارمزد کالشی):'}
+                    </span>
                     <span className="font-mono font-extrabold ltr-num">
                       ${totalOutlay.toFixed(2)} / سقف مجاز ${maxOrderUsd.toFixed(2)}
                     </span>

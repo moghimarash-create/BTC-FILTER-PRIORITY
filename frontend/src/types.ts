@@ -1249,6 +1249,11 @@ export interface KalshiLiveMarketRow {
   no_metrics: KalshiFeeEdgeMetrics;
   signal_side: 'YES' | 'NO';
   signal_metrics: KalshiFeeEdgeMetrics;
+  is_directional_t_strike?: boolean;
+  yes_ev_per_dollar?: number | null;
+  no_ev_per_dollar?: number | null;
+  signal_ev_per_dollar?: number | null;
+  signal_spread_cents?: number | null;
   tags: string[];
 }
 
@@ -1401,6 +1406,97 @@ export interface KalshiBarbellRecommendation {
   total_max_profit_usd?: number;
 }
 
+export interface KalshiStrategy4Leg {
+  bucket_index: number;
+  role: 'anchor_atm' | 'accelerator' | 'convex_runner' | string;
+  role_label: string;
+  bucket_range_cents: [number, number];
+  base_weight_pct: number;
+  weight_pct: number;
+  ticker: string;
+  event_ticker: string;
+  strike_type: string;
+  strike_display: string;
+  floor_strike: number | null;
+  cap_strike: number | null;
+  side: 'YES' | 'NO';
+  price_cents: number;
+  entry_price_cents: number;
+  bid_cents: number;
+  spread_cents: number;
+  fair_cents: number;
+  fair_prob: number;
+  contracts: number;
+  filled_contracts: number;
+  raw_contracts: number;
+  fee_dollars: number;
+  total_cost_usd: number;
+  max_payout_usd: number;
+  max_profit_usd: number;
+  net_edge_cents: number;
+  ev_per_dollar: number;
+  ev_per_dollar_pct: number;
+  raw_quarter_kelly_pct: number;
+  adjusted_quarter_kelly_pct: number;
+  quarter_kelly_pct: number;
+  win_twins: number;
+  total_twins: number;
+  exit_strategy: string;
+  suggested_auto_tp_cents: number;
+  auto_tp_cents: number | null;
+  auto_tp_enabled: boolean;
+  auto_tp_contracts: number;
+  freeroll_contracts: number;
+  planned_freeroll_contracts?: number;
+  runner_contracts: number;
+  planned_runner_contracts?: number;
+  net_proceeds_per_contract?: number;
+}
+
+export interface KalshiStrategy4Recommendation {
+  available: boolean;
+  status_code?: string;
+  strategy: string;
+  strategy_label: string;
+  layout_mode: 'STRONG_3LEG_50_30_20' | 'CAUTIOUS_2LEG_75_25' | string;
+  layout_label_fa: string;
+  template_split_label: string;
+  active_split_label: string;
+  waterfall_reallocated: boolean;
+  empty_buckets: string[];
+  predicted_dir: 'UP' | 'DOWN';
+  side: 'YES' | 'NO';
+  consensus_tier: string;
+  vote_ratio?: string;
+  consensus_badge_text?: string;
+  smart_sizing_enabled: boolean;
+  consensus_multiplier: number;
+  effective_multiplier: number;
+  ask_clamp_range_cents: [number, number];
+  max_spread_cents: number;
+  min_net_edge_cents: number;
+  min_ev_per_dollar: number;
+  effective_budget_usd: number;
+  max_order_usd: number;
+  filter_diagnostics?: {
+    rejected_bracket_count: number;
+    rejected_ask_clamp_count: number;
+    rejected_spread_count: number;
+    rejected_ev_or_edge_count: number;
+    in_clamp_tight_spread_count: number;
+  };
+  legs: KalshiStrategy4Leg[];
+  safe_anchor: KalshiStrategy4Leg | null;
+  sniper_leg: KalshiStrategy4Leg | null;
+  runner_leg: KalshiStrategy4Leg | null;
+  total_contracts: number;
+  total_cost_usd: number;
+  total_fee_usd: number;
+  total_max_payout_usd: number;
+  total_max_profit_usd: number;
+  reason: string | null;
+}
+
 export interface KalshiLiveMarketsResponse {
   ok: boolean;
   profile_id: string;
@@ -1458,6 +1554,7 @@ export interface KalshiLiveMarketsResponse {
   markets: KalshiLiveMarketRow[];
   atm_recommendation?: KalshiAtmRecommendation | null;
   barbell_recommendation: KalshiBarbellRecommendation;
+  strategy4_recommendation?: KalshiStrategy4Recommendation | null;
   fetched_at: string;
 }
 
@@ -1497,9 +1594,13 @@ export interface AutoPilotConfig {
   poll_interval_sec: number;
   min_consensus_level: AutoPilotMinConsensus;
   min_net_edge_cents: number;
+  min_ev_per_dollar?: number;
   max_budget_usd: number;
   consensus_sizing_enabled: boolean;
+  smart_sizing_enabled?: boolean;
   auto_tp_enabled: boolean;
+  maker_first_enabled?: boolean;
+  maker_wait_sec?: number;
   auto_sync_sheets: boolean;
 }
 
@@ -1557,9 +1658,12 @@ export interface DailyReportMemberVote {
 }
 
 export interface DailyReportPositionLeg {
+  bucket_index?: number;
   role: string;
   role_label: string;
   weight_pct: number;
+  entry_mode?: string;
+  exit_strategy?: string;
   order_id: string;
   auto_tp_order_id?: string | null;
   ticker: string;
@@ -1570,11 +1674,17 @@ export interface DailyReportPositionLeg {
   side: 'YES' | 'NO';
   raw_contracts: number;
   contracts: number;
+  filled_contracts?: number;
+  freeroll_contracts?: number;
+  runner_contracts?: number;
+  auto_tp_contracts?: number;
   entry_price_cents: number;
   fair_cents: number;
   win_twins: number;
   total_twins: number;
   net_edge_cents: number;
+  ev_per_dollar?: number;
+  spread_cents?: number | null;
   raw_quarter_kelly_pct: number;
   adjusted_quarter_kelly_pct: number;
   fee_dollars: number;
@@ -1585,6 +1695,10 @@ export interface DailyReportPositionLeg {
   exit_price_cents: number | null;
   exit_fee_usd: number;
   payout_usd: number | null;
+  freeroll_hit?: boolean;
+  freeroll_sold_contracts?: number;
+  runner_open_contracts?: number;
+  freeroll_payout_usd?: number | null;
   unrealized_pnl_usd: number;
   realized_pnl_usd: number | null;
   leg_status: string;
@@ -1639,6 +1753,10 @@ export interface DailyPositionReport {
   tp3: DailyReportCompactLevel | null;
   adverse_bound: DailyReportCompactLevel | null;
   consensus_sizing?: KalshiConsensusSizing | null;
+  strategy_version?: string;
+  strategy_layout_mode?: string;
+  strategy_split_label?: string;
+  waterfall_reallocated?: boolean;
   member_votes: DailyReportMemberVote[];
   best_candidate_snapshot?: {
     ticker: string;
@@ -1647,6 +1765,7 @@ export interface DailyPositionReport {
     ask_cents: number | null;
     fair_cents: number;
     net_edge_cents: number;
+    ev_per_dollar?: number;
     win_twins: number;
     total_twins: number;
   } | null;

@@ -166,9 +166,13 @@ export const DailyReportTab: React.FC<Props> = ({
     poll_interval_sec: 60,
     min_consensus_level: 'CAUTIOUS',
     min_net_edge_cents: 2.0,
+    min_ev_per_dollar: 0.15,
     max_budget_usd: 50.0,
     consensus_sizing_enabled: true,
+    smart_sizing_enabled: true,
     auto_tp_enabled: true,
+    maker_first_enabled: true,
+    maker_wait_sec: 5.0,
     auto_sync_sheets: true,
   });
   const draftLoadedRef = useRef<boolean>(false);
@@ -857,9 +861,11 @@ export const DailyReportTab: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Col 4: Min Net Edge, Max Budget & Safety Switches */}
+          {/* Col 4: Min Net Edge, Max Budget & Strategy 4 Free-Roll / Maker-First Safety Switches */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
-            <div className="font-extrabold text-slate-900">۴. حد نصاب برتری، بودجه و حد سود</div>
+            <div className="font-extrabold text-slate-900">
+              ۴. حد نصاب برتری، بودجه و خروج هوشمند Free-Roll
+            </div>
 
             <div className="grid grid-cols-2 gap-2">
               <div>
@@ -906,6 +912,14 @@ export const DailyReportTab: React.FC<Props> = ({
               </div>
             </div>
 
+            <div className="rounded-lg border border-indigo-200 bg-indigo-50/80 px-2.5 py-1 text-[10px] font-extrabold text-indigo-950">
+              🛡️ قفل <span className="font-mono ltr-num">[14¢..62¢]</span> · اسپرد{' '}
+              <span className="font-mono ltr-num">≤ 12¢</span> · فقط <span className="font-mono">T-Strike</span> ·{' '}
+              <span className="font-mono ltr-num">
+                EV/$ ≥ +{Math.round((configDraft.min_ev_per_dollar ?? 0.15) * 100)}%
+              </span>
+            </div>
+
             <div className="space-y-1 pt-0.5 text-[11px]">
               <label className="flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
                 <input
@@ -915,11 +929,12 @@ export const DailyReportTab: React.FC<Props> = ({
                     setConfigDraft((prev) => ({
                       ...prev,
                       consensus_sizing_enabled: e.target.checked,
+                      smart_sizing_enabled: e.target.checked,
                     }))
                   }
                   className="accent-emerald-600 h-3.5 w-3.5"
                 />
-                <span>ضریب سایز هوشمند توافق (1.00x / 0.80x / 0.50x)</span>
+                <span>هیبرید تطبیقی توافق (3/3: ۵۰/۳۰/۲۰ · 2/3: ۷۵/۲۵ ۰.۵x)</span>
               </label>
 
               <label className="flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
@@ -934,7 +949,23 @@ export const DailyReportTab: React.FC<Props> = ({
                   }
                   className="accent-amber-600 h-3.5 w-3.5"
                 />
-                <span>ثبت خودکار Auto-TP در ارزش منصفانه</span>
+                <span>خروج Free-Roll (بازگشت ۱۰۰٪ اصل از پله ۱ + Runner $1.00)</span>
+              </label>
+
+              <label className="flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="autopilot-maker-first-checkbox"
+                  checked={configDraft.maker_first_enabled !== false}
+                  onChange={(e) =>
+                    setConfigDraft((prev) => ({
+                      ...prev,
+                      maker_first_enabled: e.target.checked,
+                    }))
+                  }
+                  className="accent-indigo-600 h-3.5 w-3.5"
+                />
+                <span>ورود امن Maker-First در LIVE (ask - 1¢ · ۵ ثانیه)</span>
               </label>
 
               <label className="flex items-center gap-1.5 font-bold text-slate-700 cursor-pointer">
@@ -1269,9 +1300,9 @@ export const DailyReportTab: React.FC<Props> = ({
                   <th className="px-2 py-2">ساعت ثبت (ET) و منبع</th>
                   <th className="px-2.5 py-2">فرمول و توافق اعضا</th>
                   <th className="px-2.5 py-2 text-center">سیگنال و تارگت میانه TP2 (روی P₀ ورود)</th>
-                  <th className="px-2 py-2 text-center">ضریب سایز و باربل</th>
+                  <th className="px-2 py-2 text-center">ضریب سایز و چینش</th>
                   <th className="px-2.5 py-2">استرایک‌ها و تعداد قرارداد</th>
-                  <th className="px-2 py-2 text-center">هزینه کل و Auto-TP</th>
+                  <th className="px-2 py-2 text-center">هزینه کل و Free-Roll / TP</th>
                   <th className="px-2.5 py-2 text-center">وضعیت / نحوه خروج</th>
                   <th className="px-2.5 py-2 text-center">سود و زیان / عملیات قفل</th>
                 </tr>
@@ -1281,7 +1312,12 @@ export const DailyReportTab: React.FC<Props> = ({
                   const isExp = expandedReportId === rep.report_id;
                   const isUp = rep.predicted_dir === 'UP';
                   const cs = rep.consensus_sizing;
-                  const splitFa = toPersianDigits(cs?.barbell_split_label || '70/30');
+                  const rawSplitStr =
+                    rep.strategy_split_label || cs?.barbell_split_label || '70/30';
+                  const splitFa = toPersianDigits(rawSplitStr);
+                  const isS4Record = Boolean(
+                    rep.strategy_version || rep.strategy_split_label || rep.legs.length >= 3
+                  );
                   const effMult = cs?.effective_multiplier ?? 1.0;
                   const isClosed =
                     rep.status === 'TP_HIT' ||
@@ -1404,40 +1440,54 @@ export const DailyReportTab: React.FC<Props> = ({
                           )}
                         </td>
 
-                        {/* 5. Consensus Multiplier & Barbell Split */}
+                        {/* 5. Consensus Multiplier & Strategy 4 / Barbell Split */}
                         <td className="px-2 py-2.5 text-center whitespace-nowrap">
                           <div className="font-mono text-xs font-extrabold text-slate-900 ltr-num">
                             {effMult.toFixed(2)}x
                           </div>
                           <div className="text-[10px] font-bold text-amber-900">
-                            باربل {splitFa}
+                            {isS4Record ? `هیبرید ${splitFa}` : `باربل ${splitFa}`}
                           </div>
+                          {rep.waterfall_reallocated && (
+                            <div className="text-[9px] font-extrabold text-indigo-700">
+                              🌊 آبشاری
+                            </div>
+                          )}
                         </td>
 
-                        {/* 6. Strikes & Contracts */}
+                        {/* 6. Strikes & Contracts (1–3 Legs + Free-Roll / Runner Pills) */}
                         <td className="px-2.5 py-2.5 whitespace-nowrap">
                           {rep.legs.length > 0 ? (
                             <div className="space-y-0.5">
-                              {rep.legs.map((lg) => (
-                                <div
-                                  key={`${rep.report_id}-${lg.ticker}-${lg.role}`}
-                                  dir="ltr"
-                                  className="font-mono text-[11px] text-slate-900 ltr-num flex items-center gap-1"
-                                >
-                                  <span className="font-extrabold">{lg.contracts}×</span>
-                                  <span
-                                    className={`px-1 rounded text-[9px] font-extrabold ${
-                                      lg.side === 'YES'
-                                        ? 'bg-emerald-100 text-emerald-900'
-                                        : 'bg-rose-100 text-rose-900'
-                                    }`}
+                              {rep.legs.map((lg, legIdx) => {
+                                const frCnt = lg.freeroll_contracts ?? 0;
+                                const rnCnt = lg.runner_contracts ?? 0;
+                                return (
+                                  <div
+                                    key={`${rep.report_id}-${lg.ticker}-${lg.role}-${legIdx}`}
+                                    dir="ltr"
+                                    className="font-mono text-[11px] text-slate-900 ltr-num flex items-center gap-1 flex-wrap"
                                   >
-                                    {lg.side}
-                                  </span>
-                                  <span className="font-semibold">{lg.strike_display}</span>
-                                  <span className="text-slate-500">@{lg.entry_price_cents}¢</span>
-                                </div>
-                              ))}
+                                    <span className="font-extrabold">{lg.contracts}×</span>
+                                    <span
+                                      className={`px-1 rounded text-[9px] font-extrabold ${
+                                        lg.side === 'YES'
+                                          ? 'bg-emerald-100 text-emerald-900'
+                                          : 'bg-rose-100 text-rose-900'
+                                      }`}
+                                    >
+                                      {lg.side}
+                                    </span>
+                                    <span className="font-semibold">{lg.strike_display}</span>
+                                    <span className="text-slate-500">@{lg.entry_price_cents}¢</span>
+                                    {frCnt > 0 && (
+                                      <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-1 text-[9px] font-extrabold">
+                                        FR:{frCnt}× | Run:{rnCnt}×
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })}
                             </div>
                           ) : rep.best_candidate_snapshot ? (
                             <div className="text-[10px] text-slate-500">
@@ -1453,7 +1503,7 @@ export const DailyReportTab: React.FC<Props> = ({
                           )}
                         </td>
 
-                        {/* 7. Total Cost & Auto-TP */}
+                        {/* 7. Total Cost & Free-Roll / Auto-TP */}
                         <td className="px-2 py-2.5 text-center whitespace-nowrap font-mono ltr-num">
                           {rep.legs.length > 0 ? (
                             <>
@@ -1667,26 +1717,34 @@ export const DailyReportTab: React.FC<Props> = ({
                                 </div>
                               )}
 
-                              {/* Section C: Strike Order Legs Breakdown Table */}
+                              {/* Section C: Strike Order Legs Breakdown Table (1–3 Strategy 4 Legs + Legacy 2-Leg Compatible) */}
                               {rep.legs && rep.legs.length > 0 && (
                                 <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
-                                  <div className="px-3 py-2 bg-slate-100 border-b border-slate-200 font-extrabold text-slate-800">
-                                    جدول ریز پایه‌های سفارش و استرایک‌های کالشی بیت‌کوین ({rep.legs.length} پایه)
+                                  <div className="px-3 py-2 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 font-extrabold text-slate-800">
+                                    <span>
+                                      جدول ریز پله‌های سفارش و استرایک‌های کالشی بیت‌کوین ({rep.legs.length} پله)
+                                    </span>
+                                    {isS4Record && (
+                                      <span className="rounded bg-indigo-100 border border-indigo-300 text-indigo-950 px-2 py-0.5 text-[10px] font-extrabold">
+                                        استراتژی ۴ · چینش {splitFa}
+                                        {rep.waterfall_reallocated ? ' (بازتوزیع آبشاری)' : ''} + خروج Free-Roll
+                                      </span>
+                                    )}
                                   </div>
                                   <div className="overflow-x-auto">
                                     <table className="w-full text-[11px] text-right" dir="rtl">
                                       <thead className="bg-slate-50 border-b border-slate-200 font-bold text-slate-700">
                                         <tr>
-                                          <th className="px-2.5 py-1.5">نقش پایه و تیکر رسمی کالشی</th>
+                                          <th className="px-2.5 py-1.5">نقش پله و تیکر رسمی کالشی</th>
                                           <th className="px-2 py-1.5 text-center">سمت</th>
-                                          <th className="px-2 py-1.5 text-center">تعداد (خام ← تعدیل)</th>
+                                          <th className="px-2 py-1.5 text-center">تعداد (Free-Roll / Runner)</th>
                                           <th className="px-2 py-1.5 text-center">خرید (¢)</th>
                                           <th className="px-2 py-1.5 text-center">Fair Value ¢ (x/N)</th>
-                                          <th className="px-2 py-1.5 text-center">Net Edge ¢</th>
+                                          <th className="px-2 py-1.5 text-center">Net Edge / EV/$</th>
                                           <th className="px-2 py-1.5 text-center">کارمزد / کل ($)</th>
-                                          <th className="px-2 py-1.5 text-center">Auto-TP ¢</th>
+                                          <th className="px-2 py-1.5 text-center">هدف Free-Roll / TP ¢</th>
                                           <th className="px-2 py-1.5 text-center">Bid فعلی / خروج</th>
-                                          <th className="px-2.5 py-1.5 text-center">وضعیت و PnL پایه</th>
+                                          <th className="px-2.5 py-1.5 text-center">وضعیت و PnL پله</th>
                                         </tr>
                                       </thead>
                                       <tbody className="divide-y divide-slate-100">
@@ -1698,11 +1756,24 @@ export const DailyReportTab: React.FC<Props> = ({
                                           const legPnl = legClosed
                                             ? lg.realized_pnl_usd
                                             : lg.unrealized_pnl_usd;
+                                          const frCnt = lg.freeroll_contracts ?? 0;
+                                          const rnCnt = lg.runner_contracts ?? 0;
+                                          const evPct =
+                                            lg.ev_per_dollar !== undefined && lg.ev_per_dollar !== null
+                                              ? lg.ev_per_dollar * 100
+                                              : null;
                                           return (
                                             <tr key={`${lg.ticker}-${lIdx}`}>
                                               <td className="px-2.5 py-1.5">
-                                                <div className="font-extrabold text-slate-900">
-                                                  {lg.role_label}
+                                                <div className="flex items-center gap-1.5 flex-wrap">
+                                                  <span className="font-extrabold text-slate-900">
+                                                    {lg.role_label}
+                                                  </span>
+                                                  {lg.entry_mode && lg.entry_mode !== 'DRY_RUN' && (
+                                                    <span className="rounded bg-slate-200 text-slate-800 px-1.5 py-0.2 font-mono text-[9px] font-bold">
+                                                      {lg.entry_mode}
+                                                    </span>
+                                                  )}
                                                 </div>
                                                 <div dir="ltr" className="font-mono text-[10px] text-sky-800 ltr-num">
                                                   {lg.ticker} ({lg.strike_display})
@@ -1720,15 +1791,31 @@ export const DailyReportTab: React.FC<Props> = ({
                                                 </span>
                                               </td>
                                               <td className="px-2 py-1.5 text-center font-mono ltr-num">
-                                                {lg.raw_contracts !== lg.contracts ? (
-                                                  <span>
-                                                    <span className="text-slate-400">
-                                                      {lg.raw_contracts}×
-                                                    </span>{' '}
-                                                    ➔ <b>{lg.contracts}×</b>
-                                                  </span>
-                                                ) : (
-                                                  <b>{lg.contracts}×</b>
+                                                <div>
+                                                  {lg.raw_contracts !== lg.contracts ? (
+                                                    <span>
+                                                      <span className="text-slate-400">
+                                                        {lg.raw_contracts}×
+                                                      </span>{' '}
+                                                      ➔ <b>{lg.contracts}×</b>
+                                                    </span>
+                                                  ) : (
+                                                    <b>{lg.contracts}×</b>
+                                                  )}
+                                                </div>
+                                                {(frCnt > 0 || rnCnt > 0) && (
+                                                  <div className="flex items-center justify-center gap-1 mt-0.5 text-[9px] font-extrabold">
+                                                    {frCnt > 0 && (
+                                                      <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-1">
+                                                        Free-Roll: {frCnt}×
+                                                      </span>
+                                                    )}
+                                                    {rnCnt > 0 && (
+                                                      <span className="rounded bg-emerald-100 border border-emerald-300 text-emerald-950 px-1">
+                                                        Runner: {rnCnt}×
+                                                      </span>
+                                                    )}
+                                                  </div>
                                                 )}
                                               </td>
                                               <td className="px-2 py-1.5 text-center font-mono font-bold ltr-num">
@@ -1741,15 +1828,33 @@ export const DailyReportTab: React.FC<Props> = ({
                                                 </span>
                                               </td>
                                               <td className="px-2 py-1.5 text-center font-mono font-bold text-emerald-800 ltr-num">
-                                                {lg.net_edge_cents >= 0 ? '+' : ''}
-                                                {lg.net_edge_cents.toFixed(1)}¢
+                                                <div>
+                                                  {lg.net_edge_cents >= 0 ? '+' : ''}
+                                                  {lg.net_edge_cents.toFixed(1)}¢
+                                                </div>
+                                                {evPct !== null && (
+                                                  <div className="text-[9px] text-indigo-800">
+                                                    EV/$: {evPct >= 0 ? '+' : ''}
+                                                    {evPct.toFixed(1)}%
+                                                  </div>
+                                                )}
                                               </td>
                                               <td className="px-2 py-1.5 text-center font-mono ltr-num">
                                                 ${lg.fee_dollars.toFixed(2)} /{' '}
                                                 <b>${lg.total_cost_usd.toFixed(2)}</b>
                                               </td>
                                               <td className="px-2 py-1.5 text-center font-mono font-bold text-amber-800 ltr-num">
-                                                {lg.auto_tp_cents ? `${lg.auto_tp_cents}¢` : '—'}
+                                                {lg.auto_tp_cents ? (
+                                                  frCnt > 0 ? (
+                                                    <span>
+                                                      {frCnt}× @ {lg.auto_tp_cents}¢
+                                                    </span>
+                                                  ) : (
+                                                    `${lg.auto_tp_cents}¢`
+                                                  )
+                                                ) : (
+                                                  'تسویه $1.00'
+                                                )}
                                               </td>
                                               <td className="px-2 py-1.5 text-center font-mono ltr-num">
                                                 {lg.exit_price_cents !== null
@@ -1759,7 +1864,17 @@ export const DailyReportTab: React.FC<Props> = ({
                                                   : '—'}
                                               </td>
                                               <td className="px-2.5 py-1.5 text-center font-mono ltr-num">
-                                                <span className="font-bold">{lg.leg_status}</span>
+                                                <span
+                                                  className={`font-bold ${
+                                                    lg.leg_status === 'FREEROLL_OPEN'
+                                                      ? 'text-emerald-800'
+                                                      : ''
+                                                  }`}
+                                                >
+                                                  {lg.leg_status === 'FREEROLL_OPEN'
+                                                    ? 'FREE-ROLL ✓ (Runner باز)'
+                                                    : lg.leg_status}
+                                                </span>
                                                 {' · '}
                                                 <b
                                                   className={

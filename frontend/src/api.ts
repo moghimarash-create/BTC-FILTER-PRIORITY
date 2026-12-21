@@ -430,10 +430,13 @@ export const api = {
     mode: KalshiExecutionMode;
     legs: Array<{
       role?: string;
+      role_label?: string;
+      weight_pct?: number;
       ticker: string;
       side: 'YES' | 'NO';
       count: number;
       price_cents: number;
+      bid_cents?: number | null;
       time_in_force?: string;
       auto_tp_cents?: number | null;
       strike_type?: string | null;
@@ -446,6 +449,12 @@ export const api = {
     confirm_live?: boolean;
     target_date?: string;
     predicted_dir?: string;
+    timeframe?: TimeframeMode;
+    chain_id?: string;
+    use_strategy4?: boolean;
+    auto_tp_enabled?: boolean;
+    maker_first_enabled?: boolean;
+    maker_wait_sec?: number;
   }): Promise<{
     ok: boolean;
     mode: KalshiExecutionMode;

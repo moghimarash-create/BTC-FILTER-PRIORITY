@@ -642,10 +642,13 @@ class KalshiOrderRequest(BaseModel):
 
 class KalshiBarbellLegModel(BaseModel):
     role: Optional[str] = None
+    role_label: Optional[str] = None
+    weight_pct: Optional[int] = None
     ticker: str
     side: str = "YES"
     count: int
     price_cents: int
+    bid_cents: Optional[int] = None
     time_in_force: str = "good_till_canceled"
     auto_tp_cents: Optional[int] = None
     strike_type: Optional[str] = None
@@ -664,6 +667,10 @@ class KalshiBarbellRequest(BaseModel):
     predicted_dir: Optional[str] = None
     timeframe: Optional[str] = None
     chain_id: Optional[str] = None
+    use_strategy4: bool = False
+    auto_tp_enabled: bool = True
+    maker_first_enabled: bool = True
+    maker_wait_sec: float = 5.0
 
 
 class AutoPilotConfigRequest(BaseModel):
@@ -678,9 +685,13 @@ class AutoPilotConfigRequest(BaseModel):
     poll_interval_sec: Optional[int] = None
     min_consensus_level: Optional[str] = None  # 'ANY' | 'CAUTIOUS' | 'STRONG' | 'FULL'
     min_net_edge_cents: Optional[float] = None
+    min_ev_per_dollar: Optional[float] = None
     max_budget_usd: Optional[float] = None
     consensus_sizing_enabled: Optional[bool] = None
+    smart_sizing_enabled: Optional[bool] = None
     auto_tp_enabled: Optional[bool] = None
+    maker_first_enabled: Optional[bool] = None
+    maker_wait_sec: Optional[float] = None
     auto_sync_sheets: Optional[bool] = None
 
 
@@ -2019,16 +2030,29 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return {"ok": True, "report_id": report_id, **res}
 
     @app.post("/api/kalshi/barbell")
-    def api_kalshi_place_barbell(payload: KalshiBarbellRequest) -> Dict[str, Any]:
+    async def api_kalshi_place_barbell(payload: KalshiBarbellRequest) -> Dict[str, Any]:
         legs_dumped = [lg.model_dump() for lg in payload.legs]
         try:
-            res = kalshi_manager.place_barbell_orders(
-                mode=payload.mode,
-                legs=legs_dumped,
-                confirm_live=payload.confirm_live,
-                target_date=payload.target_date,
-                predicted_dir=payload.predicted_dir,
-            )
+            if payload.use_strategy4:
+                res = await kalshi_manager.execute_strategy4_basket_async(
+                    mode=payload.mode,
+                    legs=legs_dumped,
+                    confirm_live=payload.confirm_live,
+                    target_date=payload.target_date,
+                    predicted_dir=payload.predicted_dir,
+                    auto_tp_enabled=payload.auto_tp_enabled,
+                    maker_first_enabled=payload.maker_first_enabled,
+                    maker_wait_sec=payload.maker_wait_sec,
+                    attempt_seed=f"manual-s4:{payload.timeframe or 'daily'}:{payload.target_date or ''}:{uuid.uuid4().hex[:8]}",
+                )
+            else:
+                res = kalshi_manager.place_barbell_orders(
+                    mode=payload.mode,
+                    legs=legs_dumped,
+                    confirm_live=payload.confirm_live,
+                    target_date=payload.target_date,
+                    predicted_dir=payload.predicted_dir,
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except PermissionError as exc:
@@ -2137,7 +2161,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
 
     @app.post("/api/reports/reconcile")
     async def api_reconcile_daily_reports() -> Dict[str, Any]:
-        rec = await asyncio.to_thread(autopilot.reconcile_open_positions)
+        rec = await autopilot.reconcile_open_positions_async()
         queried = autopilot.query_daily_reports()
         return {
             "ok": True,

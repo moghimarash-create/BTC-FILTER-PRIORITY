@@ -289,6 +289,10 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   const [inlineOrderbookTicker, setInlineOrderbookTicker] = useState<string | null>(null);
   const [inlineOrderbook, setInlineOrderbook] = useState<KalshiOrderbookResponse | null>(null);
 
+  // Strategy 4: Consensus-Adaptive Hybrid (50/30/20 vs 75/25) + Maker-First + Smart Free-Roll Exit
+  const [s4AutoTpFreeRoll, setS4AutoTpFreeRoll] = useState<boolean>(true);
+  const [s4MakerFirst, setS4MakerFirst] = useState<boolean>(true);
+
   // Primary ATM Direct 17:00 (1-Strike, 1-Atomic-Order, Hold-to-Settlement) state
   const [lock3of3, setLock3of3] = useState<boolean>(true);
   const [atmCountOverride, setAtmCountOverride] = useState<number | null>(null);
@@ -564,12 +568,16 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   const visibleLiveMarkets = useMemo(() => {
     const mkts = liveBoard?.markets || [];
     if (showAllLiveStrikes || mkts.length <= 16) return mkts;
+    const s4Tickers = new Set(
+      (liveBoard?.strategy4_recommendation?.legs || []).map((l) => l.ticker)
+    );
     const p0 = view?.base_price || liveBoard?.implied_spot_price || 0;
     const tp3Price = view?.tp3?.price || p0;
     const minBand = p0 >= 10000 ? 1500 : 85;
     const bandRadius = Math.max(minBand, Math.abs(tp3Price - p0) * 1.45);
     const filtered = mkts.filter((m) => {
       if (m.tags.length > 0) return true;
+      if (s4Tickers.has(m.ticker)) return true;
       if (m.ticker === liveBoard?.atm_recommendation?.ticker) return true;
       if (
         m.ticker === liveBoard?.barbell_recommendation?.safe_anchor?.ticker ||
@@ -663,6 +671,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     kalshi.actual_close_price !== null;
   const srcMeta = SOURCE_LABELS[view.base_price_source];
   const atmRec = liveBoard?.atm_recommendation || null;
+  const s4Rec = liveBoard?.strategy4_recommendation || null;
 
   const handleP0InputChange = (raw: string) => {
     setP0Draft(raw);
@@ -727,6 +736,61 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     atmRec?.is_full_3of3 ??
     Boolean(effectiveKalshi?.consensus_meta?.is_full_3of3 ?? (consensusTotalVal === 3 && consensusAgreeVal === 3));
   const isAtmBlockedBy3of3Lock = sourceMode === 'auto' && lock3of3 && !isFull3of3Active;
+
+  const handleExecuteStrategy4Click = () => {
+    if (!s4Rec?.available || !s4Rec.legs || s4Rec.legs.length === 0) return;
+    if (duplicateEventSummary.hasDuplicate) {
+      emitFeedback(
+        duplicateEventSummary.warningMessage ||
+          'محافظ ضد بت تکراری: روی این رویداد از قبل سفارش/پوزیشن باز وجود دارد.',
+        true
+      );
+      return;
+    }
+    const draftLegs: BarbellLegDraft[] = s4Rec.legs
+      .filter((lg) => lg.contracts > 0)
+      .map((lg) => ({
+        role: lg.role,
+        roleLabel: lg.role_label,
+        weightPct: lg.weight_pct,
+        ticker: lg.ticker,
+        strikeDisplay: lg.strike_display,
+        side: lg.side,
+        count: lg.contracts,
+        priceCents: lg.price_cents,
+        bidCents: lg.bid_cents,
+        fairCents: lg.fair_cents,
+        enableAutoTp: s4AutoTpFreeRoll,
+        autoTpCents: lg.suggested_auto_tp_cents,
+        freerollContracts: s4AutoTpFreeRoll ? (lg.planned_freeroll_contracts ?? lg.freeroll_contracts) : 0,
+        runnerContracts: s4AutoTpFreeRoll
+          ? (lg.planned_runner_contracts ?? lg.runner_contracts)
+          : lg.contracts,
+        evPerDollarPct: lg.ev_per_dollar_pct,
+        exitStrategy: s4AutoTpFreeRoll ? lg.exit_strategy : 'HOLD_TO_SETTLEMENT',
+        strikeType: lg.strike_type,
+        floorStrike: lg.floor_strike,
+        capStrike: lg.cap_strike,
+        totalTwins: lg.total_twins,
+        winTwins: lg.win_twins,
+      }));
+    if (draftLegs.length === 0) return;
+
+    setOrderDraft({
+      kind: 'barbell',
+      targetDate: kalshi.target_date,
+      predictedDir: kalshi.predicted_dir,
+      timeframe,
+      chainId: sourceMode === 'auto' ? chainId || kalshi?.consensus_meta?.ensemble_id || undefined : undefined,
+      splitLabel: s4Rec.active_split_label || s4Rec.template_split_label,
+      consensusBadgeText: s4Rec.consensus_badge_text || consensusBadgeText,
+      effectiveMultiplier: s4Rec.effective_multiplier,
+      useStrategy4: true,
+      autoTpEnabled: s4AutoTpFreeRoll,
+      makerFirstEnabled: s4MakerFirst,
+      legs: draftLegs,
+    });
+  };
 
   const handleExecuteAtmClick = () => {
     if (!atmRec?.available || !atmRec.ticker) return;
@@ -2146,11 +2210,262 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                     </div>
                   )}
 
-                  {/* Primary Default Card: Simple 1-Order ATM Direct 17:00 (Hold to Settlement) */}
+                  {/* Primary Default Card: Strategy 4 Consensus-Adaptive Hybrid + EV/$ + Smart Free-Roll Exit */}
+                  {s4Rec && (
+                    <CollapsibleBox
+                      storageKey={`${storageKeyPrefix}_strategy4_hybrid_freeroll_v1`}
+                      testId="kalshi-strategy4-hybrid-card"
+                      defaultExpanded={true}
+                      className="rounded-xl border-2 border-indigo-500 bg-gradient-to-l from-indigo-50/95 via-white to-emerald-50/60 shadow-xs overflow-hidden"
+                      headerClassName="px-3 py-2.5 bg-indigo-50/85 hover:bg-indigo-100/60 transition-colors"
+                      bodyClassName="p-3 border-t border-indigo-300/80 space-y-2.5"
+                      icon={<Sparkles className="h-4 w-4 text-indigo-700" />}
+                      title={
+                        <span>
+                          ★ استراتژی ۴ · هیبرید تطبیقی با قدرت توافق + خروج هوشمند Free-Roll (۱۴¢ تا ۶۲¢)
+                        </span>
+                      }
+                      summaryPills={
+                        <>
+                          <span className="px-2 py-0.5 rounded bg-indigo-700 text-amber-200 border border-indigo-800 font-extrabold text-[11px]">
+                            {s4Rec.layout_label_fa}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-slate-900 text-emerald-300 font-mono font-extrabold text-[10px] ltr-num">
+                            [14¢..62¢] · EV/$ ≥ +{Math.round((s4Rec.min_ev_per_dollar || 0.15) * 100)}%
+                          </span>
+                          {s4Rec.waterfall_reallocated && (
+                            <span
+                              data-testid="kalshi-s4-waterfall-badge"
+                              className="px-2 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-300 font-extrabold text-[10px]"
+                            >
+                              🌊 بازتوزیع آبشاری ({toPersianDigits(s4Rec.active_split_label)})
+                            </span>
+                          )}
+                          {s4Rec.available && (
+                            <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-950 border border-emerald-300 font-mono font-extrabold text-[11px] ltr-num">
+                              {s4Rec.legs.length} پله · ${s4Rec.total_cost_usd.toFixed(2)} / $
+                              {s4Rec.effective_budget_usd.toFixed(2)}
+                            </span>
+                          )}
+                        </>
+                      }
+                      headerRight={
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <label className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2 py-1 font-extrabold text-amber-950 cursor-pointer shadow-2xs">
+                            <input
+                              type="checkbox"
+                              data-testid="kalshi-s4-freeroll-checkbox"
+                              checked={s4AutoTpFreeRoll}
+                              onChange={(e) => setS4AutoTpFreeRoll(e.target.checked)}
+                              className="accent-amber-600 h-3.5 w-3.5"
+                            />
+                            <span>خروج Free-Roll</span>
+                          </label>
+
+                          {executionMode === 'live' && (
+                            <label className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-white px-2 py-1 font-extrabold text-indigo-950 cursor-pointer shadow-2xs">
+                              <input
+                                type="checkbox"
+                                data-testid="kalshi-s4-maker-checkbox"
+                                checked={s4MakerFirst}
+                                onChange={(e) => setS4MakerFirst(e.target.checked)}
+                                className="accent-indigo-600 h-3.5 w-3.5"
+                              />
+                              <span>Maker-First (ask-1¢)</span>
+                            </label>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={handleExecuteStrategy4Click}
+                            disabled={!s4Rec.available || duplicateEventSummary.hasDuplicate}
+                            data-testid="kalshi-execute-strategy4-btn"
+                            className={`px-3.5 py-1.5 rounded-lg font-extrabold inline-flex items-center gap-1.5 shadow-xs transition disabled:opacity-45 disabled:cursor-not-allowed ${
+                              executionMode === 'live'
+                                ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                                : 'bg-indigo-700 hover:bg-indigo-800 text-amber-200'
+                            }`}
+                          >
+                            <Zap className="h-3.5 w-3.5" />
+                            <span>
+                              {duplicateEventSummary.hasDuplicate
+                                ? 'مسدود (پوزیشن/سفارش باز)'
+                                : !s4Rec.available
+                                ? 'WAITING_FOR_EDGE'
+                                : executionMode === 'live'
+                                ? `اجرای سبد استراتژی ۴ (${s4Rec.legs.length} پله · LIVE)`
+                                : `اجرای سبد استراتژی ۴ (${s4Rec.legs.length} پله · Dry-Run)`}
+                            </span>
+                          </button>
+                        </div>
+                      }
+                    >
+                      {s4Rec.available && s4Rec.legs.length > 0 ? (
+                        <div className="space-y-2.5 text-xs">
+                          <div
+                            className={`grid grid-cols-1 ${
+                              s4Rec.legs.length >= 3
+                                ? 'lg:grid-cols-3'
+                                : s4Rec.legs.length === 2
+                                ? 'lg:grid-cols-2'
+                                : 'lg:grid-cols-1'
+                            } gap-2.5`}
+                          >
+                            {s4Rec.legs.map((lg) => {
+                              const frCnt = s4AutoTpFreeRoll
+                                ? lg.planned_freeroll_contracts ?? lg.freeroll_contracts
+                                : 0;
+                              const rnCnt = s4AutoTpFreeRoll
+                                ? lg.planned_runner_contracts ?? lg.runner_contracts
+                                : lg.contracts;
+                              const cardBorder =
+                                lg.role === 'anchor_atm'
+                                  ? 'border-teal-300 bg-white'
+                                  : lg.role === 'accelerator'
+                                  ? 'border-indigo-300 bg-white'
+                                  : 'border-amber-400 bg-white';
+                              return (
+                                <div
+                                  key={lg.ticker}
+                                  data-testid={`kalshi-s4-leg-${lg.role}`}
+                                  className={`rounded-xl border p-3 space-y-2 shadow-2xs ${cardBorder}`}
+                                >
+                                  <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                                    <span className="font-extrabold text-slate-900">
+                                      {lg.role_label}
+                                    </span>
+                                    <span className="rounded bg-emerald-100 border border-emerald-300 text-emerald-950 px-2 py-0.5 font-mono text-[10px] font-extrabold ltr-num">
+                                      EV/$: +{lg.ev_per_dollar_pct.toFixed(1)}%
+                                    </span>
+                                  </div>
+
+                                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <div className="flex items-center gap-1.5">
+                                      <span
+                                        className={`px-2 py-0.5 rounded font-mono text-[10px] font-extrabold text-white ${
+                                          lg.side === 'YES' ? 'bg-emerald-600' : 'bg-rose-600'
+                                        }`}
+                                      >
+                                        BUY {lg.side}
+                                      </span>
+                                      <span className="font-mono font-extrabold text-slate-950 text-xs ltr-num">
+                                        {lg.strike_display}
+                                      </span>
+                                    </div>
+                                    <span className="font-mono text-[10px] bg-slate-100 border border-slate-300 rounded px-1.5 py-0.5 text-slate-700 ltr-num">
+                                      {lg.ticker}
+                                    </span>
+                                  </div>
+
+                                  <div className="grid grid-cols-3 gap-1.5 text-[11px] font-mono ltr-num">
+                                    <div className="rounded bg-slate-50 border border-slate-200 px-2 py-1">
+                                      <div className="font-sans text-[9px] text-slate-500 font-bold">
+                                        تعداد و قیمت
+                                      </div>
+                                      <div className="font-extrabold text-slate-950">
+                                        {lg.contracts}× @ {lg.price_cents}¢
+                                      </div>
+                                    </div>
+                                    <div className="rounded bg-slate-50 border border-slate-200 px-2 py-1">
+                                      <div className="font-sans text-[9px] text-slate-500 font-bold">
+                                        Fair / Edge
+                                      </div>
+                                      <div className="font-extrabold text-emerald-700">
+                                        {lg.fair_cents.toFixed(0)}¢ / +{lg.net_edge_cents.toFixed(1)}¢
+                                      </div>
+                                    </div>
+                                    <div className="rounded bg-slate-50 border border-slate-200 px-2 py-1">
+                                      <div className="font-sans text-[9px] text-slate-500 font-bold">
+                                        هزینه کل
+                                      </div>
+                                      <div className="font-extrabold text-slate-950">
+                                        ${lg.total_cost_usd.toFixed(2)}
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  {/* Smart Free-Roll vs Convex Runner Exit Breakdown */}
+                                  <div className="pt-1 border-t border-slate-100 flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                                    {lg.role === 'anchor_atm' && s4AutoTpFreeRoll ? (
+                                      <>
+                                        <span
+                                          data-testid="kalshi-s4-freeroll-pill"
+                                          className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-2 py-0.5"
+                                        >
+                                          🎯 Free-Roll اصل پول:{' '}
+                                          <span className="font-mono ltr-num">
+                                            {frCnt}× @ {lg.suggested_auto_tp_cents}¢
+                                          </span>
+                                        </span>
+                                        <span
+                                          data-testid="kalshi-s4-runner-pill"
+                                          className="rounded bg-emerald-100 border border-emerald-300 text-emerald-950 px-2 py-0.5"
+                                        >
+                                          🚀 Runner رایگان:{' '}
+                                          <span className="font-mono ltr-num">
+                                            {rnCnt}× ➔ $1.00
+                                          </span>
+                                        </span>
+                                      </>
+                                    ) : s4AutoTpFreeRoll ? (
+                                      <span className="rounded bg-indigo-50 border border-indigo-200 text-indigo-950 px-2 py-0.5">
+                                        {lg.role === 'convex_runner'
+                                          ? `🚀 Convex Runner جهش ۳ تا ۶ برابری: ${lg.contracts}× @ ${lg.suggested_auto_tp_cents}¢ / تسویه $1.00`
+                                          : `🚀 سقف سود محافظتی Accelerator: ${lg.contracts}× @ ${lg.suggested_auto_tp_cents}¢`}
+                                      </span>
+                                    ) : (
+                                      <span className="rounded bg-emerald-50 border border-emerald-200 text-emerald-900 px-2 py-0.5">
+                                        ✓ نگهداری ۱۰۰٪ تا تسویه ساعت ۱۷:۰۰ ($1.00)
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          <div className="rounded-lg border border-indigo-200 bg-white/90 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <span className="font-bold text-slate-700">
+                              جمع کل سبد استراتژی ۴ ({s4Rec.total_contracts} قرارداد در {s4Rec.legs.length} پله یکتا):{' '}
+                              <b className="font-mono text-slate-950 ltr-num">
+                                ${s4Rec.total_cost_usd.toFixed(2)}
+                              </b>{' '}
+                              (کارمزد: <span className="font-mono ltr-num">${s4Rec.total_fee_usd.toFixed(2)}</span>)
+                              {' · '}سقف تسویه ۱۷:۰۰:{' '}
+                              <b className="font-mono text-emerald-700 ltr-num">
+                                ${s4Rec.total_max_payout_usd.toFixed(2)} (+${s4Rec.total_max_profit_usd.toFixed(2)})
+                              </b>
+                            </span>
+                            <span className="font-mono text-[10px] text-slate-500 ltr-num">
+                              Cap: ${s4Rec.effective_budget_usd.toFixed(2)} (Max ${s4Rec.max_order_usd.toFixed(2)})
+                            </span>
+                          </div>
+                        </div>
+                      ) : (
+                        <div
+                          data-testid="kalshi-s4-waiting-msg"
+                          className="rounded-lg border border-amber-300 bg-amber-50/90 px-3 py-2.5 text-xs text-amber-950 font-bold flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <span>
+                            ⏳ {s4Rec.reason || 'در انتظار استرایک واجد شرایط در بازه [۱۴¢ تا ۶۲¢] با EV/$ ≥ +15%'}
+                          </span>
+                          {s4Rec.filter_diagnostics && (
+                            <span className="font-mono text-[10px] bg-white border border-amber-300 rounded px-2 py-0.5 ltr-num">
+                              رد &gt;62¢/&lt;14¢: {s4Rec.filter_diagnostics.rejected_ask_clamp_count} · رد اسپرد:{' '}
+                              {s4Rec.filter_diagnostics.rejected_spread_count} · رد EV/$:{' '}
+                              {s4Rec.filter_diagnostics.rejected_ev_or_edge_count}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </CollapsibleBox>
+                  )}
+
+                  {/* Secondary Option: Simple 1-Order ATM Direct 17:00 (Hold to Settlement) */}
                   <CollapsibleBox
                     storageKey={`${storageKeyPrefix}_atm_direct_1700_v1`}
                     testId="kalshi-atm-direct-card"
-                    defaultExpanded={true}
+                    defaultExpanded={false}
                     className="rounded-xl border-2 border-emerald-500 bg-gradient-to-l from-emerald-50/95 via-white to-teal-50/60 shadow-xs overflow-hidden"
                     headerClassName="px-3 py-2.5 bg-emerald-50/80 hover:bg-emerald-100/60 transition-colors"
                     bodyClassName="p-3 border-t border-emerald-300/80 space-y-2.5"
@@ -2515,7 +2830,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                 ارزش منصفانه اکسل ({edgeSide} · 1/K)
                               </th>
                               <th className="px-2.5 py-2 text-center">
-                                کارمزد و Net Edge ({edgeSide})
+                                کارمزد، Net Edge و EV/$ ({edgeSide})
                               </th>
                               <th className="px-2.5 py-2 text-center">
                                 <span dir="ltr" className="ltr-num">
@@ -2534,6 +2849,9 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                 edgeSide === 'YES' ? mkt.fair_yes_cents : mkt.fair_no_cents;
                               const winSideCnt =
                                 edgeSide === 'YES' ? mkt.yes_win_count : mkt.no_win_count;
+                              const sideEvPerDollar =
+                                edgeSide === 'YES' ? mkt.yes_ev_per_dollar : mkt.no_ev_per_dollar;
+                              const s4LegMatch = s4Rec?.legs?.find((l) => l.ticker === mkt.ticker);
                               const isAtm =
                                 Boolean(atmRec?.available && atmRec?.ticker === mkt.ticker);
                               const isAnchor =
@@ -2546,7 +2864,9 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                 <React.Fragment key={mkt.ticker}>
                                   <tr
                                     className={`transition-colors ${
-                                      isAtm
+                                      s4LegMatch
+                                        ? 'bg-indigo-50/90 hover:bg-indigo-100/75'
+                                        : isAtm
                                         ? 'bg-emerald-100/80 hover:bg-emerald-100'
                                         : isAnchor || isSniper
                                         ? 'bg-amber-50/80 hover:bg-amber-100/60'
@@ -2580,6 +2900,12 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                           <BookOpen className="h-2.5 w-2.5" />
                                           <span>بوک</span>
                                         </button>
+                                        {s4LegMatch && (
+                                          <span className="rounded bg-indigo-700 text-amber-200 px-1.5 py-0.2 text-[9px] font-extrabold">
+                                            ★ S4 پله {toPersianDigits(s4LegMatch.bucket_index)} (
+                                            {toPersianDigits(s4LegMatch.weight_pct)}٪)
+                                          </span>
+                                        )}
                                         {isAtm && (
                                           <span className="rounded bg-emerald-700 text-amber-200 px-1.5 py-0.2 text-[9px] font-extrabold">
                                             ★ ATM 17:00
@@ -2648,24 +2974,39 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                                       </span>
                                     </td>
 
-                                    {/* 6. Kalshi Fee & Net Edge */}
+                                    {/* 6. Kalshi Fee, Net Edge & EV/$ */}
                                     <td className="px-2.5 py-2 text-center whitespace-nowrap font-mono ltr-num">
                                       {sideMet.valid_price && sideMet.net_edge_cents !== null ? (
-                                        <span
-                                          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-extrabold ${
-                                            posNet
-                                              ? 'bg-emerald-600 text-white'
-                                              : 'bg-slate-100 text-slate-600 border border-slate-200'
-                                          }`}
-                                        >
-                                          <span>
-                                            {sideMet.net_edge_cents >= 0 ? '+' : ''}
-                                            {sideMet.net_edge_cents.toFixed(1)}¢
+                                        <div className="inline-flex flex-col items-center gap-0.5">
+                                          <span
+                                            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-extrabold ${
+                                              posNet
+                                                ? 'bg-emerald-600 text-white'
+                                                : 'bg-slate-100 text-slate-600 border border-slate-200'
+                                            }`}
+                                          >
+                                            <span>
+                                              {sideMet.net_edge_cents >= 0 ? '+' : ''}
+                                              {sideMet.net_edge_cents.toFixed(1)}¢
+                                            </span>
+                                            <span className="text-[9px] opacity-80">
+                                              (Fee:{sideMet.fee_per_contract_cents.toFixed(1)}¢)
+                                            </span>
                                           </span>
-                                          <span className="text-[9px] opacity-80">
-                                            (Fee:{sideMet.fee_per_contract_cents.toFixed(1)}¢)
-                                          </span>
-                                        </span>
+                                          {sideEvPerDollar !== undefined &&
+                                            sideEvPerDollar !== null && (
+                                              <span
+                                                className={`text-[9px] font-extrabold ${
+                                                  sideEvPerDollar >= 0.15
+                                                    ? 'text-indigo-800'
+                                                    : 'text-slate-400'
+                                                }`}
+                                              >
+                                                EV/$: {sideEvPerDollar >= 0 ? '+' : ''}
+                                                {(sideEvPerDollar * 100).toFixed(1)}%
+                                              </span>
+                                            )}
+                                        </div>
                                       ) : (
                                         <span className="text-[10px] text-slate-400">بدون Ask</span>
                                       )}
