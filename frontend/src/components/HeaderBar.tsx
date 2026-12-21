@@ -33,6 +33,9 @@ interface Props {
   activeChain: PriorityChain | null;
   authEnabled?: boolean;
   onLogout?: () => void;
+  autoPilotEnabled?: boolean;
+  autoPilotMode?: 'DRY_RUN' | 'LIVE';
+  openReportsCount?: number;
 }
 
 const PriorityFunnelLogo: React.FC = () => (
@@ -60,6 +63,9 @@ export const HeaderBar: React.FC<Props> = ({
   activeChain,
   authEnabled = false,
   onLogout,
+  autoPilotEnabled = false,
+  autoPilotMode = 'DRY_RUN',
+  openReportsCount = 0,
 }) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const { allExpanded, toggleAllBoxes } = useCollapsibleGlobal();
@@ -201,6 +207,42 @@ export const HeaderBar: React.FC<Props> = ({
             <span>
               {isWeekly ? 'بهینه‌ساز ۹۴ ستون هفتگی' : 'بهینه‌ساز اولویت ۹۴ ستون'}
             </span>
+          </button>
+
+          <button
+            id="tab-daily-report-btn"
+            data-testid="tab-daily-report-btn"
+            type="button"
+            onClick={() => onChangeTab('daily_report')}
+            className={tabClass('daily_report')}
+          >
+            <span>📋 گزارش روزانه</span>
+            {autoPilotEnabled && (
+              <span
+                data-testid="header-autopilot-active-badge"
+                className={`rounded px-1.5 py-0.2 text-[10px] font-extrabold ${
+                  autoPilotMode === 'LIVE'
+                    ? 'bg-rose-600 text-white'
+                    : activeTab === 'daily_report'
+                    ? 'bg-emerald-300 text-slate-950'
+                    : 'bg-emerald-100 text-emerald-950 border border-emerald-300'
+                }`}
+              >
+                🤖 فعال
+              </span>
+            )}
+            {openReportsCount > 0 && (
+              <span
+                data-testid="header-open-reports-badge"
+                className={`rounded px-1.5 py-0.2 font-mono text-[10px] font-extrabold ltr-num ${
+                  activeTab === 'daily_report'
+                    ? 'bg-amber-300 text-slate-950'
+                    : 'bg-sky-100 text-sky-950 border border-sky-300'
+                }`}
+              >
+                {openReportsCount} باز
+              </span>
+            )}
           </button>
 
           <div className="h-5 w-px bg-slate-200 mx-1 hidden md:block" />

@@ -4551,3 +4551,970 @@ def test_consensus_sizing_weekend_sat_sun_and_disabled_toggle_revert_without_nan
         assert required_test_id in bundle_text, f"Missing UI test ID in frontend bundle: {required_test_id}"
     for forbidden_gold_token in ("XAUUSD", "KXGOLDD", "KXGOLDW", "GOLD-FILTER-PRIORITY"):
         assert forbidden_gold_token not in bundle_text, f"Forbidden Gold token found in bundle: {forbidden_gold_token}"
+
+
+# ==============================================================================
+# PHASE 8: 24/7 BITCOIN AUTOPILOT SCHEDULER & TAB 5 DAILY POSITION REPORTS TESTS
+# ==============================================================================
+
+
+def _make_mock_btc_autopilot_kalshi_board(
+    events_spec: list[dict],
+    single_market_overrides: dict[str, dict] | None = None,
+):
+    """
+    Build a deterministic mock for `KalshiTradingManager._cached_public_get` supporting:
+      - `/markets?series_ticker=...`
+      - `/events?series_ticker=...`
+      - `/events/{event_ticker}`
+      - `/markets/{market_ticker}`
+    across both `KXBTCD` (7-day daily) and `KXBTCW` (weekly) 17:00 ET settlement contracts.
+    """
+    overrides = single_market_overrides if single_market_overrides is not None else {}
+
+    def _build_event_markets(ev: dict) -> list[dict]:
+        ev_tkr = ev["event_ticker"]
+        close_iso = ev["strike_date"]
+        mkts = []
+        for item in ev.get("strikes", []):
+            fl_strike = float(item["floor_strike"])
+            yb_c = item.get("yes_bid_cents", 0.0)
+            ya_c = item.get("yes_ask_cents", 0.0)
+            nb_c = item.get("no_bid_cents", round(100.0 - ya_c, 2) if ya_c > 0 else 0.0)
+            na_c = item.get("no_ask_cents", round(100.0 - yb_c, 2) if yb_c > 0 else 0.0)
+            tkr = f"{ev_tkr}-T{fl_strike:.2f}"
+            base_m = {
+                "ticker": tkr,
+                "event_ticker": ev_tkr,
+                "status": item.get("status", "open"),
+                "strike_type": "greater",
+                "floor_strike": fl_strike,
+                "close_time": close_iso,
+                "expected_expiration_time": close_iso,
+                "yes_bid_dollars": f"{yb_c / 100.0:.4f}",
+                "yes_ask_dollars": f"{ya_c / 100.0:.4f}",
+                "no_bid_dollars": f"{nb_c / 100.0:.4f}",
+                "no_ask_dollars": f"{na_c / 100.0:.4f}",
+                "volume_fp": "1500.00",
+                "title": f"Bitcoin price on {ev_tkr} at 5pm EST?",
+            }
+            if tkr in overrides:
+                base_m.update(overrides[tkr])
+            mkts.append(base_m)
+        return mkts
+
+    def _mock_get(cache_key: str, endpoint_path: str, params=None, force_refresh: bool = False):
+        p = params or {}
+        if endpoint_path == "/markets":
+            s_tkr = p.get("series_ticker")
+            out_m = []
+            for ev in events_spec:
+                if not s_tkr or ev["series_ticker"] == s_tkr:
+                    out_m.extend(_build_event_markets(ev))
+            return {"markets": out_m}
+
+        if endpoint_path == "/events":
+            s_tkr = p.get("series_ticker")
+            out_e = []
+            for ev in events_spec:
+                if not s_tkr or ev["series_ticker"] == s_tkr:
+                    out_e.append(
+                        {
+                            "event_ticker": ev["event_ticker"],
+                            "series_ticker": ev["series_ticker"],
+                            "title": f"Bitcoin price on {ev['event_ticker']} at 5pm EST?",
+                            "strike_date": ev["strike_date"],
+                        }
+                    )
+            return {"events": out_e}
+
+        if endpoint_path.startswith("/events/"):
+            ev_id = endpoint_path.split("/events/", 1)[1]
+            for ev in events_spec:
+                if ev["event_ticker"] == ev_id:
+                    return {
+                        "event": {
+                            "event_ticker": ev["event_ticker"],
+                            "series_ticker": ev["series_ticker"],
+                            "title": f"Bitcoin price on {ev['event_ticker']} at 5pm EST?",
+                            "strike_date": ev["strike_date"],
+                        },
+                        "markets": _build_event_markets(ev),
+                    }
+            raise RuntimeError(f"Kalshi API (404): event {ev_id} not found")
+
+        if endpoint_path.startswith("/markets/"):
+            m_id = endpoint_path.split("/markets/", 1)[1]
+            for ev in events_spec:
+                for m in _build_event_markets(ev):
+                    if m["ticker"] == m_id:
+                        return {"market": m}
+            if m_id in overrides:
+                return {"market": {"ticker": m_id, **overrides[m_id]}}
+            raise RuntimeError(f"Kalshi API (404): market {m_id} not found")
+
+        return {}
+
+    return _mock_get
+
+
+def _build_profitable_btc_strikes_for_signal(kt: dict) -> list[dict]:
+    """Construct realistic BTC 17:00 ET strikes around P0, TP1, and TP3 with guaranteed positive Net Edge."""
+    p0 = float(kt["base_price"])
+    tp1_p = float(kt["tp1"]["price"])
+    tp3_p = float(kt["tp3"]["price"])
+    pred_dir = kt["predicted_dir"]
+
+    if pred_dir == "UP":
+        # Signal buys YES (`Close > floor_strike`): price YES asks well below empirical fair YES
+        s_atm = round(p0) - 0.01
+        s_anchor = round(min(tp1_p, p0 + 150.0)) - 0.01
+        s_sniper = round(max(tp3_p - 150.0, s_anchor + 250.0)) - 0.01
+        return [
+            {"floor_strike": s_atm - 500.0, "yes_bid_cents": 68.0, "yes_ask_cents": 70.0},
+            {"floor_strike": s_atm, "yes_bid_cents": 49.0, "yes_ask_cents": 51.0},
+            {"floor_strike": s_anchor, "yes_bid_cents": 20.0, "yes_ask_cents": 22.0},
+            {"floor_strike": s_sniper, "yes_bid_cents": 6.0, "yes_ask_cents": 8.0},
+        ]
+    else:
+        # Signal buys NO (`Close <= floor_strike`): high YES bid => low NO ask (`100 - yes_bid`)
+        s_atm = round(p0) - 0.01
+        s_anchor = round(max(tp1_p, p0 - 150.0)) - 0.01
+        s_sniper = round(min(tp3_p + 150.0, s_anchor - 250.0)) - 0.01
+        return [
+            {"floor_strike": s_sniper, "yes_bid_cents": 91.0, "yes_ask_cents": 93.0},  # NO ask = 9¢
+            {"floor_strike": s_anchor, "yes_bid_cents": 76.0, "yes_ask_cents": 78.0},  # NO ask = 24¢
+            {"floor_strike": s_atm, "yes_bid_cents": 49.0, "yes_ask_cents": 51.0},     # NO ask = 51¢
+            {"floor_strike": s_atm + 500.0, "yes_bid_cents": 28.0, "yes_ask_cents": 30.0},
+        ]
+
+
+def test_btc_autopilot_config_persistence_validation_and_live_without_key_rejected_400(
+    tmp_path: Path,
+) -> None:
+    """
+    1) Verify AutoPilot safe initial defaults, atomic persistence to `/app/data/autopilot_config.json`,
+       `auto_top1_ensemble` support, and HTTP 400 Persian error when requesting `LIVE` without a Kalshi API key.
+    """
+    data_dir = tmp_path / "ap_cfg_test"
+    app = create_app(data_dir=data_dir)
+    with TestClient(app) as c:
+        st_res = c.get("/api/autopilot/status")
+        assert st_res.status_code == 200
+        assert "NaN" not in st_res.text and "Infinity" not in st_res.text
+        st = st_res.json()
+        cfg = st["config"]
+        assert cfg["enabled"] is False
+        assert cfg["execution_mode"] == "DRY_RUN"
+        assert cfg["daily_enabled"] is True
+        assert cfg["weekly_enabled"] is False
+        assert cfg["daily_chain_id"] == "ens_ref3_aligned"
+        assert cfg["weekly_chain_id"] == "weekly_ens_ref3_aligned"
+        assert cfg["entry_window_start_et"] == "08:35"
+        assert cfg["entry_window_cutoff_et"] == "15:45"
+        assert cfg["poll_interval_sec"] == 60
+        assert cfg["min_consensus_level"] == "CAUTIOUS"
+        assert cfg["min_net_edge_cents"] == 2.0
+        assert cfg["max_budget_usd"] == 50.0
+        assert cfg["consensus_sizing_enabled"] is True
+        assert cfg["auto_tp_enabled"] is True
+        assert cfg["auto_sync_sheets"] is True
+
+        # Reject LIVE mode when Kalshi API credentials are not connected -> HTTP 400 Persian message
+        live_err = c.post(
+            "/api/autopilot/config",
+            json={"execution_mode": "LIVE", "enabled": True},
+        )
+        assert live_err.status_code == 400
+        assert "LIVE" in live_err.json()["detail"] or "کلید" in live_err.json()["detail"]
+
+        # Reject invalid ET window where start >= cutoff -> HTTP 400
+        win_err = c.post(
+            "/api/autopilot/config",
+            json={"entry_window_start_et": "16:00", "entry_window_cutoff_et": "15:45"},
+        )
+        assert win_err.status_code == 400
+
+        # Save valid custom DRY_RUN config with auto_top1_ensemble and verify atomic persistence on disk
+        save_res = c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "daily_enabled": True,
+                "weekly_enabled": True,
+                "daily_chain_id": "auto_top1_ensemble",
+                "weekly_chain_id": "weekly_ens_base5_aligned",
+                "entry_window_start_et": "08:40",
+                "entry_window_cutoff_et": "15:50",
+                "poll_interval_sec": 45,
+                "min_consensus_level": "CAUTIOUS",
+                "min_net_edge_cents": 2.5,
+                "max_budget_usd": 40.0,
+            },
+        )
+        assert save_res.status_code == 200
+        assert (data_dir / "autopilot_config.json").exists()
+
+    # Reload fresh app instance over same volume directory -> config persisted intact
+    app2 = create_app(data_dir=data_dir)
+    with TestClient(app2) as c2:
+        cfg2 = c2.get("/api/autopilot/status").json()["config"]
+        assert cfg2["enabled"] is True
+        assert cfg2["daily_chain_id"] == "auto_top1_ensemble"
+        assert cfg2["weekly_chain_id"] == "weekly_ens_base5_aligned"
+        assert cfg2["weekly_enabled"] is True
+        assert cfg2["max_budget_usd"] == 40.0
+        assert cfg2["poll_interval_sec"] == 45
+
+
+def test_btc_autopilot_dry_run_weekend_saturday_sunday_kxbtcd_barbell_auto_tp_and_manual_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    2) Verify 24/7 7-day Bitcoin execution on a real PENDING **Saturday** (`2026-12-19`, `SATURDAY`) via AutoPilot
+       (`auto_top1_ensemble`, `KXBTCD-26DEC1917`, Barbell + fair-value `Auto-TP`, strict Walk-Forward `Date < Target`)
+       AND auto-journaling of a manual one-click order on PENDING **Sunday** (`2026-12-20`, `SUNDAY`) with `source="MANUAL"`.
+    """
+    app = create_app(data_dir=tmp_path / "ap_weekend_sat_sun")
+    km = app.state.kalshi_manager
+
+    with TestClient(app) as c:
+        profs = c.get("/api/profiles").json()
+        pending_dates = {
+            d["date"]: (d.get("weekday") or d.get("day"))
+            for d in profs["active_audit"]["dates"]
+            if d.get("actual_dir") == "PENDING"
+        }
+        assert pending_dates.get("2026-12-19") in ("SAT", "SATURDAY")
+        assert pending_dates.get("2026-12-20") in ("SUN", "SUNDAY")
+
+        # Inspect Top-1 ensemble signal on Saturday 2026-12-19 to build matching strikes
+        lb = c.get(
+            "/api/ensemble-leaderboard",
+            params={"timeframe": "daily", "target_date": "2026-12-19"},
+        ).json()
+        top1_id = lb["ensembles"][0]["id"]
+        ar_sat = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": top1_id, "target_date": "2026-12-19"},
+        ).json()
+        assert ar_sat["target_row"]["day"] == "SATURDAY"
+        sat_strikes = _build_profitable_btc_strikes_for_signal(ar_sat["kalshi_targets"])
+
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_autopilot_kalshi_board(
+                [
+                    {
+                        "event_ticker": "KXBTCD-26DEC1917",
+                        "series_ticker": "KXBTCD",
+                        "strike_date": "2026-12-19T22:00:00Z",
+                        "strikes": sat_strikes,
+                    }
+                ]
+            ),
+        )
+
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "daily_enabled": True,
+                "weekly_enabled": False,
+                "daily_chain_id": "auto_top1_ensemble",
+                "min_consensus_level": "ANY",
+                "min_net_edge_cents": 2.0,
+                "max_budget_usd": 45.0,
+                "auto_tp_enabled": True,
+            },
+        )
+
+        # Execute on Saturday 2026-12-19 at 10:00 ET (`15:00:00Z`)
+        run_res = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": False, "now_utc": "2026-12-19T15:00:00Z"},
+        )
+        assert run_res.status_code == 200
+        assert "NaN" not in run_res.text and "Infinity" not in run_res.text
+        d_out = run_res.json()["cycle"]["timeframes"]["daily"]
+        assert d_out["action"] == "ORDER_PLACED"
+        assert d_out["target_date"] == "2026-12-19"
+        assert d_out["event_ticker"] == "KXBTCD-26DEC1917"
+
+        # Also place a manual one-click DRY_RUN order on Sunday 2026-12-20 (`KXBTCD-26DEC2017`)
+        man_res = c.post(
+            "/api/kalshi/order",
+            json={
+                "mode": "dry_run",
+                "ticker": "KXBTCD-26DEC2017-T46999.99",
+                "side": "YES",
+                "action": "buy",
+                "count": 4,
+                "price_cents": 25,
+                "auto_tp_cents": 58,
+                "target_date": "2026-12-20",
+                "strike_type": "greater",
+                "floor_strike": 46999.99,
+                "fair_cents": 60.0,
+                "predicted_dir": "UP",
+                "total_twins": 12,
+                "win_twins": 8,
+            },
+        )
+        assert man_res.status_code == 200
+
+        rep_res = c.get("/api/reports/daily").json()
+        assert rep_res["kpi_summary"]["total_reports"] == 2
+        assert rep_res["kpi_summary"]["open_count"] == 2
+        by_src = {r["source"]: r for r in rep_res["reports"]}
+        assert "AUTOPILOT" in by_src and "MANUAL" in by_src
+
+        ap_rep = by_src["AUTOPILOT"]
+        assert ap_rep["target_date"] == "2026-12-19"
+        assert ap_rep["target_day"] == "SATURDAY"
+        assert ap_rep["series_ticker"] == "KXBTCD"
+        assert ap_rep["configured_chain_id"] == "auto_top1_ensemble"
+        assert ap_rep["chain_id"] == top1_id
+        assert ap_rep["unique_twins_count"] == ar_sat["final_count"]
+        assert ap_rep["total_cost_usd"] <= 45.0 + 1e-6
+        assert len(ap_rep["legs"]) >= 1
+        assert all(lg["auto_tp_cents"] is not None for lg in ap_rep["legs"])
+
+        man_rep = by_src["MANUAL"]
+        assert man_rep["target_date"] == "2026-12-20"
+        assert man_rep["event_ticker"] == "KXBTCD-26DEC2017"
+        assert man_rep["status"] == "OPEN"
+
+
+def test_btc_autopilot_idempotency_lock_prevents_duplicate_orders_daily_and_weekly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    3) Verify deterministic Idempotency Key (`{timeframe}:{target_date}:{event_ticker}:{execution_mode}`)
+       across both `DAILY` (`KXBTCD`) and `WEEKLY` (`KXBTCW`) prevents duplicate orders across repeated ticks.
+    """
+    app = create_app(data_dir=tmp_path / "ap_idempotency_dw")
+    km = app.state.kalshi_manager
+
+    with TestClient(app) as c:
+        ar_d = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_ref3_aligned", "target_date": "2026-12-14"},
+        ).json()
+        ar_w = c.post(
+            "/api/auto/run",
+            json={"timeframe": "weekly", "chain_id": "weekly_ens_ref3_aligned", "target_date": "2026-12-20"},
+        ).json()
+
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_autopilot_kalshi_board(
+                [
+                    {
+                        "event_ticker": "KXBTCD-26DEC1417",
+                        "series_ticker": "KXBTCD",
+                        "strike_date": "2026-12-14T22:00:00Z",
+                        "strikes": _build_profitable_btc_strikes_for_signal(ar_d["kalshi_targets"]),
+                    },
+                    {
+                        "event_ticker": "KXBTCW-26DEC1817",
+                        "series_ticker": "KXBTCW",
+                        "strike_date": "2026-12-18T22:00:00Z",
+                        "strikes": _build_profitable_btc_strikes_for_signal(ar_w["kalshi_targets"]),
+                    },
+                ]
+            ),
+        )
+
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "daily_enabled": True,
+                "weekly_enabled": True,
+                "daily_chain_id": "ens_ref3_aligned",
+                "weekly_chain_id": "weekly_ens_ref3_aligned",
+                "min_consensus_level": "ANY",
+                "min_net_edge_cents": 2.0,
+                "max_budget_usd": 50.0,
+            },
+        )
+
+        # First cycle executes both DAILY and WEEKLY once
+        r1 = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": True, "now_utc": "2026-12-14T15:00:00Z"},
+        ).json()
+        assert r1["cycle"]["timeframes"]["daily"]["action"] == "ORDER_PLACED"
+        assert r1["cycle"]["timeframes"]["weekly"]["action"] == "ORDER_PLACED"
+
+        # Repeated ticks (2nd & 3rd) hit IDEMPOTENT_SKIP without placing any duplicate orders
+        for _ in range(2):
+            r_dup = c.post(
+                "/api/autopilot/run-now",
+                json={"ignore_time_window": True, "now_utc": "2026-12-14T15:30:00Z"},
+            ).json()
+            assert r_dup["cycle"]["timeframes"]["daily"]["action"] == "IDEMPOTENT_SKIP"
+            assert r_dup["cycle"]["timeframes"]["weekly"]["action"] == "IDEMPOTENT_SKIP"
+
+        all_reps = c.get("/api/reports/daily").json()["reports"]
+        assert len(all_reps) == 2
+        w_rep = next(r for r in all_reps if r["timeframe"] == "weekly")
+        assert w_rep["series_ticker"] == "KXBTCW"
+        assert w_rep["base_price_source"] == "week_open"
+
+
+def test_btc_autopilot_date_aware_entry_window_t_minus_1_evening_never_locks_skipped_no_edge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    4) Date-Aware Entry Window ET Guard (Critical):
+       When Sunday `2026-12-20`'s contract (`KXBTCD-26DEC2017`) opens on Saturday evening `T-1`
+       (`2026-12-19 18:55 ET` = `2026-12-19T23:55:00Z`):
+       - Normal scheduler tick (`ignore_time_window=False`) returns `WAITING_FOR_WINDOW` and NEVER locks `SKIPPED_NO_EDGE`.
+       - Manual `run-now` (`ignore_time_window=True`) with tight/zero-edge quotes at `T-1 18:55 ET` records unlocked
+         `WAITING_FOR_EDGE` (`is_locked_final=False`), preserving Sunday's entry window so Sunday `10:15 ET` executes!
+    """
+    import datetime
+
+    app = create_app(data_dir=tmp_path / "ap_date_aware_t_minus_1")
+    km = app.state.kalshi_manager
+    ap = app.state.autopilot
+
+    with TestClient(app) as c:
+        ar_sun = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_ref3_aligned", "target_date": "2026-12-20"},
+        ).json()
+        p0_sun = float(ar_sun["kalshi_targets"]["base_price"])
+
+        # Overpriced asks on both sides -> Net Edge < 0 everywhere on T-1 evening
+        no_edge_strikes = [
+            {"floor_strike": round(p0_sun - 250.0) - 0.01, "yes_bid_cents": 1.0, "yes_ask_cents": 99.0},
+            {"floor_strike": round(p0_sun) - 0.01, "yes_bid_cents": 1.0, "yes_ask_cents": 99.0},
+            {"floor_strike": round(p0_sun + 250.0) - 0.01, "yes_bid_cents": 1.0, "yes_ask_cents": 99.0},
+        ]
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_autopilot_kalshi_board(
+                [
+                    {
+                        "event_ticker": "KXBTCD-26DEC2017",
+                        "series_ticker": "KXBTCD",
+                        "strike_date": "2026-12-20T22:00:00Z",
+                        "strikes": no_edge_strikes,
+                    }
+                ]
+            ),
+        )
+
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "daily_enabled": True,
+                "weekly_enabled": False,
+                "daily_chain_id": "ens_ref3_aligned",
+                "min_consensus_level": "ANY",
+                "min_net_edge_cents": 2.0,
+            },
+        )
+
+        # A) Normal background scheduler tick at T-1 18:55 ET (`2026-12-19T23:55:00Z`, after 15:45 clock time,
+        #    but BEFORE 2026-12-20 08:35 ET!) -> MUST return WAITING_FOR_WINDOW and create 0 locked reports!
+        t_minus_1_dt = datetime.datetime(2026, 12, 19, 23, 55, 0, tzinfo=datetime.timezone.utc)
+        sched_cycle = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=t_minus_1_dt,
+            trigger_source="SCHEDULER",
+        )
+        d_sched = sched_cycle["timeframes"]["daily"]
+        assert d_sched["action"] == "WAITING_FOR_WINDOW"
+        assert d_sched["is_locked_final"] is False
+        assert c.get("/api/reports/daily").json()["reports"] == []
+
+        # B) Manual Run-Now at T-1 18:55 ET (`ignore_time_window=True`) with no edge -> MUST record unlocked
+        #    WAITING_FOR_EDGE (NOT SKIPPED_NO_EDGE!) because 2026-12-20 15:45 ET has not passed!
+        man_t1 = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": True, "now_utc": "2026-12-19T23:55:00Z"},
+        ).json()
+        d_man = man_t1["cycle"]["timeframes"]["daily"]
+        assert d_man["action"] == "WAITING_FOR_EDGE"
+        reps_after_t1 = c.get("/api/reports/daily").json()["reports"]
+        assert len(reps_after_t1) == 1
+        assert reps_after_t1[0]["status"] == "WAITING_FOR_EDGE"
+        assert reps_after_t1[0]["is_locked_final"] is False
+
+        # C) Now Sunday 2026-12-20 10:15 ET (`15:15:00Z`) arrives with profitable quotes -> executes cleanly!
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_autopilot_kalshi_board(
+                [
+                    {
+                        "event_ticker": "KXBTCD-26DEC2017",
+                        "series_ticker": "KXBTCD",
+                        "strike_date": "2026-12-20T22:00:00Z",
+                        "strikes": _build_profitable_btc_strikes_for_signal(ar_sun["kalshi_targets"]),
+                    }
+                ]
+            ),
+        )
+        sun_win = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": False, "now_utc": "2026-12-20T15:15:00Z"},
+        ).json()
+        assert sun_win["cycle"]["timeframes"]["daily"]["action"] == "ORDER_PLACED"
+        final_reps = c.get("/api/reports/daily").json()["reports"]
+        assert len(final_reps) == 1
+        assert final_reps[0]["status"] == "OPEN"
+        assert final_reps[0]["is_locked_final"] is True
+
+
+def test_btc_autopilot_zero_active_ask_quotes_and_http_429_returns_market_data_unavailable_unlocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    5) Zero-Active-Ask & HTTP 429 Guard:
+       - If all strikes have `0` active Ask quotes (`ask == 0` / empty orderbook), OR Kalshi returns an uncached
+         `HTTP 429` / network error, AutoPilot MUST return `MARKET_DATA_UNAVAILABLE` (`is_locked_final=False`)
+         and NEVER lock the day as `SKIPPED_NO_EDGE`, even past cutoff time!
+    """
+    app = create_app(data_dir=tmp_path / "ap_429_zero_ask_guard")
+    km = app.state.kalshi_manager
+
+    with TestClient(app) as c:
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "daily_enabled": True,
+                "weekly_enabled": False,
+                "daily_chain_id": "ens_ref3_aligned",
+                "min_consensus_level": "ANY",
+                "min_net_edge_cents": 2.0,
+            },
+        )
+
+        # Case A: Uncached HTTP 429 rate-limit error -> MARKET_DATA_UNAVAILABLE (0 locked reports)
+        def _raise_429(*args, **kwargs):
+            raise RuntimeError("Kalshi API (429): rate limit exceeded")
+
+        monkeypatch.setattr(km, "_cached_public_get", _raise_429)
+        r_429 = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": True, "now_utc": "2026-12-19T21:10:00Z"},  # 16:10 ET (past cutoff!)
+        ).json()
+        d_429 = r_429["cycle"]["timeframes"]["daily"]
+        assert d_429["action"] == "MARKET_DATA_UNAVAILABLE"
+        assert d_429["is_locked_final"] is False
+        assert c.get("/api/reports/daily").json()["reports"] == []
+
+        # Case B: Event listed, but empty orderbook (`0 active Ask quotes`: all bids/asks are 0.0000) past cutoff
+        empty_book_strikes = [
+            {"floor_strike": 46499.99, "yes_bid_cents": 0.0, "yes_ask_cents": 0.0, "no_bid_cents": 0.0, "no_ask_cents": 0.0},
+            {"floor_strike": 46999.99, "yes_bid_cents": 0.0, "yes_ask_cents": 0.0, "no_bid_cents": 0.0, "no_ask_cents": 0.0},
+        ]
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_autopilot_kalshi_board(
+                [
+                    {
+                        "event_ticker": "KXBTCD-26DEC1917",
+                        "series_ticker": "KXBTCD",
+                        "strike_date": "2026-12-19T22:00:00Z",
+                        "strikes": empty_book_strikes,
+                    }
+                ]
+            ),
+        )
+        r_zero = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": True, "now_utc": "2026-12-19T21:10:00Z"},  # 16:10 ET (past cutoff!)
+        ).json()
+        d_zero = r_zero["cycle"]["timeframes"]["daily"]
+        assert d_zero["action"] == "MARKET_DATA_UNAVAILABLE"
+        assert d_zero["is_locked_final"] is False
+        reps_zero = c.get("/api/reports/daily").json()["reports"]
+        assert reps_zero == []
+
+        # Case C: Quotes recover on next tick -> day was NOT locked, so order executes immediately!
+        ar_sat = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_ref3_aligned", "target_date": "2026-12-19"},
+        ).json()
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_autopilot_kalshi_board(
+                [
+                    {
+                        "event_ticker": "KXBTCD-26DEC1917",
+                        "series_ticker": "KXBTCD",
+                        "strike_date": "2026-12-19T22:00:00Z",
+                        "strikes": _build_profitable_btc_strikes_for_signal(ar_sat["kalshi_targets"]),
+                    }
+                ]
+            ),
+        )
+        r_ok = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": True, "now_utc": "2026-12-19T21:12:00Z"},
+        ).json()
+        assert r_ok["cycle"]["timeframes"]["daily"]["action"] == "ORDER_PLACED"
+
+
+def test_btc_autopilot_safety_gates_skipped_low_consensus_and_waiting_to_skipped_no_edge_after_cutoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    6) Verify safety gates:
+       - `SKIPPED_LOW_CONSENSUS` when consensus tier (`2/3` `CAUTIOUS` on weekly `2026-12-20`) < `min_consensus_level="FULL"`.
+       - `WAITING_FOR_EDGE` inside `target_date`'s entry window (`11:00 ET`), transitioning to locked `SKIPPED_NO_EDGE`
+         only when `now_et > target_window_cutoff_dt` (`16:05 ET` on `target_date`).
+    """
+    app = create_app(data_dir=tmp_path / "ap_safety_gates")
+    km = app.state.kalshi_manager
+
+    with TestClient(app) as c:
+        ar_d = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_ref3_aligned", "target_date": "2026-12-19"},
+        ).json()
+        ar_w = c.post(
+            "/api/auto/run",
+            json={"timeframe": "weekly", "chain_id": "weekly_ens_base3_aligned", "target_date": "2026-12-20"},
+        ).json()
+        assert ar_w["kalshi_targets"]["consensus_sizing"]["tier"] == "CAUTIOUS"
+
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_autopilot_kalshi_board(
+                [
+                    {
+                        "event_ticker": "KXBTCD-26DEC1917",
+                        "series_ticker": "KXBTCD",
+                        "strike_date": "2026-12-19T22:00:00Z",
+                        "strikes": _build_profitable_btc_strikes_for_signal(ar_d["kalshi_targets"]),
+                    },
+                    {
+                        "event_ticker": "KXBTCW-26DEC2017",
+                        "series_ticker": "KXBTCW",
+                        "strike_date": "2026-12-20T22:00:00Z",
+                        "strikes": _build_profitable_btc_strikes_for_signal(ar_w["kalshi_targets"]),
+                    },
+                ]
+            ),
+        )
+
+        # Gate 1: Weekly requires FULL (3/3), but weekly_ens_base3_aligned on 2026-12-20 is 2/3 (CAUTIOUS)
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "daily_enabled": False,
+                "weekly_enabled": True,
+                "weekly_chain_id": "weekly_ens_base3_aligned",
+                "min_consensus_level": "FULL",
+                "min_net_edge_cents": 2.0,
+            },
+        )
+        r_low = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": True, "now_utc": "2026-12-19T15:00:00Z"},
+        ).json()
+        assert r_low["cycle"]["timeframes"]["weekly"]["action"] == "SKIPPED_LOW_CONSENSUS"
+
+        # Gate 2: Daily inside entry window (`2026-12-19 11:00 ET` = `16:00:00Z`) with unachievable min_net_edge_cents=92.0
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "daily_enabled": True,
+                "weekly_enabled": False,
+                "daily_chain_id": "ens_ref3_aligned",
+                "min_consensus_level": "ANY",
+                "min_net_edge_cents": 92.0,
+            },
+        )
+        r_wait = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": False, "now_utc": "2026-12-19T16:00:00Z"},
+        ).json()
+        assert r_wait["cycle"]["timeframes"]["daily"]["action"] == "WAITING_FOR_EDGE"
+        d_rep_wait = next(r for r in c.get("/api/reports/daily").json()["reports"] if r["timeframe"] == "daily")
+        assert d_rep_wait["status"] == "WAITING_FOR_EDGE"
+        assert d_rep_wait["is_locked_final"] is False
+        assert d_rep_wait["best_candidate_snapshot"] is not None
+
+        # After 2026-12-19 15:45 ET cutoff (`2026-12-19 16:05 ET` = `21:05:00Z`) -> transitions to locked SKIPPED_NO_EDGE
+        r_after = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": False, "now_utc": "2026-12-19T21:05:00Z"},
+        ).json()
+        assert r_after["cycle"]["expired_waiting_finalized"] == 1
+        d_rep_final = next(r for r in c.get("/api/reports/daily").json()["reports"] if r["timeframe"] == "daily")
+        assert d_rep_final["status"] == "SKIPPED_NO_EDGE"
+        assert d_rep_final["is_locked_final"] is True
+
+
+def test_btc_autopilot_reconcile_tp_hit_and_1700_settlement_win_loss_btc_price_pnl_roi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    7) Verify `POST /api/reports/reconcile` lifecycle:
+       - Leg 1 reaches `Bid >= auto_tp_cents` -> liquidates with `TP_HIT` & exact Kalshi Maker fee.
+       - After `17:00 ET`, Kalshi settles remaining leg (`result="yes"|"no"`, `expiration_value="48250.75"`) ->
+         records `SETTLED_WIN` / `SETTLED_LOSS`, `settlement_btc_price == 48250.75`, exact `realized_pnl_usd`, and `roi_pct`.
+    """
+    app = create_app(data_dir=tmp_path / "ap_reconcile_lifecycle")
+    km = app.state.kalshi_manager
+
+    with TestClient(app) as c:
+        ar_sat = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_ref3_aligned", "target_date": "2026-12-19"},
+        ).json()
+        sat_strikes = _build_profitable_btc_strikes_for_signal(ar_sat["kalshi_targets"])
+        overrides: dict[str, dict] = {}
+
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_autopilot_kalshi_board(
+                [
+                    {
+                        "event_ticker": "KXBTCD-26DEC1917",
+                        "series_ticker": "KXBTCD",
+                        "strike_date": "2026-12-19T22:00:00Z",
+                        "strikes": sat_strikes,
+                    }
+                ],
+                single_market_overrides=overrides,
+            ),
+        )
+
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "daily_enabled": True,
+                "weekly_enabled": False,
+                "daily_chain_id": "ens_ref3_aligned",
+                "min_consensus_level": "ANY",
+                "min_net_edge_cents": 2.0,
+                "max_budget_usd": 60.0,
+                "auto_tp_enabled": True,
+            },
+        )
+        run_res = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": True, "now_utc": "2026-12-19T15:00:00Z"},
+        ).json()
+        assert run_res["cycle"]["timeframes"]["daily"]["action"] == "ORDER_PLACED"
+
+        rep_open = c.get("/api/reports/daily").json()["reports"][0]
+        assert rep_open["status"] == "OPEN"
+        legs = rep_open["legs"]
+        assert len(legs) >= 1
+        first_leg = legs[0]
+        tp_target = int(first_leg["auto_tp_cents"])
+        side = first_leg["side"]
+
+        # Step 1: Move first_leg's Bid to `tp_target` -> triggers `TP_HIT`
+        if side == "YES":
+            overrides[first_leg["ticker"]] = {
+                "yes_bid_dollars": f"{tp_target / 100.0:.4f}",
+                "yes_ask_dollars": f"{min(99, tp_target + 1) / 100.0:.4f}",
+            }
+        else:
+            overrides[first_leg["ticker"]] = {
+                "no_bid_dollars": f"{tp_target / 100.0:.4f}",
+                "no_ask_dollars": f"{min(99, tp_target + 1) / 100.0:.4f}",
+            }
+
+        rec1 = c.post("/api/reports/reconcile").json()
+        assert rec1["ok"] is True
+        rep_mid = rec1["reports"][0]
+        assert rep_mid["legs"][0]["leg_status"] == "TP_HIT"
+        assert rep_mid["legs"][0]["realized_pnl_usd"] > 0
+
+        # Step 2: Settle any remaining open legs after 17:00 ET with winning result & BTC settlement price 48250.75
+        win_res_str = "yes" if side == "YES" else "no"
+        for lg in rep_mid["legs"]:
+            if lg["leg_status"] == "OPEN":
+                overrides[lg["ticker"]] = {
+                    "status": "finalized",
+                    "result": win_res_str,
+                    "expiration_value": "48250.75",
+                }
+
+        rec2 = c.post("/api/reports/reconcile").json()
+        rep_closed = rec2["reports"][0]
+        assert rep_closed["status"] in ("TP_HIT", "SETTLED_WIN")
+        assert rep_closed["realized_pnl_usd"] is not None and rep_closed["realized_pnl_usd"] > 0
+        assert rep_closed["roi_pct"] > 0
+        if len(rep_closed["legs"]) > 1:
+            assert rep_closed["settlement_btc_price"] == pytest.approx(48250.75, abs=1e-2)
+        assert rec2["kpi_summary"]["open_count"] == 0
+        assert rec2["kpi_summary"]["closed_count"] == 1
+        assert rec2["kpi_summary"]["win_rate_pct"] == 100.0
+
+
+def test_btc_autopilot_delete_report_releases_lock_blocks_live_400_xlsx_export_and_app_password_401(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    8) Verify:
+       - `DELETE /api/reports/daily/{report_id}` deletes `DRY_RUN` / `SKIPPED_*` / `WAITING_*` records, cancels linked
+         open paper trades, and releases the idempotency lock so an immediate re-run places a fresh position.
+       - `DELETE /api/reports/daily/{report_id}` strictly blocks deleting executed `LIVE` positions with `HTTP 400`.
+       - `GET /api/reports/export.xlsx` builds a 3-sheet `.xlsx` (`KPI_Summary`, `Daily_Position_Reports`,
+         `Position_Strike_Legs`) with zero Gold references (`XAUUSD`, `KXGOLDD`, `KXGOLDW`, `طلا`).
+       - `APP_PASSWORD` auth middleware enforces `HTTP 401` across all 7 AutoPilot/Reports endpoints when locked.
+       - Compiled `frontend/dist` bundle includes all Tab 5 & AutoPilot test IDs and zero Gold tokens.
+    """
+    app = create_app(data_dir=tmp_path / "ap_delete_export_auth")
+    km = app.state.kalshi_manager
+    ap = app.state.autopilot
+
+    with TestClient(app) as c:
+        ar_sat = c.post(
+            "/api/auto/run",
+            json={"timeframe": "daily", "chain_id": "ens_ref3_aligned", "target_date": "2026-12-19"},
+        ).json()
+        monkeypatch.setattr(
+            km,
+            "_cached_public_get",
+            _make_mock_btc_autopilot_kalshi_board(
+                [
+                    {
+                        "event_ticker": "KXBTCD-26DEC1917",
+                        "series_ticker": "KXBTCD",
+                        "strike_date": "2026-12-19T22:00:00Z",
+                        "strikes": _build_profitable_btc_strikes_for_signal(ar_sat["kalshi_targets"]),
+                    }
+                ]
+            ),
+        )
+
+        c.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "daily_enabled": True,
+                "weekly_enabled": False,
+                "daily_chain_id": "ens_ref3_aligned",
+                "min_consensus_level": "ANY",
+                "min_net_edge_cents": 2.0,
+            },
+        )
+
+        # 1. Execute DRY_RUN report -> locked
+        r1 = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": True, "now_utc": "2026-12-19T15:00:00Z"},
+        ).json()
+        rep_id_1 = r1["cycle"]["timeframes"]["daily"]["report_id"]
+        assert rep_id_1
+
+        # Confirm idempotency blocks second run while report exists
+        r_blocked = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": True, "now_utc": "2026-12-19T15:05:00Z"},
+        ).json()
+        assert r_blocked["cycle"]["timeframes"]["daily"]["action"] == "IDEMPOTENT_SKIP"
+
+        # 2. Delete DRY_RUN test report -> releases idempotency lock + cancels paper orders -> immediate re-run succeeds!
+        del_res = c.delete(f"/api/reports/daily/{rep_id_1}")
+        assert del_res.status_code == 200
+        assert del_res.json()["deleted_report_id"] == rep_id_1
+        assert del_res.json()["canceled_paper_orders"] >= 1
+
+        r2 = c.post(
+            "/api/autopilot/run-now",
+            json={"ignore_time_window": True, "now_utc": "2026-12-19T15:10:00Z"},
+        ).json()
+        assert r2["cycle"]["timeframes"]["daily"]["action"] == "ORDER_PLACED"
+
+        # 3. Seed an executed LIVE position record and verify DELETE is strictly blocked with HTTP 400 Persian message
+        reports_on_disk = ap._load_reports()
+        live_audit_rep = {
+            **reports_on_disk[0],
+            "report_id": "rep-live-protected-001",
+            "idempotency_key": "daily:2026-12-20:KXBTCD-26DEC2017:LIVE",
+            "execution_mode": "LIVE",
+            "status": "OPEN",
+        }
+        reports_on_disk.append(live_audit_rep)
+        ap._save_reports(reports_on_disk)
+
+        del_live = c.delete("/api/reports/daily/rep-live-protected-001")
+        assert del_live.status_code == 400
+        assert "LIVE" in del_live.json()["detail"]
+
+        del_missing = c.delete("/api/reports/daily/non-existent-id")
+        assert del_missing.status_code == 404
+
+        # 4. Verify 3-sheet .xlsx export contains exact sheets and ZERO Gold references
+        xlsx_res = c.get("/api/reports/export.xlsx")
+        assert xlsx_res.status_code == 200
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_res.content), data_only=True)
+        assert wb.sheetnames == ["KPI_Summary", "Daily_Position_Reports", "Position_Strike_Legs"]
+        all_cells_text = []
+        for s_name in wb.sheetnames:
+            ws = wb[s_name]
+            for row in ws.iter_rows(values_only=True):
+                for val in row:
+                    if val is not None:
+                        all_cells_text.append(str(val))
+        joined_xlsx = "\n".join(all_cells_text)
+        assert "KXBTCD" in joined_xlsx
+        for forbidden in ("XAUUSD", "KXGOLDD", "KXGOLDW", "طلا"):
+            assert forbidden not in joined_xlsx
+
+        # 5. Verify APP_PASSWORD middleware enforces HTTP 401 across all 7 new endpoints when unauthenticated
+        monkeypatch.setenv("APP_PASSWORD", "btc-secret-2026")
+        unauth_client = TestClient(app)
+        assert unauth_client.get("/api/autopilot/status").status_code == 401
+        assert unauth_client.post("/api/autopilot/config", json={"enabled": False}).status_code == 401
+        assert unauth_client.post("/api/autopilot/run-now", json={}).status_code == 401
+        assert unauth_client.get("/api/reports/daily").status_code == 401
+        assert unauth_client.post("/api/reports/reconcile").status_code == 401
+        assert unauth_client.delete("/api/reports/daily/rep-live-protected-001").status_code == 401
+        assert unauth_client.get("/api/reports/export.xlsx").status_code == 401
+
+        auth_hdr = {"Authorization": "Bearer btc-secret-2026"}
+        assert unauth_client.get("/api/autopilot/status", headers=auth_hdr).status_code == 200
+        assert unauth_client.get("/api/reports/daily", headers=auth_hdr).status_code == 200
+        monkeypatch.delenv("APP_PASSWORD", raising=False)
+
+    # 6. Verify compiled frontend bundle includes Tab 5 & AutoPilot UI test IDs and zero Gold tokens
+    dist_dir = Path(__file__).resolve().parent.parent / "frontend" / "dist" / "assets"
+    bundle_text = "\n".join(p.read_text(encoding="utf-8") for p in dist_dir.glob("*.js"))
+    for req_id in (
+        "tab-daily-report-btn",
+        "daily-report-tab",
+        "autopilot-command-box",
+        "autopilot-ny-clock",
+        "autopilot-save-config-btn",
+        "autopilot-run-now-btn",
+        "daily-reports-reconcile-btn",
+        "daily-reports-export-btn",
+        "daily-report-delete-btn-",
+    ):
+        assert req_id in bundle_text, f"Missing Tab 5 test ID in compiled bundle: {req_id}"
+    for forbidden_gold in ("XAUUSD", "KXGOLDD", "KXGOLDW", "GOLD-FILTER-PRIORITY"):
+        assert forbidden_gold not in bundle_text, f"Forbidden Gold token in bundle: {forbidden_gold}"

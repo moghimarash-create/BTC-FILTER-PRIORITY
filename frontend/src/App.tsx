@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { api } from './api';
 import { AutoRunTab } from './components/AutoRunTab';
 import { CollapsibleProvider } from './components/CollapsibleBox';
+import { DailyReportTab } from './components/DailyReportTab';
 import { HeaderBar } from './components/HeaderBar';
 import { ManualDayTab } from './components/ManualDayTab';
 import { PriorityFormulaPanel } from './components/PriorityFormulaPanel';
@@ -12,6 +13,7 @@ import { StickyTargetNavBar } from './components/StickyTargetNavBar';
 import { WeeklyScheduleTab } from './components/WeeklyScheduleTab';
 import {
   ActiveTab,
+  AutoPilotExecutionMode,
   AutoRunResponse,
   ChainStep,
   ColumnDefaultTolerance,
@@ -45,11 +47,23 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTabState] = useState<ActiveTab>(() => {
     try {
       const qTab = new URLSearchParams(window.location.search).get('tab');
-      if (qTab === 'manual' || qTab === 'auto' || qTab === 'weekly' || qTab === 'optimizer') {
+      if (
+        qTab === 'manual' ||
+        qTab === 'auto' ||
+        qTab === 'weekly' ||
+        qTab === 'optimizer' ||
+        qTab === 'daily_report'
+      ) {
         return qTab;
       }
       const saved = window.localStorage.getItem('btc_filter_priority_active_tab');
-      if (saved === 'manual' || saved === 'auto' || saved === 'weekly' || saved === 'optimizer') {
+      if (
+        saved === 'manual' ||
+        saved === 'auto' ||
+        saved === 'weekly' ||
+        saved === 'optimizer' ||
+        saved === 'daily_report'
+      ) {
         return saved;
       }
     } catch {
@@ -125,12 +139,21 @@ export const App: React.FC = () => {
   const [includePending52, setIncludePending52] = useState<boolean>(true);
   const [weeklyData, setWeeklyData] = useState<WeeklyScheduleResponse | null>(null);
 
-  // Sync / Upload / Settings states
+  // Sync / Upload / Settings / AutoPilot Header Badge states
   const [isSyncing, setIsSyncing] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [authEnabled, setAuthEnabled] = useState(false);
+  const [autoPilotBadge, setAutoPilotBadge] = useState<{
+    enabled: boolean;
+    executionMode: AutoPilotExecutionMode;
+    openPositionsCount: number;
+  }>({
+    enabled: false,
+    executionMode: 'DRY_RUN',
+    openPositionsCount: 0,
+  });
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
 
   const handleLogout = useCallback(async () => {
@@ -227,21 +250,43 @@ export const App: React.FC = () => {
     ]
   );
 
+  const refreshAutoPilotHeaderBadge = useCallback(async () => {
+    try {
+      const st = await api.getAutoPilotStatus();
+      setAutoPilotBadge({
+        enabled: Boolean(st.config?.enabled),
+        executionMode: st.config?.execution_mode || 'DRY_RUN',
+        openPositionsCount: Number(st.open_positions_count || 0),
+      });
+    } catch {
+      // ignore background badge refresh error
+    }
+  }, []);
+
   const loadInitial = useCallback(async () => {
     try {
-      const [schemaRes, profRes, dailyChainRes, weeklyChainRes, authRes] = await Promise.all([
-        api.getSchema(),
-        api.getProfiles(),
-        api.getPriorityChains('daily'),
-        api.getPriorityChains('weekly'),
-        api.getAuthStatus().catch(() => ({ auth_enabled: false, authenticated: true })),
-      ]);
+      const [schemaRes, profRes, dailyChainRes, weeklyChainRes, authRes, apStatusRes] =
+        await Promise.all([
+          api.getSchema(),
+          api.getProfiles(),
+          api.getPriorityChains('daily'),
+          api.getPriorityChains('weekly'),
+          api.getAuthStatus().catch(() => ({ auth_enabled: false, authenticated: true })),
+          api.getAutoPilotStatus().catch(() => null),
+        ]);
       const urlParams = new URLSearchParams(window.location.search);
       const qTf: TimeframeMode = urlParams.get('tf') === 'weekly' ? 'weekly' : 'daily';
       const qDate = (urlParams.get('date') || '').trim();
       const qChain = (urlParams.get('chain') || '').trim();
 
       setAuthEnabled(Boolean(authRes.auth_enabled));
+      if (apStatusRes) {
+        setAutoPilotBadge({
+          enabled: Boolean(apStatusRes.config?.enabled),
+          executionMode: apStatusRes.config?.execution_mode || 'DRY_RUN',
+          openPositionsCount: Number(apStatusRes.open_positions_count || 0),
+        });
+      }
       setAllColumns(schemaRes.columns);
       setProfiles(profRes.profiles);
       setActiveProfileId(profRes.active_profile_id);
@@ -696,7 +741,10 @@ export const App: React.FC = () => {
           timeframe={timeframe}
           onChangeTimeframe={(tf) => handleSwitchTimeframe(tf)}
           activeTab={activeTab}
-          onChangeTab={setActiveTab}
+          onChangeTab={(nextTab) => {
+            setActiveTab(nextTab);
+            refreshAutoPilotHeaderBadge();
+          }}
           includeToday={includeToday}
           onToggleIncludeToday={() => {
             setPage(1);
@@ -712,6 +760,9 @@ export const App: React.FC = () => {
           activeChain={effectiveActiveChain}
           authEnabled={authEnabled}
           onLogout={handleLogout}
+          autoPilotEnabled={autoPilotBadge.enabled}
+          autoPilotMode={autoPilotBadge.executionMode}
+          openReportsCount={autoPilotBadge.openPositionsCount}
         />
 
         <main className="flex-1 max-w-[1640px] mx-auto w-full px-4 py-3 flex flex-col gap-3">
@@ -846,6 +897,19 @@ export const App: React.FC = () => {
               activeChain={activeChain}
               chains={chains}
               onSaveChain={handleSaveChain}
+              onNotify={notify}
+            />
+          )}
+
+          {activeTab === 'daily_report' && (
+            <DailyReportTab
+              dailyChains={chainsByTf.daily}
+              weeklyChains={chainsByTf.weekly}
+              onAutoPilotStateChange={setAutoPilotBadge}
+              onJumpToTargetDate={async (tf, d) => {
+                await handleSwitchTimeframe(tf, d);
+                setActiveTab('auto');
+              }}
               onNotify={notify}
             />
           )}

@@ -1,6 +1,8 @@
 """FastAPI Application for BTC-FILTER-PRIORITY (100% Database-Driven 94-Column DuckDB/Parquet Bitcoin & KXBTCD 17:00 ET Engine)."""
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 import datetime
 import hashlib
 import hmac
@@ -10,13 +12,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import duckdb
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
 from . import __version__
+from .autopilot import AutoPilotScheduler
 from .engine import DuckDBEngine
 from .ingestion import (
     fetch_google_sheet_readonly,
@@ -633,6 +636,8 @@ class KalshiOrderRequest(BaseModel):
     consensus_agree_count: Optional[int] = None
     consensus_total_evaluated: Optional[int] = None
     prevent_duplicate_event: bool = True
+    timeframe: Optional[str] = None
+    chain_id: Optional[str] = None
 
 
 class KalshiBarbellLegModel(BaseModel):
@@ -657,6 +662,32 @@ class KalshiBarbellRequest(BaseModel):
     confirm_live: bool = False
     target_date: Optional[str] = None
     predicted_dir: Optional[str] = None
+    timeframe: Optional[str] = None
+    chain_id: Optional[str] = None
+
+
+class AutoPilotConfigRequest(BaseModel):
+    enabled: Optional[bool] = None
+    execution_mode: Optional[str] = None  # 'DRY_RUN' | 'LIVE'
+    daily_enabled: Optional[bool] = None
+    weekly_enabled: Optional[bool] = None
+    daily_chain_id: Optional[str] = None
+    weekly_chain_id: Optional[str] = None
+    entry_window_start_et: Optional[str] = None
+    entry_window_cutoff_et: Optional[str] = None
+    poll_interval_sec: Optional[int] = None
+    min_consensus_level: Optional[str] = None  # 'ANY' | 'CAUTIOUS' | 'STRONG' | 'FULL'
+    min_net_edge_cents: Optional[float] = None
+    max_budget_usd: Optional[float] = None
+    consensus_sizing_enabled: Optional[bool] = None
+    auto_tp_enabled: Optional[bool] = None
+    auto_sync_sheets: Optional[bool] = None
+
+
+class AutoPilotRunNowRequest(BaseModel):
+    ignore_time_window: bool = True
+    reset_day_lock: bool = False
+    now_utc: Optional[str] = None
 
 
 def create_app(data_dir: Optional[Path] = None) -> FastAPI:
@@ -665,16 +696,52 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     smart_engine = SmartNarrowingEngine()
     kalshi_manager = KalshiTradingManager(data_dir=storage.data_dir)
 
+    def _autopilot_sync_sheets(profile_id: str) -> Dict[str, Any]:
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return {"synced": False, "skipped_pytest": True}
+        prof = storage.get_profile(profile_id)
+        if not str(prof.get("spreadsheet_url") or "").strip():
+            return {"synced": False, "skipped_no_sheet_url": True}
+        raw_rows, auth_mode = fetch_google_sheet_readonly(
+            spreadsheet_url_or_id=prof["spreadsheet_url"],
+            sheet_tab=prof["sheet_tab"],
+            gid=prof.get("gid"),
+        )
+        pq_path = storage.parquet_path(prof["id"])
+        summary = rows_to_parquet(raw_rows, pq_path, source_label=f"gsheet:{auth_mode}")
+        storage.update_profile_sync_meta(prof["id"], f"gsheet:{auth_mode}")
+        engine.invalidate(prof["id"])
+        smart_engine.invalidate(prof["id"])
+        return {"synced": True, "summary": summary}
+
+    autopilot = AutoPilotScheduler(
+        storage=storage,
+        engine=engine,
+        smart_engine=smart_engine,
+        kalshi_manager=kalshi_manager,
+        sync_profile_fn=_autopilot_sync_sheets,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await autopilot.start_background_loop()
+        try:
+            yield
+        finally:
+            await autopilot.stop_background_loop()
+
     app = FastAPI(
         title="BTC-FILTER-PRIORITY",
         version=__version__,
         description="100% Database-Driven 94-Column DuckDB/Parquet Bitcoin (BTCUSD · KXBTCD 17:00 ET) Smart Narrowing & Priority Engine (Zero External Coupling)",
         default_response_class=SafeJSONResponse,
+        lifespan=lifespan,
     )
     app.state.storage = storage
     app.state.engine = engine
     app.state.smart_engine = smart_engine
     app.state.kalshi_manager = kalshi_manager
+    app.state.autopilot = autopilot
 
     @app.middleware("http")
     async def app_password_auth_middleware(request: Request, call_next: Any) -> Response:
@@ -1933,14 +2000,31 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=401, detail=str(exc))
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc))
-        return {"ok": True, **res}
+        report_id: Optional[str] = None
+        if str(payload.action or "buy").strip().lower() == "buy":
+            try:
+                man_rep = autopilot.record_manual_trade_report(
+                    mode=payload.mode,
+                    target_date=payload.target_date,
+                    predicted_dir=payload.predicted_dir,
+                    legs_input=[payload.model_dump()],
+                    order_results=[res],
+                    timeframe=payload.timeframe,
+                    chain_id=payload.chain_id,
+                )
+                if man_rep:
+                    report_id = str(man_rep["report_id"])
+            except Exception:
+                report_id = None
+        return {"ok": True, "report_id": report_id, **res}
 
     @app.post("/api/kalshi/barbell")
     def api_kalshi_place_barbell(payload: KalshiBarbellRequest) -> Dict[str, Any]:
+        legs_dumped = [lg.model_dump() for lg in payload.legs]
         try:
             res = kalshi_manager.place_barbell_orders(
                 mode=payload.mode,
-                legs=[lg.model_dump() for lg in payload.legs],
+                legs=legs_dumped,
                 confirm_live=payload.confirm_live,
                 target_date=payload.target_date,
                 predicted_dir=payload.predicted_dir,
@@ -1951,7 +2035,24 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=401, detail=str(exc))
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc))
-        return {"ok": True, **res}
+
+        report_id: Optional[str] = None
+        try:
+            active_legs_in = [lg for lg in legs_dumped if int(lg.get("count") or 0) > 0]
+            man_rep = autopilot.record_manual_trade_report(
+                mode=payload.mode,
+                target_date=payload.target_date,
+                predicted_dir=payload.predicted_dir,
+                legs_input=active_legs_in,
+                order_results=res.get("results") or [],
+                timeframe=payload.timeframe,
+                chain_id=payload.chain_id,
+            )
+            if man_rep:
+                report_id = str(man_rep["report_id"])
+        except Exception:
+            report_id = None
+        return {"ok": True, "report_id": report_id, **res}
 
     @app.delete("/api/kalshi/order/{order_id}")
     def api_kalshi_cancel_order(
@@ -1969,6 +2070,115 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc))
         return {"ok": True, **res}
+
+    # ---- Autonomous 24/7 Bitcoin AutoPilot & Tab 5 Daily Position Reports Endpoints ----
+    @app.get("/api/autopilot/status")
+    def api_autopilot_status() -> Dict[str, Any]:
+        return {"ok": True, **autopilot.get_status()}
+
+    @app.post("/api/autopilot/config")
+    def api_autopilot_save_config(payload: AutoPilotConfigRequest) -> Dict[str, Any]:
+        try:
+            saved_cfg = autopilot.save_config(payload.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "ok": True,
+            "config": saved_cfg,
+            "status": autopilot.get_status(),
+            "message": "تنظیمات ربات اتوپایلوت ۲۴/۷ بیت‌کوین با موفقیت ذخیره شد.",
+        }
+
+    @app.post("/api/autopilot/run-now")
+    async def api_autopilot_run_now(
+        payload: Optional[AutoPilotRunNowRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        req_obj = payload or AutoPilotRunNowRequest()
+        parsed_now: Optional[datetime.datetime] = None
+        if req_obj.now_utc and req_obj.now_utc.strip():
+            try:
+                raw_ts = req_obj.now_utc.strip().replace("Z", "+00:00")
+                dt_cand = datetime.datetime.fromisoformat(raw_ts)
+                parsed_now = (
+                    dt_cand.replace(tzinfo=datetime.timezone.utc)
+                    if dt_cand.tzinfo is None
+                    else dt_cand.astimezone(datetime.timezone.utc)
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"فرمت زمان now_utc معتبر نیست: {exc}")
+        cycle = await autopilot.run_once(
+            force_window=req_obj.ignore_time_window,
+            reset_day_lock=req_obj.reset_day_lock,
+            now_utc=parsed_now,
+            trigger_source="RUN_NOW",
+        )
+        return {
+            "ok": True,
+            "cycle": cycle,
+            "status": autopilot.get_status(),
+        }
+
+    @app.get("/api/reports/daily")
+    def api_get_daily_reports(
+        timeframe: str = Query(default="all"),
+        mode: str = Query(default="all"),
+        status: str = Query(default="all"),
+        source: str = Query(default="all"),
+        limit: int = Query(default=200, ge=1, le=1000),
+    ) -> Dict[str, Any]:
+        res = autopilot.query_daily_reports(
+            timeframe=timeframe,
+            mode=mode,
+            status=status,
+            source=source,
+            limit=limit,
+        )
+        return {"ok": True, **res}
+
+    @app.post("/api/reports/reconcile")
+    async def api_reconcile_daily_reports() -> Dict[str, Any]:
+        rec = await asyncio.to_thread(autopilot.reconcile_open_positions)
+        queried = autopilot.query_daily_reports()
+        return {
+            "ok": True,
+            "reconcile": rec,
+            **queried,
+            "message": (
+                f"همگام‌سازی انجام شد ({rec['checked_open_reports']} پوزیشن باز بررسی شد، "
+                f"{rec['closed_now']} پوزیشن بسته/نقد شد)."
+            ),
+        }
+
+    @app.delete("/api/reports/daily/{report_id}")
+    def api_delete_daily_report(report_id: str) -> Dict[str, Any]:
+        try:
+            res = autopilot.delete_report(report_id=report_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, **res}
+
+    @app.get("/api/reports/export.xlsx")
+    def api_export_daily_reports_xlsx(
+        timeframe: str = Query(default="all"),
+        mode: str = Query(default="all"),
+        status: str = Query(default="all"),
+        source: str = Query(default="all"),
+    ) -> Response:
+        xlsx_bytes = autopilot.export_reports_xlsx(
+            timeframe=timeframe,
+            mode=mode,
+            status=status,
+            source=source,
+        )
+        date_tag = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+        filename = f"BTC_DAILY_POSITION_REPORTS_{date_tag}.xlsx"
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     # ---- Serve Compiled React SPA in Single-Container Production Mode ----
     if FRONTEND_DIST.exists():
