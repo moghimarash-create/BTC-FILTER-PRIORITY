@@ -436,10 +436,12 @@ export const api = {
       side: 'YES' | 'NO';
       count: number;
       price_cents: number;
+      current_ask_cents?: number | null;
       bid_cents?: number | null;
       time_in_force?: string;
       auto_tp_cents?: number | null;
       strike_type?: string | null;
+      nominal_strike?: number | null;
       floor_strike?: number | null;
       cap_strike?: number | null;
       fair_cents?: number | null;
@@ -452,6 +454,7 @@ export const api = {
     timeframe?: TimeframeMode;
     chain_id?: string;
     use_strategy4?: boolean;
+    use_dual_pullback_v1?: boolean;
     auto_tp_enabled?: boolean;
     maker_first_enabled?: boolean;
     maker_wait_sec?: number;

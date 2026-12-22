@@ -568,9 +568,10 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   const visibleLiveMarkets = useMemo(() => {
     const mkts = liveBoard?.markets || [];
     if (showAllLiveStrikes || mkts.length <= 16) return mkts;
-    const s4Tickers = new Set(
-      (liveBoard?.strategy4_recommendation?.legs || []).map((l) => l.ticker)
-    );
+    const s4Tickers = new Set([
+      ...(liveBoard?.strategy4_recommendation?.legs || []).map((l) => l.ticker),
+      ...(liveBoard?.dual_pullback_recommendation?.legs || []).map((l) => l.ticker),
+    ]);
     const p0 = view?.base_price || liveBoard?.implied_spot_price || 0;
     const tp3Price = view?.tp3?.price || p0;
     const minBand = p0 >= 10000 ? 1500 : 85;
@@ -672,6 +673,7 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
   const srcMeta = SOURCE_LABELS[view.base_price_source];
   const atmRec = liveBoard?.atm_recommendation || null;
   const s4Rec = liveBoard?.strategy4_recommendation || null;
+  const dualRec = liveBoard?.dual_pullback_recommendation || null;
 
   const handleP0InputChange = (raw: string) => {
     setP0Draft(raw);
@@ -736,6 +738,67 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
     atmRec?.is_full_3of3 ??
     Boolean(effectiveKalshi?.consensus_meta?.is_full_3of3 ?? (consensusTotalVal === 3 && consensusAgreeVal === 3));
   const isAtmBlockedBy3of3Lock = sourceMode === 'auto' && lock3of3 && !isFull3of3Active;
+
+  const handleExecuteDualPullbackClick = () => {
+    if (!dualRec?.available || !dualRec.legs || dualRec.legs.length === 0) return;
+    if (duplicateEventSummary.hasDuplicate) {
+      emitFeedback(
+        duplicateEventSummary.warningMessage ||
+          'محافظ ضد بت تکراری: روی این رویداد از قبل سفارش/پوزیشن باز وجود دارد.',
+        true
+      );
+      return;
+    }
+    const draftLegs: BarbellLegDraft[] = dualRec.legs
+      .filter((lg) => lg.contracts > 0)
+      .map((lg) => ({
+        role: lg.role,
+        roleLabel: lg.role_label,
+        weightPct: lg.weight_pct,
+        ticker: lg.ticker,
+        strikeDisplay: lg.strike_display,
+        side: lg.side,
+        count: lg.contracts,
+        priceCents: lg.price_cents,
+        currentAskCents: lg.current_ask_cents,
+        bidCents: lg.bid_cents,
+        fairCents: lg.fair_cents,
+        enableAutoTp: false,
+        autoTpCents: 99,
+        isRestingMakerLimit: lg.role === 'pullback_limit',
+        cancelAfterEt: lg.cancel_after_et,
+        freerollContracts: 0,
+        runnerContracts: lg.contracts,
+        evPerDollarPct: Number((lg.ev_per_dollar * 100).toFixed(1)),
+        exitStrategy: 'HOLD_TO_SETTLEMENT_1700',
+        strikeType: lg.strike_type,
+        nominalStrike: lg.nominal_strike,
+        floorStrike: lg.floor_strike,
+        capStrike: lg.cap_strike,
+        totalTwins: lg.total_twins,
+        winTwins: lg.win_twins,
+      }));
+    if (draftLegs.length === 0) return;
+
+    setOrderDraft({
+      kind: 'barbell',
+      targetDate: kalshi.target_date,
+      predictedDir: kalshi.predicted_dir,
+      timeframe,
+      chainId:
+        sourceMode === 'auto'
+          ? chainId || kalshi?.consensus_meta?.ensemble_id || undefined
+          : undefined,
+      splitLabel: dualRec.active_split_label,
+      consensusBadgeText: dualRec.consensus_badge_text || consensusBadgeText,
+      effectiveMultiplier: dualRec.effective_multiplier,
+      useDualPullbackV1: true,
+      useStrategy4: false,
+      autoTpEnabled: false,
+      makerFirstEnabled: s4MakerFirst,
+      legs: draftLegs,
+    });
+  };
 
   const handleExecuteStrategy4Click = () => {
     if (!s4Rec?.available || !s4Rec.legs || s4Rec.legs.length === 0) return;
@@ -2210,12 +2273,259 @@ export const KalshiTargetLadderPanel: React.FC<Props> = ({
                     </div>
                   )}
 
-                  {/* Primary Default Card: Strategy 4 Consensus-Adaptive Hybrid + EV/$ + Smart Free-Roll Exit */}
+                  {/* Primary Default Card: DUAL_ATM_PULLBACK_V1 (Leg 1 ATM ~50¢ No-TP + Leg 2 Resting Maker Pullback Limit Buy No-TP with 11:30 ET Auto-Expiry) */}
+                  <CollapsibleBox
+                    storageKey={`${storageKeyPrefix}_dual_atm_pullback_v1`}
+                    testId="kalshi-dual-pullback-v1-card"
+                    defaultExpanded={true}
+                    className="rounded-xl border-2 border-emerald-600 bg-gradient-to-l from-emerald-50/95 via-white to-amber-50/60 shadow-xs overflow-hidden"
+                    headerClassName="px-3 py-2.5 bg-emerald-50/90 hover:bg-emerald-100/60 transition-colors"
+                    bodyClassName="p-3 border-t border-emerald-300/85 space-y-2.5"
+                    icon={<Target className="h-4 w-4 text-emerald-700" />}
+                    title={
+                      <span data-testid="kalshi-dual-v1-badge">
+                        🎯 دو پوزیشنی دقیق: پله ۱ ATM (~50¢) + پله ۲ لیمیت پولبک (انقضا 11:30 ET · بدون TP)
+                      </span>
+                    }
+                    summaryPills={
+                      <>
+                        {(dualRec?.regime_label_fa || dualRec?.sizing_regime_label_fa) && (
+                          <span className="px-2 py-0.5 rounded bg-emerald-800 text-amber-200 border border-emerald-900 font-extrabold text-[10px]">
+                            {dualRec?.regime_label_fa || dualRec?.sizing_regime_label_fa}
+                          </span>
+                        )}
+                        <span className="px-2 py-0.5 rounded bg-slate-900 text-emerald-300 font-mono font-extrabold text-[10px] ltr-num">
+                          q={((dualRec?.signal_win_prob_q ?? ((kalshi?.aligned_count && kalshi?.total_twins) ? kalshi.aligned_count / kalshi.total_twins : 0.5)) * 100).toFixed(1)}% · T-Strike Only · Hold 17:00
+                        </span>
+                        <span
+                          data-testid="kalshi-dual-v1-capital-split"
+                          className="px-2 py-0.5 rounded bg-white text-slate-900 border border-emerald-300 font-mono font-extrabold text-[11px] ltr-num"
+                        >
+                          پرشده: ${(dualRec?.filled_cost_usd ?? 0).toFixed(2)} | رزرو لیمیت: $
+                          {(dualRec?.reserved_limit_cost_usd ?? 0).toFixed(2)}
+                        </span>
+                      </>
+                    }
+                    headerRight={
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        {executionMode === 'live' && (
+                          <label className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-2 py-1 font-extrabold text-emerald-950 cursor-pointer shadow-2xs">
+                            <input
+                              type="checkbox"
+                              checked={s4MakerFirst}
+                              onChange={(e) => setS4MakerFirst(e.target.checked)}
+                              className="accent-emerald-600 h-3.5 w-3.5"
+                            />
+                            <span>Maker-First پله ۱ (ask-1¢)</span>
+                          </label>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={handleExecuteDualPullbackClick}
+                          disabled={!dualRec?.available || duplicateEventSummary.hasDuplicate}
+                          data-testid="kalshi-execute-dual-v1-btn"
+                          className={`px-3.5 py-1.5 rounded-lg font-extrabold inline-flex items-center gap-1.5 shadow-xs transition disabled:opacity-45 disabled:cursor-not-allowed ${
+                            executionMode === 'live'
+                              ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                              : 'bg-emerald-700 hover:bg-emerald-800 text-amber-200'
+                          }`}
+                        >
+                          <Zap className="h-3.5 w-3.5" />
+                          <span>
+                            {duplicateEventSummary.hasDuplicate
+                              ? 'مسدود (پوزیشن/سفارش باز)'
+                              : !dualRec?.available
+                              ? 'در انتظار ATM [38..64¢]'
+                              : executionMode === 'live'
+                              ? `اجرای ۲ پوزیشنی دقیق (${dualRec.legs.length} پله · LIVE)`
+                              : `اجرای ۲ پوزیشنی دقیق (${dualRec.legs.length} پله · Dry-Run)`}
+                          </span>
+                        </button>
+                      </div>
+                    }
+                  >
+                    {dualRec?.available && dualRec.legs.length > 0 ? (
+                      <div className="space-y-2.5 text-xs">
+                        <div
+                          className={`grid grid-cols-1 ${
+                            dualRec.legs.length >= 2 ? 'lg:grid-cols-2' : 'lg:grid-cols-1'
+                          } gap-2.5`}
+                        >
+                          {dualRec.legs.map((lg) => {
+                            const isPullbackLeg = lg.role === 'pullback_limit';
+                            return (
+                              <div
+                                key={lg.ticker}
+                                data-testid={`kalshi-dual-v1-leg-${lg.role}`}
+                                className={`rounded-xl border p-3 space-y-2 shadow-2xs ${
+                                  isPullbackLeg
+                                    ? 'border-amber-300 bg-amber-50/40'
+                                    : 'border-emerald-300 bg-white'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                                  <span className="font-extrabold text-slate-900">
+                                    {lg.role_label}
+                                  </span>
+                                  {isPullbackLeg ? (
+                                    <span
+                                      data-testid="kalshi-dual-v1-leg2-resting-badge"
+                                      className="rounded bg-amber-200 border border-amber-400 text-amber-950 px-2 py-0.5 font-mono text-[10px] font-extrabold ltr-num"
+                                    >
+                                      RESTING @ {lg.price_cents}¢ تا {lg.cancel_after_et || '11:30'} ET
+                                    </span>
+                                  ) : (
+                                    <span className="rounded bg-emerald-100 border border-emerald-300 text-emerald-950 px-2 py-0.5 font-mono text-[10px] font-extrabold ltr-num">
+                                      IMMEDIATE ATM · بدون TP
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className={`px-2 py-0.5 rounded font-mono text-[10px] font-extrabold text-white ${
+                                        lg.side === 'YES' ? 'bg-emerald-600' : 'bg-rose-600'
+                                      }`}
+                                    >
+                                      {isPullbackLeg ? `LIMIT BUY ${lg.side}` : `BUY ${lg.side}`}
+                                    </span>
+                                    <span className="font-mono font-extrabold text-slate-950 text-xs ltr-num">
+                                      {lg.strike_display}
+                                    </span>
+                                  </div>
+                                  <span className="font-mono text-[10px] bg-white border border-slate-300 rounded px-1.5 py-0.5 text-slate-700 ltr-num">
+                                    {lg.ticker}
+                                  </span>
+                                </div>
+
+                                <div className="grid grid-cols-3 gap-1.5 text-[11px] font-mono ltr-num">
+                                  <div className="rounded bg-white border border-slate-200 px-2 py-1">
+                                    <div className="font-sans text-[9px] text-slate-500 font-bold">
+                                      {isPullbackLeg ? 'لیمیت Maker (Bid/Ask فعلی)' : 'تعداد و قیمت ATM'}
+                                    </div>
+                                    <div className="font-extrabold text-slate-950">
+                                      {lg.contracts}× @ {lg.price_cents}¢
+                                      {isPullbackLeg && (
+                                        <span className="text-[10px] text-slate-500 font-semibold">
+                                          {' '}
+                                          ({lg.bid_cents}/{lg.current_ask_cents}¢)
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="rounded bg-white border border-slate-200 px-2 py-1">
+                                    <div className="font-sans text-[9px] text-slate-500 font-bold">
+                                      Fair / Edge
+                                    </div>
+                                    <div className="font-extrabold text-emerald-700">
+                                      {lg.fair_cents.toFixed(0)}¢ /{' '}
+                                      {lg.net_edge_cents >= 0 ? '+' : ''}
+                                      {lg.net_edge_cents.toFixed(1)}¢
+                                    </div>
+                                  </div>
+                                  <div className="rounded bg-white border border-slate-200 px-2 py-1">
+                                    <div className="font-sans text-[9px] text-slate-500 font-bold">
+                                      {isPullbackLeg ? 'سرمایه رزرو لیمیت' : 'سرمایه پرشده فوری'}
+                                    </div>
+                                    <div
+                                      className={`font-extrabold ${
+                                        isPullbackLeg ? 'text-amber-900' : 'text-slate-950'
+                                      }`}
+                                    >
+                                      $
+                                      {(isPullbackLeg
+                                        ? lg.reserved_limit_cost_usd
+                                        : lg.total_cost_usd
+                                      ).toFixed(2)}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="pt-1 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-bold">
+                                  {isPullbackLeg ? (
+                                    <>
+                                      <span className="text-amber-950">
+                                        🛡️ گارد زیر Bid ({lg.price_cents}¢ &lt; Bid {lg.bid_cents}¢) · ۷۵٪ تخفیف کارمزد Maker ($
+                                        {(lg.planned_maker_fee_usd ?? 0).toFixed(2)})
+                                      </span>
+                                      <span className="text-slate-600">
+                                        لغو خودکار ۱۱:۳۰ ET در صورت عدم پولبک ($0.00)
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <span className="text-emerald-900">
+                                        ✓ کلمپ ATM [42¢..60¢] · نگهداری ۱۰۰٪ تا تسویه ۱۷:۰۰ ($1.00 · کارمزد خروج صفر)
+                                      </span>
+                                      <span className="font-mono text-slate-600 ltr-num">
+                                        Fee: ${lg.fee_dollars.toFixed(2)}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <div className="rounded-lg border border-emerald-200 bg-white/95 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-2 font-bold text-slate-800">
+                            <span>
+                              سرمایه پرشده (پله ۱):{' '}
+                              <b className="font-mono text-emerald-800 ltr-num">
+                                ${(dualRec.filled_cost_usd ?? 0).toFixed(2)}
+                              </b>
+                            </span>
+                            <span className="text-slate-300">|</span>
+                            <span>
+                              سرمایه رزرو لیمیت (پله ۲ تا ۱۱:۳۰ ET):{' '}
+                              <b className="font-mono text-amber-900 ltr-num">
+                                ${(dualRec.reserved_limit_cost_usd ?? 0).toFixed(2)}
+                              </b>
+                            </span>
+                            <span className="text-slate-300">|</span>
+                            <span>
+                              جمع متعهدشده:{' '}
+                              <b className="font-mono text-slate-950 ltr-num">
+                                ${(dualRec.committed_total_cost_usd ?? 0).toFixed(2)}
+                              </b>
+                            </span>
+                          </div>
+                          <span className="font-mono text-[10px] text-slate-600 ltr-num">
+                            B_eff: ${(dualRec.b_eff_usd ?? dualRec.effective_budget_usd ?? 0).toFixed(2)} (Max ${(dualRec.max_order_usd ?? 50).toFixed(2)}) · Payout Max: $
+                            {(dualRec.total_max_payout_usd ?? dualRec.total_contracts ?? 0).toFixed(2)}
+                          </span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        data-testid="kalshi-dual-v1-waiting-msg"
+                        className="rounded-lg border border-amber-300 bg-amber-50/90 px-3 py-2.5 text-xs text-amber-950 font-bold flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <span>
+                          ⏳{' '}
+                          {dualRec?.reason ||
+                            'یک روز آینده (PENDING) یا رویداد باز ساعت ۱۷:۰۰ کالشی (KXBTCD) را انتخاب کنید تا پله ۱ ATM (~50¢) و پله ۲ لیمیت پولبک (انقضای ۱۱:۳۰ ET · بدون TP) محاسبه شوند.'}
+                        </span>
+                        {dualRec?.filter_diagnostics && (
+                          <span className="font-mono text-[10px] bg-white border border-amber-300 rounded px-2 py-0.5 ltr-num">
+                            رد &lt;38¢ لاتاری: {dualRec.filter_diagnostics.rejected_lottery_under_38_count ?? 0} · رد &gt;64¢ گران:{' '}
+                            {dualRec.filter_diagnostics.rejected_expensive_over_64_count ?? 0} · رد B-bracket:{' '}
+                            {dualRec.filter_diagnostics.rejected_bracket_count ?? 0}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </CollapsibleBox>
+
+                  {/* Legacy Option (Collapsed): Strategy 4 Consensus-Adaptive Hybrid + EV/$ + Smart Free-Roll Exit */}
                   {s4Rec && (
                     <CollapsibleBox
                       storageKey={`${storageKeyPrefix}_strategy4_hybrid_freeroll_v1`}
                       testId="kalshi-strategy4-hybrid-card"
-                      defaultExpanded={true}
+                      defaultExpanded={false}
                       className="rounded-xl border-2 border-indigo-500 bg-gradient-to-l from-indigo-50/95 via-white to-emerald-50/60 shadow-xs overflow-hidden"
                       headerClassName="px-3 py-2.5 bg-indigo-50/85 hover:bg-indigo-100/60 transition-colors"
                       bodyClassName="p-3 border-t border-indigo-300/80 space-y-2.5"

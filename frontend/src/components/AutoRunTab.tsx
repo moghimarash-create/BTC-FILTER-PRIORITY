@@ -188,6 +188,12 @@ export const AutoRunTab: React.FC<Props> = ({
               )}
             </>
           )}
+          <span
+            data-testid="tab2-dual-pullback-strategy-badge"
+            className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-300 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-950"
+          >
+            🎯 دو پوزیشنی دقیق: پله ۱ ATM (~50¢) + پله ۲ لیمیت پولبک (انقضا 11:30 ET · بدون TP)
+          </span>
         </div>
 
         <button

@@ -181,6 +181,184 @@ STRATEGY4_MAX_SPREAD_CENTS = 12
 STRATEGY4_DEFAULT_MIN_NET_EDGE_CENTS = 2.0
 STRATEGY4_DEFAULT_MIN_EV_PER_DOLLAR = 0.15
 
+# ---- DUAL_ATM_PULLBACK_V1 Constants (Position 1 ATM ~50¢ No-TP + Position 2 Resting Pullback Limit No-TP, 11:30 ET Auto-Expiry) ----
+DUAL_V1_STRATEGY_ID = "DUAL_ATM_PULLBACK_V1"
+DUAL_V1_PRIMARY_MIN_ASK_CENTS = 42
+DUAL_V1_PRIMARY_MAX_ASK_CENTS = 60
+DUAL_V1_FALLBACK_MIN_ASK_CENTS = 38
+DUAL_V1_FALLBACK_MAX_ASK_CENTS = 64
+DUAL_V1_TARGET_ATM_CENTS = 50
+DUAL_V1_MAX_SPREAD_CENTS = 12
+
+DUAL_V1_PULLBACK_IDEAL_MIN_ASK_CENTS = 56
+DUAL_V1_PULLBACK_IDEAL_MAX_ASK_CENTS = 78
+DUAL_V1_PULLBACK_TARGET_ASK_CENTS = 63
+
+DUAL_V1_LIMIT_TARGET_STRONG_CENTS = 45
+DUAL_V1_LIMIT_TARGET_CAUTIOUS_CENTS = 43
+DUAL_V1_LIMIT_MIN_CENTS = 35
+DUAL_V1_LIMIT_MAX_CENTS = 48
+DUAL_V1_CANCEL_AFTER_ET = "11:30"
+
+
+def maker_fee_per_contract(price_cents: int) -> float:
+    """
+    Unit Kalshi Maker fee rate (`0.0175 * p * (1 - p)`) at `price_cents` (`p = price_cents / 100.0`).
+    At `45¢`: `0.0175 * 0.45 * 0.55 = 0.00433125` USD/contract -> `c2 = 0.45433125` -> `w1 = round(1 - c2, 4) = 0.5457 (~0.546)`.
+    """
+    p = max(0.0, min(1.0, float(price_cents) / 100.0))
+    if p <= 0.0 or p >= 1.0:
+        return 0.0
+    return 0.0175 * p * (1.0 - p)
+
+
+def compute_dual_pullback_limit_price_cents(
+    *,
+    target_limit_cents: int,
+    side_bid_2_cents: int,
+    side_ask_2_cents: int,
+) -> int:
+    """
+    Non-Crossing Resting Limit Guard (`گارد سخت عدم تقاطع فوری اردربوک`):
+      `limit_2_cents = clamp(min(target_limit_cents, side_bid_2 - 2, side_ask_2 - 3), 35, 48)`
+    Guarantees the order sits strictly below current Bid as a Resting Maker order (`75%` fee discount).
+    """
+    raw_lim = min(int(target_limit_cents), int(side_bid_2_cents) - 2, int(side_ask_2_cents) - 3)
+    return max(DUAL_V1_LIMIT_MIN_CENTS, min(DUAL_V1_LIMIT_MAX_CENTS, int(raw_lim)))
+
+
+def compute_dual_pullback_v1_sizing(
+    *,
+    b_eff_usd: float,
+    ask_1_cents: int,
+    limit_2_cents: Optional[int],
+    signal_win_prob_q: float,
+    is_cautious_2of3: bool,
+    max_order_usd: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Exact verbatim mathematical sizing for `DUAL_ATM_PULLBACK_V1`:
+      - Unit effective cost of Leg 2 with Kalshi Maker fee:
+          `c2 = (limit_2_cents / 100.0) + maker_fee_per_contract(limit_2_cents)`
+      - 3 Weight Regimes:
+          1) `3/3` (`not is_cautious_2of3`) and `q >= 0.80`: `w1 = 0.60`, `w2 = 0.40` (`limit_2 = 45¢` target)
+          2) `3/3` (`not is_cautious_2of3`) and `q < 0.80`: `w1 = round(1.0 - c2, 4)` (~0.546), `w2 = round(1.0 - w1, 4)` (~0.454)
+          3) `2/3 CAUTIOUS` (`is_cautious_2of3`): `w1 = 0.50`, `w2 = 0.50` (`limit_2 = 43¢` target)
+      - Integer contract counts:
+          * `N1` maximized in `B_eff * w1` with exact Kalshi Taker fee ceiling (`ceil(7 * C * p1 * (1 - p1)) / 100`).
+          * `N2` maximized in exact remainder `B_rem = B_eff - cost_1` with exact Kalshi Maker fee ceiling
+            (`ceil(1.75 * C * p2 * (1 - p2)) / 100`) so `cost_1 + committed_cost_2 <= min(B_eff, max_order_usd)`
+            without exceeding by even `$0.01`.
+          * If `B_eff` is very small and `N2 < 1` (or `limit_2_cents is None`), 100% of `B_eff` is allocated to `N1`.
+    """
+    hard_cap = round(max(0.0, float(b_eff_usd)), 2)
+    if max_order_usd is not None:
+        hard_cap = round(min(hard_cap, max(0.0, float(max_order_usd))), 2)
+
+    q_clean = max(0.0, min(1.0, float(signal_win_prob_q)))
+    eff_lim2 = int(limit_2_cents) if limit_2_cents is not None else (
+        DUAL_V1_LIMIT_TARGET_CAUTIOUS_CENTS if is_cautious_2of3 else DUAL_V1_LIMIT_TARGET_STRONG_CENTS
+    )
+    c2_unit = (eff_lim2 / 100.0) + maker_fee_per_contract(eff_lim2)
+
+    if is_cautious_2of3:
+        w1 = 0.50
+        w2 = 0.50
+        regime_code = "CAUTIOUS_2OF3_50_50"
+        regime_label_fa = "توافق ۲ از ۳ احتیاطی (۵۰٪ / ۵۰٪ · لیمیت ۴۳¢)"
+    elif q_clean >= 0.80 - 1e-9:
+        w1 = 0.60
+        w2 = 0.40
+        regime_code = "STRONG_3OF3_HIGH_Q_60_40"
+        regime_label_fa = "توافق ۳ از ۳ قوی با q ≥ ۸۰٪ (۶۰٪ / ۴۰٪ · لیمیت ۴۵¢)"
+    else:
+        w1 = round(1.0 - c2_unit, 4)
+        w2 = round(1.0 - w1, 4)
+        regime_code = "STRONG_3OF3_BREAKEVEN_W1"
+        regime_label_fa = f"توافق ۳ از ۳ بیمه سربه‌سر ({w1 * 100:.1f}٪ / {w2 * 100:.1f}٪ · لیمیت ۴۵¢)"
+
+    p1 = float(ask_1_cents) / 100.0
+
+    def _max_taker_contracts(p_val: float, cap_usd: float) -> Tuple[int, float, float]:
+        if cap_usd <= 0.0 or p_val <= 0.0 or p_val >= 1.0:
+            return 0, 0.0, 0.0
+        upper = int(cap_usd / p_val) + 2
+        best_c = 0
+        best_fee = 0.0
+        best_cost = 0.0
+        for cand_c in range(upper, 0, -1):
+            fee_v = compute_kalshi_taker_fee_dollars(cand_c, p_val)
+            cost_v = round(cand_c * p_val + fee_v, 2)
+            if cost_v <= cap_usd + 1e-9:
+                best_c = cand_c
+                best_fee = round(fee_v, 2)
+                best_cost = cost_v
+                break
+        return best_c, best_fee, best_cost
+
+    def _max_maker_contracts(p_val: float, cap_usd: float) -> Tuple[int, float, float]:
+        if cap_usd <= 0.0 or p_val <= 0.0 or p_val >= 1.0:
+            return 0, 0.0, 0.0
+        upper = int(cap_usd / p_val) + 2
+        best_c = 0
+        best_fee = 0.0
+        best_cost = 0.0
+        for cand_c in range(upper, 0, -1):
+            fee_v = compute_kalshi_maker_fee_dollars(cand_c, p_val)
+            cost_v = round(cand_c * p_val + fee_v, 2)
+            if cost_v <= cap_usd + 1e-9:
+                best_c = cand_c
+                best_fee = round(fee_v, 2)
+                best_cost = cost_v
+                break
+        return best_c, best_fee, best_cost
+
+    single_leg_fallback = False
+    if limit_2_cents is not None:
+        budget_1 = round(hard_cap * w1, 4)
+        n1, fee_1, cost_1 = _max_taker_contracts(p1, min(hard_cap, budget_1))
+        b_rem = round(max(0.0, hard_cap - cost_1), 4)
+        p2 = float(limit_2_cents) / 100.0
+        n2, fee_2, committed_cost_2 = _max_maker_contracts(p2, b_rem)
+        while n2 > 0 and round(cost_1 + committed_cost_2, 2) > hard_cap + 1e-9:
+            n2 -= 1
+            fee_2 = round(compute_kalshi_maker_fee_dollars(n2, p2), 2) if n2 > 0 else 0.0
+            committed_cost_2 = round(n2 * p2 + fee_2, 2) if n2 > 0 else 0.0
+
+        if n2 < 1 or n1 < 1:
+            n1, fee_1, cost_1 = _max_taker_contracts(p1, hard_cap)
+            n2 = 0
+            fee_2 = 0.0
+            committed_cost_2 = 0.0
+            b_rem = round(max(0.0, hard_cap - cost_1), 4)
+            single_leg_fallback = True
+    else:
+        n1, fee_1, cost_1 = _max_taker_contracts(p1, hard_cap)
+        n2 = 0
+        fee_2 = 0.0
+        committed_cost_2 = 0.0
+        b_rem = round(max(0.0, hard_cap - cost_1), 4)
+        single_leg_fallback = True
+
+    return {
+        "b_eff_usd": hard_cap,
+        "signal_win_prob_q": round(q_clean, 4),
+        "c2_unit_effective": round(c2_unit, 6),
+        "w1": w1,
+        "w2": w2,
+        "sizing_regime": regime_code,
+        "sizing_regime_label_fa": regime_label_fa,
+        "single_leg_fallback": single_leg_fallback,
+        "n1": n1,
+        "fee_1_usd": fee_1,
+        "cost_1_usd": cost_1,
+        "b_rem_usd": round(b_rem, 2),
+        "n2": n2,
+        "fee_2_maker_usd": fee_2,
+        "committed_cost_2_usd": committed_cost_2,
+        "committed_total_cost_usd": round(cost_1 + committed_cost_2, 2),
+    }
+
 
 def is_directional_threshold_market(market: Dict[str, Any]) -> bool:
     """
@@ -2974,7 +3152,29 @@ class KalshiTradingManager:
             smart_sizing_enabled=consensus_sizing_enabled,
             min_net_edge_cents=STRATEGY4_DEFAULT_MIN_NET_EDGE_CENTS,
             min_ev_per_dollar=STRATEGY4_DEFAULT_MIN_EV_PER_DOLLAR,
-            auto_tp_enabled=True,
+            auto_tp_enabled=False,
+        )
+
+        up_twins_cnt = int(kalshi_targets.get("up_twins") or 0)
+        down_twins_cnt = int(kalshi_targets.get("down_twins") or 0)
+        if isinstance(consensus_meta, dict) and consensus_meta.get("confidence_pct") is not None:
+            sig_win_q = max(0.0, min(1.0, float(consensus_meta["confidence_pct"]) / 100.0))
+        elif n_twins > 0:
+            aligned_twins_cnt = up_twins_cnt if predicted_dir == "UP" else down_twins_cnt
+            sig_win_q = max(0.0, min(1.0, float(aligned_twins_cnt) / float(n_twins)))
+        else:
+            sig_win_q = 0.50
+
+        dual_pullback_plan = self.select_dual_atm_pullback_v1(
+            markets=enriched_markets,
+            predicted_dir=predicted_dir,
+            bankroll_usd=active_bankroll,
+            max_order_usd=cfg["max_order_usd"],
+            remaining_daily_exposure_usd=remaining_daily_exp,
+            max_budget_usd=cfg["max_order_usd"],
+            consensus_sizing=active_consensus_sizing,
+            smart_sizing_enabled=consensus_sizing_enabled,
+            signal_win_prob_q=sig_win_q,
         )
 
         blocked_tkr_lbl = (blocked_weekly_event or {}).get("event_ticker") or w_series
@@ -3037,8 +3237,9 @@ class KalshiTradingManager:
             "duplicate_event_guard": duplicate_guard,
             "updated_kalshi_targets": kalshi_targets if reanchored_to_implied_spot else None,
             "total_twins": n_twins,
-            "up_twins": int(kalshi_targets.get("up_twins") or 0),
-            "down_twins": int(kalshi_targets.get("down_twins") or 0),
+            "up_twins": up_twins_cnt,
+            "down_twins": down_twins_cnt,
+            "signal_win_prob_q": round(sig_win_q, 4),
             "sizing_context": {
                 "mode": eff_mode_str,
                 "bankroll_usd": round(active_bankroll, 2),
@@ -3054,6 +3255,7 @@ class KalshiTradingManager:
             "atm_recommendation": atm_plan,
             "barbell_recommendation": barbell_plan,
             "strategy4_recommendation": strategy4_plan,
+            "dual_pullback_recommendation": dual_pullback_plan,
             "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
 
@@ -4381,6 +4583,531 @@ class KalshiTradingManager:
             "reason": None,
         }
 
+    @staticmethod
+    def select_dual_atm_pullback_v1(
+        *,
+        markets: Sequence[Dict[str, Any]],
+        predicted_dir: str,
+        bankroll_usd: float,
+        max_order_usd: float,
+        remaining_daily_exposure_usd: float,
+        max_budget_usd: Optional[float] = None,
+        consensus_sizing: Optional[Dict[str, Any]] = None,
+        smart_sizing_enabled: bool = True,
+        signal_win_prob_q: Optional[float] = None,
+        max_spread_cents: float = float(DUAL_V1_MAX_SPREAD_CENTS),
+    ) -> Dict[str, Any]:
+        """
+        DUAL_ATM_PULLBACK_V1 — 2-Position Hold-to-Settlement Strategy (Zero Auto-TP + 11:30 ET Resting Expiry):
+          1. Directional `T`-strikes ONLY (rejects all `B`-bracket markets) with valid quotes
+             `1 <= side_bid <= side_ask <= 99` and `side_ask - side_bid <= 12¢`.
+          2. Leg 1 (`atm_50`): `side_ask_cents` in `[42, 60]` closest to `50¢` (fallback `[38, 64]` ONLY if `[42, 60]` empty;
+             strictly forbids `< 38¢` lottery strikes and `> 64¢` expensive strikes). Executed immediately, `hold_to_settlement=True`.
+          3. Leg 2 (`pullback_limit`): Symmetric safer geometric bracket (`strike_2 < strike_1` for `UP`, `strike_2 > strike_1` for `DOWN`)
+             with `side_ask_2 > side_ask_1` in ideal `[56, 78]` closest to `63¢` (fallback: nearest adjacent safer bracket to `strike_1`),
+             priced via Non-Crossing Resting Limit Guard `clamp(min(target, side_bid_2 - 2, side_ask_2 - 3), 35, 48)` (`target = 45¢` for `3/3`, `43¢` for `2/3`),
+             resting Maker Limit Buy with `cancel_after_et = "11:30"` and `hold_to_settlement = True`.
+          4. Mathematical 3-regime sizing (`60/40` for `3/3` & `q>=0.80`; `round(1-c2,4)/round(1-w1,4)` for `3/3` & `q<0.80`;
+             `50/50` on `0.50x` budget for `2/3 CAUTIOUS`) ensuring `cost_1 + committed_cost_2 <= min(B_eff, max_order_usd)`.
+        """
+        clean_dir = "DOWN" if str(predicted_dir or "UP").strip().upper() == "DOWN" else "UP"
+        side = "NO" if clean_dir == "DOWN" else "YES"
+        eff_max_spread = float(max_spread_cents if max_spread_cents is not None else DUAL_V1_MAX_SPREAD_CENTS)
+
+        raw_cs_in = consensus_sizing if isinstance(consensus_sizing, dict) else {}
+        if (
+            str(raw_cs_in.get("tier") or "").strip().upper() == "STRONG"
+            and raw_cs_in.get("agree_count") is None
+            and raw_cs_in.get("total_members") is None
+            and not raw_cs_in.get("vote_ratio")
+            and raw_cs_in.get("multiplier") is None
+        ):
+            raw_cs_in = {**raw_cs_in, "agree_count": 3, "total_members": 3}
+
+        cs = apply_consensus_sizing_toggle(
+            raw_cs_in,
+            consensus_sizing_enabled=smart_sizing_enabled,
+            fallback_dir=clean_dir,
+        )
+        tier = str(cs.get("tier") or "FULL").upper()
+        is_cautious_2of3 = tier not in ("FULL", "STRONG")
+        raw_mult = float(cs.get("multiplier") or (0.50 if is_cautious_2of3 else 1.00))
+        eff_mult = float(cs.get("effective_multiplier") or (raw_mult if smart_sizing_enabled else 1.00))
+
+        req_budget = float(max_budget_usd) if max_budget_usd is not None else float(max_order_usd)
+        base_cap_usd = max(0.0, min(req_budget, float(max_order_usd)))
+        b_eff_usd = round(
+            max(
+                0.0,
+                min(
+                    base_cap_usd * eff_mult,
+                    float(max_order_usd),
+                    float(remaining_daily_exposure_usd),
+                    float(bankroll_usd),
+                ),
+            ),
+            2,
+        )
+
+        rejected_brackets = 0
+        rejected_quotes = 0
+        rejected_spread = 0
+        screened_pool: List[Dict[str, Any]] = []
+
+        for m in markets or []:
+            if m.get("is_tradable") is False:
+                continue
+            if not is_directional_threshold_market(m):
+                rejected_brackets += 1
+                continue
+
+            raw_ask = m.get("yes_ask_cents") if side == "YES" else m.get("no_ask_cents")
+            raw_bid = m.get("yes_bid_cents") if side == "YES" else m.get("no_bid_cents")
+            if raw_ask is None or raw_bid is None:
+                rejected_quotes += 1
+                continue
+            try:
+                ask_f = float(raw_ask)
+                bid_f = float(raw_bid)
+            except (TypeError, ValueError):
+                rejected_quotes += 1
+                continue
+            if math.isnan(ask_f) or math.isinf(ask_f) or math.isnan(bid_f) or math.isinf(bid_f):
+                rejected_quotes += 1
+                continue
+
+            ask_int = int(round(ask_f))
+            bid_int = int(round(bid_f))
+            if not (1 <= bid_int <= ask_int <= 99):
+                rejected_quotes += 1
+                continue
+
+            spread_f = round(max(0.0, ask_f - bid_f), 2)
+            if (ask_int - bid_int) > eff_max_spread + 1e-9 or spread_f > eff_max_spread + 1e-9:
+                rejected_spread += 1
+                continue
+
+            raw_strike = m.get("nominal_strike")
+            if raw_strike is None:
+                raw_strike = m.get("floor_strike")
+            if raw_strike is None:
+                raw_strike = m.get("sort_strike")
+            if raw_strike is None:
+                raw_strike = m.get("cap_strike")
+            if raw_strike is None:
+                tkr_u = str(m.get("ticker") or "").strip().upper()
+                if "-T" in tkr_u:
+                    try:
+                        raw_strike = float(tkr_u.rsplit("-T", 1)[-1])
+                    except ValueError:
+                        raw_strike = None
+            if raw_strike is None:
+                rejected_quotes += 1
+                continue
+            try:
+                strike_val = normalize_nominal_strike(float(raw_strike))
+            except (TypeError, ValueError):
+                rejected_quotes += 1
+                continue
+            if strike_val <= 0.0:
+                rejected_quotes += 1
+                continue
+
+            q_Key = "fair_yes_prob" if side == "YES" else "fair_no_prob"
+            c_Key = "fair_yes_cents" if side == "YES" else "fair_no_cents"
+            q_model = float(m[q_Key]) if m.get(q_Key) is not None else 0.50
+            fair_c = float(m[c_Key]) if m.get(c_Key) is not None else round(q_model * 100.0, 2)
+
+            screened_pool.append(
+                {
+                    "market": m,
+                    "strike_val": strike_val,
+                    "ask_cents": ask_int,
+                    "bid_cents": bid_int,
+                    "spread_cents": spread_f,
+                    "fair_prob": q_model,
+                    "fair_cents": fair_c,
+                }
+            )
+
+        primary_leg1 = [
+            c
+            for c in screened_pool
+            if DUAL_V1_PRIMARY_MIN_ASK_CENTS <= c["ask_cents"] <= DUAL_V1_PRIMARY_MAX_ASK_CENTS
+        ]
+        fallback_leg1 = [
+            c
+            for c in screened_pool
+            if DUAL_V1_FALLBACK_MIN_ASK_CENTS <= c["ask_cents"] <= DUAL_V1_FALLBACK_MAX_ASK_CENTS
+        ]
+        rejected_lottery_under_38 = sum(
+            1 for c in screened_pool if c["ask_cents"] < DUAL_V1_FALLBACK_MIN_ASK_CENTS
+        )
+        rejected_expensive_over_64 = sum(
+            1 for c in screened_pool if c["ask_cents"] > DUAL_V1_FALLBACK_MAX_ASK_CENTS
+        )
+        rejected_leg1_clamp = rejected_lottery_under_38 + rejected_expensive_over_64
+        leg1_cands = primary_leg1 if primary_leg1 else fallback_leg1
+        leg1_band = (
+            "PRIMARY_42_60"
+            if primary_leg1
+            else ("FALLBACK_38_64" if fallback_leg1 else "NONE")
+        )
+
+        init_q_val = max(
+            0.0,
+            min(1.0, float(signal_win_prob_q) if signal_win_prob_q is not None else 0.50),
+        )
+        strategy_badge_fa = "🎯 دو پوزیشنی دقیق: پله ۱ ATM (~50¢) + پله ۲ لیمیت پولبک (انقضا 11:30 ET · بدون TP)"
+        base_meta: Dict[str, Any] = {
+            "strategy": DUAL_V1_STRATEGY_ID,
+            "strategy_label": strategy_badge_fa,
+            "predicted_dir": clean_dir,
+            "side": side,
+            "consensus_tier": tier,
+            "is_cautious_2of3": is_cautious_2of3,
+            "vote_ratio": cs.get("vote_ratio"),
+            "consensus_badge_text": cs.get("badge_text"),
+            "smart_sizing_enabled": bool(smart_sizing_enabled),
+            "consensus_multiplier": round(raw_mult, 2),
+            "effective_multiplier": round(eff_mult, 2),
+            "effective_budget_usd": b_eff_usd,
+            "b_eff_usd": b_eff_usd,
+            "signal_win_prob_q": round(init_q_val, 4),
+            "max_order_usd": round(float(max_order_usd), 2),
+            "max_spread_cents": round(eff_max_spread, 2),
+            "leg1_band": leg1_band,
+            "cancel_after_et": DUAL_V1_CANCEL_AFTER_ET,
+            "auto_tp_enabled": False,
+            "hold_to_settlement": True,
+            "filter_diagnostics": {
+                "rejected_bracket_count": rejected_brackets,
+                "rejected_quote_count": rejected_quotes,
+                "rejected_spread_count": rejected_spread,
+                "rejected_leg1_ask_clamp_count": rejected_leg1_clamp,
+                "rejected_lottery_under_38_count": rejected_lottery_under_38,
+                "rejected_expensive_over_64_count": rejected_expensive_over_64,
+                "valid_t_strike_count": len(screened_pool),
+            },
+        }
+
+        if not leg1_cands or b_eff_usd <= 0.0:
+            return {
+                **base_meta,
+                "available": False,
+                "status_code": "WAITING_FOR_EDGE",
+                "regime_label_fa": "توافق ۲ از ۳ احتیاطی (۵۰٪ / ۵۰٪)" if is_cautious_2of3 else "توافق ۳ از ۳ قوی",
+                "sizing_regime_label_fa": "توافق ۲ از ۳ احتیاطی (۵۰٪ / ۵۰٪)" if is_cautious_2of3 else "توافق ۳ از ۳ قوی",
+                "leg2_band": "NONE",
+                "active_split_label": "0",
+                "legs": [],
+                "legs_count": 0,
+                "atm_leg": None,
+                "pullback_leg": None,
+                "strike_1_val": None,
+                "strike_2_val": None,
+                "limit_2_cents": None,
+                "total_contracts": 0,
+                "filled_contracts": 0,
+                "reserved_limit_contracts": 0,
+                "filled_cost_usd": 0.0,
+                "reserved_limit_cost_usd": 0.0,
+                "committed_total_cost_usd": 0.0,
+                "total_cost_usd": 0.0,
+                "total_fee_usd": 0.0,
+                "total_max_payout_usd": 0.0,
+                "total_max_profit_usd": 0.0,
+                "reason": (
+                    f"در بازه ATM مجاز [۴۲¢ تا ۶۰¢] (و پشتیبان [۳۸¢ تا ۶۴¢]) با اسپرد ≤ {eff_max_spread:g}¢ "
+                    "هیچ استرایک T جهت‌داری یافت نشد (خرید زیر ۳۸¢ و بالای ۶۴¢ مطلقاً ممنوع است · WAITING_FOR_EDGE)."
+                ),
+            }
+
+        pick1 = min(
+            leg1_cands,
+            key=lambda c: (
+                abs(int(c["ask_cents"]) - DUAL_V1_TARGET_ATM_CENTS),
+                float(c["spread_cents"]),
+                -float(c["fair_prob"]),
+            ),
+        )
+        mkt1 = pick1["market"]
+        tkr_1 = str(mkt1["ticker"])
+        strike_1 = float(pick1["strike_val"])
+        ask_1 = int(pick1["ask_cents"])
+
+        # Symmetric Geometric Pullback Bracket Selection (`strike_2 < strike_1` for UP, `strike_2 > strike_1` for DOWN)
+        safer_pool: List[Dict[str, Any]] = []
+        for cand in screened_pool:
+            if str(cand["market"]["ticker"]) == tkr_1:
+                continue
+            s_val = float(cand["strike_val"])
+            is_geom_safer = (s_val < strike_1 - 1e-6) if clean_dir == "UP" else (s_val > strike_1 + 1e-6)
+            if not is_geom_safer:
+                continue
+            if int(cand["ask_cents"]) <= ask_1:
+                continue
+            # Ensure `bid_2 >= 36` so `limit_2_cents` (`>= 35`) sits strictly below `bid_2` (`Non-Crossing Resting Maker`)
+            if int(cand["bid_cents"]) < DUAL_V1_LIMIT_MIN_CENTS + 1:
+                continue
+            safer_pool.append(cand)
+
+        ideal_safer = [
+            c
+            for c in safer_pool
+            if DUAL_V1_PULLBACK_IDEAL_MIN_ASK_CENTS <= c["ask_cents"] <= DUAL_V1_PULLBACK_IDEAL_MAX_ASK_CENTS
+        ]
+        pick2: Optional[Dict[str, Any]] = None
+        if ideal_safer:
+            pick2 = min(
+                ideal_safer,
+                key=lambda c: (
+                    abs(int(c["ask_cents"]) - DUAL_V1_PULLBACK_TARGET_ASK_CENTS),
+                    abs(float(c["strike_val"]) - strike_1),
+                    float(c["spread_cents"]),
+                ),
+            )
+            leg2_band = "IDEAL_56_78"
+        elif safer_pool:
+            # Fallback when all safer brackets are above 78¢ (or 55¢): nearest adjacent safer bracket to `strike_1`
+            pick2 = min(
+                safer_pool,
+                key=lambda c: (
+                    abs(float(c["strike_val"]) - strike_1),
+                    abs(int(c["ask_cents"]) - DUAL_V1_PULLBACK_TARGET_ASK_CENTS),
+                    float(c["spread_cents"]),
+                ),
+            )
+            leg2_band = "ADJACENT_FALLBACK"
+        else:
+            leg2_band = "NONE_SINGLE_LEG"
+
+        target_lim_2 = (
+            DUAL_V1_LIMIT_TARGET_CAUTIOUS_CENTS
+            if is_cautious_2of3
+            else DUAL_V1_LIMIT_TARGET_STRONG_CENTS
+        )
+        limit_2_cents: Optional[int] = None
+        if pick2 is not None:
+            cand_lim = compute_dual_pullback_limit_price_cents(
+                target_limit_cents=target_lim_2,
+                side_bid_2_cents=int(pick2["bid_cents"]),
+                side_ask_2_cents=int(pick2["ask_cents"]),
+            )
+            if cand_lim < int(pick2["bid_cents"]) and cand_lim < int(pick2["ask_cents"]):
+                limit_2_cents = cand_lim
+            else:
+                pick2 = None
+                leg2_band = "NONE_CROSSING_GUARD"
+
+        eff_q = float(signal_win_prob_q) if signal_win_prob_q is not None else float(pick1["fair_prob"])
+        sizing = compute_dual_pullback_v1_sizing(
+            b_eff_usd=b_eff_usd,
+            ask_1_cents=ask_1,
+            limit_2_cents=limit_2_cents,
+            signal_win_prob_q=eff_q,
+            is_cautious_2of3=is_cautious_2of3,
+            max_order_usd=max_order_usd,
+        )
+
+        n1 = int(sizing["n1"])
+        n2 = int(sizing["n2"])
+        if n1 < 1:
+            return {
+                **base_meta,
+                **sizing,
+                "regime_label_fa": sizing["sizing_regime_label_fa"],
+                "available": False,
+                "status_code": "WAITING_FOR_EDGE",
+                "leg2_band": leg2_band,
+                "active_split_label": "0",
+                "legs": [],
+                "legs_count": 0,
+                "atm_leg": None,
+                "pullback_leg": None,
+                "strike_1_val": strike_1,
+                "strike_2_val": float(pick2["strike_val"]) if pick2 else None,
+                "limit_2_cents": limit_2_cents,
+                "total_contracts": 0,
+                "filled_contracts": 0,
+                "reserved_limit_contracts": 0,
+                "filled_cost_usd": 0.0,
+                "reserved_limit_cost_usd": 0.0,
+                "committed_total_cost_usd": 0.0,
+                "total_cost_usd": 0.0,
+                "total_fee_usd": 0.0,
+                "total_max_payout_usd": 0.0,
+                "total_max_profit_usd": 0.0,
+                "reason": "بودجه مؤثر مجاز برای خرید حداقل ۱ قرارداد ATM در بازه [۳۸¢ تا ۶۴¢] کافی نیست.",
+            }
+
+        w1_disp_pct = 100 if n2 == 0 else int(round(float(sizing["w1"]) * 100))
+        w2_disp_pct = 0 if n2 == 0 else int(round(float(sizing["w2"]) * 100))
+        ev1 = compute_strategy4_ev_metrics(q_model=pick1["fair_prob"], ask_cents=ask_1, contracts=n1)
+        met1_side = mkt1.get("yes_metrics") if side == "YES" else mkt1.get("no_metrics")
+        raw_qk1 = float((met1_side or {}).get("raw_quarter_kelly_pct") or 0.0)
+        adj_qk1 = round(raw_qk1 * eff_mult, 2)
+        st_disp_1 = str(mkt1.get("strike_display") or f"> ${strike_1:,.2f}")
+
+        atm_leg: Dict[str, Any] = {
+            "bucket_index": 1,
+            "role": "atm_50",
+            "role_label": f"پله ۱ · ATM فعلی (~۵۰¢ · بدون TP · {_to_persian_digits(w1_disp_pct)}٪)",
+            "order_execution_type": "IMMEDIATE_MAKER_FIRST",
+            "weight_pct": w1_disp_pct,
+            "weight_fraction": 1.0 if n2 == 0 else float(sizing["w1"]),
+            "ticker": tkr_1,
+            "event_ticker": str(mkt1.get("event_ticker") or extract_event_ticker_from_market_ticker(tkr_1)),
+            "strike_type": str(mkt1.get("strike_type") or "greater"),
+            "strike_display": st_disp_1,
+            "nominal_strike": strike_1,
+            "floor_strike": mkt1.get("floor_strike") if mkt1.get("floor_strike") is not None else strike_1,
+            "cap_strike": mkt1.get("cap_strike"),
+            "side": side,
+            "price_cents": ask_1,
+            "entry_price_cents": ask_1,
+            "current_ask_cents": ask_1,
+            "bid_cents": int(pick1["bid_cents"]),
+            "spread_cents": float(pick1["spread_cents"]),
+            "fair_cents": round(float(pick1["fair_cents"]), 2),
+            "fair_prob": round(float(pick1["fair_prob"]), 6),
+            "contracts": n1,
+            "requested_contracts": n1,
+            "filled_contracts": n1,
+            "remaining_contracts": 0,
+            "raw_contracts": n1,
+            "fee_dollars": float(sizing["fee_1_usd"]),
+            "total_cost_usd": float(sizing["cost_1_usd"]),
+            "reserved_limit_cost_usd": 0.0,
+            "committed_cost_usd": float(sizing["cost_1_usd"]),
+            "max_payout_usd": round(float(n1), 2),
+            "max_profit_usd": round(float(n1) - float(sizing["cost_1_usd"]), 2),
+            "net_edge_cents": round(float(ev1["net_edge_cents"]), 2),
+            "ev_per_dollar": round(float(ev1["ev_per_dollar"]), 4),
+            "raw_quarter_kelly_pct": raw_qk1,
+            "adjusted_quarter_kelly_pct": adj_qk1,
+            "win_twins": int(mkt1.get("yes_win_count" if side == "YES" else "no_win_count") or 0),
+            "total_twins": int(mkt1.get("total_twins") or 0),
+            "auto_tp_cents": None,
+            "auto_tp_enabled": False,
+            "auto_tp_contracts": 0,
+            "freeroll_contracts": 0,
+            "runner_contracts": n1,
+            "hold_to_settlement": True,
+            "exit_strategy": "HOLD_TO_SETTLEMENT_1700",
+            "order_status": "FILLED",
+            "cancel_after_et": None,
+        }
+
+        final_legs: List[Dict[str, Any]] = [atm_leg]
+        pullback_leg: Optional[Dict[str, Any]] = None
+
+        if pick2 is not None and limit_2_cents is not None and n2 >= 1:
+            mkt2 = pick2["market"]
+            tkr_2 = str(mkt2["ticker"])
+            strike_2 = float(pick2["strike_val"])
+            lim_2 = int(limit_2_cents)
+            p2_usd = lim_2 / 100.0
+            c2_eff = p2_usd + (float(sizing["fee_2_maker_usd"]) / max(1, n2))
+            net_edge_2_c = round(100.0 * (float(pick2["fair_prob"]) - c2_eff), 2)
+            ev2_per_d = round((float(pick2["fair_prob"]) - c2_eff) / max(0.01, c2_eff), 4)
+            met2_side = mkt2.get("yes_metrics") if side == "YES" else mkt2.get("no_metrics")
+            raw_qk2 = float((met2_side or {}).get("raw_quarter_kelly_pct") or 0.0)
+            adj_qk2 = round(raw_qk2 * eff_mult, 2)
+            st_disp_2 = str(mkt2.get("strike_display") or f"> ${strike_2:,.2f}")
+
+            pullback_leg = {
+                "bucket_index": 2,
+                "role": "pullback_limit",
+                "role_label": (
+                    f"پله ۲ · لیمیت پولبک صرافی (@ {lim_2}¢ · انقضا ۱۱:۳۰ ET · بدون TP · "
+                    f"{_to_persian_digits(w2_disp_pct)}٪)"
+                ),
+                "order_execution_type": "RESTING_MAKER_LIMIT",
+                "weight_pct": w2_disp_pct,
+                "weight_fraction": float(sizing["w2"]),
+                "ticker": tkr_2,
+                "event_ticker": str(mkt2.get("event_ticker") or extract_event_ticker_from_market_ticker(tkr_2)),
+                "strike_type": str(mkt2.get("strike_type") or "greater"),
+                "strike_display": st_disp_2,
+                "nominal_strike": strike_2,
+                "floor_strike": mkt2.get("floor_strike") if mkt2.get("floor_strike") is not None else strike_2,
+                "cap_strike": mkt2.get("cap_strike"),
+                "side": side,
+                "price_cents": lim_2,
+                "entry_price_cents": lim_2,
+                "limit_price_cents": lim_2,
+                "target_limit_cents": target_lim_2,
+                "current_ask_cents": int(pick2["ask_cents"]),
+                "bid_cents": int(pick2["bid_cents"]),
+                "spread_cents": float(pick2["spread_cents"]),
+                "fair_cents": round(float(pick2["fair_cents"]), 2),
+                "fair_prob": round(float(pick2["fair_prob"]), 6),
+                "contracts": n2,
+                "requested_contracts": n2,
+                "filled_contracts": 0,
+                "remaining_contracts": n2,
+                "raw_contracts": n2,
+                "fee_dollars": 0.0,
+                "planned_maker_fee_usd": float(sizing["fee_2_maker_usd"]),
+                "total_cost_usd": 0.0,
+                "reserved_limit_cost_usd": float(sizing["committed_cost_2_usd"]),
+                "committed_cost_usd": float(sizing["committed_cost_2_usd"]),
+                "max_payout_usd": round(float(n2), 2),
+                "max_profit_usd": round(float(n2) - float(sizing["committed_cost_2_usd"]), 2),
+                "net_edge_cents": net_edge_2_c,
+                "ev_per_dollar": ev2_per_d,
+                "raw_quarter_kelly_pct": raw_qk2,
+                "adjusted_quarter_kelly_pct": adj_qk2,
+                "win_twins": int(mkt2.get("yes_win_count" if side == "YES" else "no_win_count") or 0),
+                "total_twins": int(mkt2.get("total_twins") or 0),
+                "auto_tp_cents": None,
+                "auto_tp_enabled": False,
+                "auto_tp_contracts": 0,
+                "freeroll_contracts": 0,
+                "runner_contracts": n2,
+                "hold_to_settlement": True,
+                "exit_strategy": "HOLD_TO_SETTLEMENT_1700",
+                "order_status": "RESTING",
+                "cancel_after_et": DUAL_V1_CANCEL_AFTER_ET,
+            }
+            final_legs.append(pullback_leg)
+
+        filled_cost_usd = float(sizing["cost_1_usd"])
+        reserved_cost_usd = float(sizing["committed_cost_2_usd"]) if pullback_leg is not None else 0.0
+        committed_total_usd = round(filled_cost_usd + reserved_cost_usd, 2)
+        active_split_label = f"{w1_disp_pct}/{w2_disp_pct}" if pullback_leg is not None else "100"
+
+        return {
+            **base_meta,
+            **sizing,
+            "regime_label_fa": sizing["sizing_regime_label_fa"],
+            "available": True,
+            "status_code": "READY",
+            "leg2_band": leg2_band if pullback_leg is not None else "SINGLE_LEG_100",
+            "active_split_label": active_split_label,
+            "legs": final_legs,
+            "legs_count": len(final_legs),
+            "atm_leg": atm_leg,
+            "pullback_leg": pullback_leg,
+            "strike_1_val": strike_1,
+            "strike_2_val": float(pullback_leg["nominal_strike"]) if pullback_leg else None,
+            "target_limit_2_cents": target_lim_2 if pullback_leg else None,
+            "limit_2_cents": int(limit_2_cents) if (pullback_leg and limit_2_cents is not None) else None,
+            "total_contracts": n1 + (n2 if pullback_leg else 0),
+            "filled_contracts": n1,
+            "reserved_limit_contracts": n2 if pullback_leg else 0,
+            "filled_cost_usd": filled_cost_usd,
+            "reserved_limit_cost_usd": reserved_cost_usd,
+            "committed_total_cost_usd": committed_total_usd,
+            "total_cost_usd": filled_cost_usd,
+            "total_fee_usd": float(sizing["fee_1_usd"]),
+            "planned_maker_fee_2_usd": float(sizing["fee_2_maker_usd"]) if pullback_leg else 0.0,
+            "total_max_payout_usd": round(float(n1 + (n2 if pullback_leg else 0)), 2),
+            "total_max_profit_usd": round(float(n1 + (n2 if pullback_leg else 0)) - committed_total_usd, 2),
+            "reason": None,
+        }
+
     # ---- Dry-Run Paper Trading Storage & Automatic Settlement PnL Updater ----
     def _load_paper_trades(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -4450,6 +5177,8 @@ class KalshiTradingManager:
         Auto-update open Dry-Run paper trades whenever either:
         1) The Excel dataset has a settled `Close_Price` (> 0) for `target_date`, OR
         2) The Kalshi market itself has `status == 'finalized'` / `result in ('yes', 'no')`.
+        Unfilled resting pullback limit buys (`is_resting_limit_buy=True`, `status=='resting'`, `filled_count==0`)
+        are safely marked `canceled` with `$0.00` cost/loss when the market finalizes.
         """
         trades = self._load_paper_trades()
         if not trades:
@@ -4504,8 +5233,17 @@ class KalshiTradingManager:
                         pass
 
             if won_yes is not None:
+                if tr.get("is_resting_limit_buy") and tr.get("status") == "resting" and int(tr.get("filled_count") or 0) == 0:
+                    tr["status"] = "canceled"
+                    tr["outcome"] = "EXPIRED_CANCELED"
+                    tr["payout_usd"] = 0.0
+                    tr["pnl_usd"] = 0.0
+                    tr["settled_source"] = settle_source
+                    tr["canceled_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    changed = True
+                    continue
                 side = str(tr.get("side") or "YES").upper()
-                cnt = int(tr.get("count") or 0)
+                cnt = int(tr.get("filled_count") or tr.get("count") or 0)
                 cost = float(tr.get("total_cost_usd") or 0.0)
                 user_won = (won_yes and side == "YES") or ((not won_yes) and side == "NO")
                 payout = round(float(cnt) if user_won else 0.0, 2)
@@ -5890,4 +6628,802 @@ class KalshiTradingManager:
     ) -> Dict[str, Any]:
         """Non-blocking async entrypoint running `execute_strategy4_basket` on a worker thread."""
         return await asyncio.to_thread(self.execute_strategy4_basket, **kwargs)
+
+    def execute_dual_atm_pullback_v1(
+        self,
+        *,
+        mode: str,
+        legs: List[Dict[str, Any]],
+        confirm_live: bool = False,
+        target_date: Optional[str] = None,
+        predicted_dir: Optional[str] = None,
+        maker_first_enabled: bool = True,
+        maker_wait_sec: float = 5.0,
+        max_budget_usd: Optional[float] = None,
+        attempt_seed: Optional[str] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Execute `DUAL_ATM_PULLBACK_V1` atomically with ZERO Take-Profit (`hold_to_settlement = True`):
+          - Leg 1 (`role == 'atm_50'`): Hard `[38¢, 64¢]` clamp (`< 38¢` & `> 64¢` strictly forbidden),
+            immediate execution (in `LIVE`: 5s `Maker-First` at `ask - 1` when `spread >= 2`, cancel-before-remainder,
+            authoritative fill re-read, remainder Taker buy ONLY at `38 <= ask <= 64`). Zero Auto-TP orders.
+          - Leg 2 (`role == 'pullback_limit'`, optional): Unique `T`-strike, symmetric geometric pullback direction
+            (`strike_2 < strike_1` for `UP`, `strike_2 > strike_1` for `DOWN`), Non-Crossing Resting Limit Guard
+            (`35 <= limit_2 <= 48` and `< bid_2`), submitted simultaneously as a real Resting Limit Buy with
+            `order_status = 'RESTING'` and `cancel_after_et = '11:30'`. Zero Auto-TP orders.
+          - Hard Penny Budget Invariant: `cost_1 + committed_cost_2 <= min(max_budget_usd, max_order_usd)`.
+        """
+        if not legs:
+            raise ValueError("سبد دوپوزیشنی DUAL_ATM_PULLBACK_V1 حداقل باید شامل پله اول ATM باشد.")
+        active_legs = [lg for lg in legs if int(lg.get("count") or lg.get("contracts") or 0) > 0]
+        if not active_legs:
+            raise ValueError("تعداد قراردادهای فعال در سبد دوپوزیشنی باید حداقل ۱ باشد.")
+        if len(active_legs) > 2:
+            raise ValueError("استراتژی DUAL_ATM_PULLBACK_V1 حداکثر شامل ۲ پوزیشن (ATM + لیمیت پولبک) است.")
+
+        clean_mode = (mode or "dry_run").strip().lower()
+        if clean_mode not in ("dry_run", "live"):
+            raise ValueError("حالت اجرا باید 'dry_run' یا 'live' باشد.")
+        if clean_mode == "live" and not confirm_live:
+            raise ValueError("تایید صریح `confirm_live: true` برای اجرای زنده DUAL_ATM_PULLBACK_V1 الزامی است.")
+
+        cfg = self._resolve_credentials_and_settings()
+        if clean_mode == "live" and not cfg["has_credentials"]:
+            raise PermissionError("کلید API کالشی متصل نیست. ابتدا کلید معتبر را در تنظیمات حساب ثبت کنید.")
+
+        hard_order_cap = float(cfg["max_order_usd"])
+        if max_budget_usd is not None:
+            hard_order_cap = min(hard_order_cap, float(max_budget_usd))
+        hard_order_cap = round(max(0.0, hard_order_cap), 2)
+
+        def _extract_leg_strike(lg_obj: Dict[str, Any]) -> Optional[float]:
+            for k_s in ("nominal_strike", "floor_strike", "cap_strike"):
+                if lg_obj.get(k_s) is not None:
+                    try:
+                        return normalize_nominal_strike(float(lg_obj[k_s]))
+                    except (TypeError, ValueError):
+                        pass
+            t_u = str(lg_obj.get("ticker") or "").strip().upper()
+            if "-T" in t_u:
+                try:
+                    return normalize_nominal_strike(float(t_u.rsplit("-T", 1)[-1]))
+                except ValueError:
+                    return None
+            return None
+
+        seen_tickers: set[str] = set()
+        planned_committed_total = 0.0
+        leg1_in = active_legs[0]
+        leg1_strike = _extract_leg_strike(leg1_in)
+        eff_dir = "DOWN" if str(predicted_dir or ("DOWN" if str(leg1_in.get("side") or "YES").upper() == "NO" else "UP")).strip().upper() == "DOWN" else "UP"
+
+        for idx, lg in enumerate(active_legs, start=1):
+            tkr_chk = str(lg.get("ticker") or "").strip().upper()
+            if not tkr_chk:
+                raise ValueError("تیکر استرایک در پله DUAL_ATM_PULLBACK_V1 خالی است.")
+            if tkr_chk in seen_tickers:
+                raise ValueError(f"تیکر تکراری در سبد دوپوزیشنی مجاز نیست: {tkr_chk}")
+            seen_tickers.add(tkr_chk)
+
+            if not is_directional_threshold_market(lg):
+                raise ValueError(
+                    f"مارکت بازه‌ای B-bracket در DUAL_ATM_PULLBACK_V1 مجاز نیست ({tkr_chk})؛ فقط T-strike جهت‌دار مجاز است."
+                )
+
+            c_leg = int(lg.get("count") or lg.get("contracts") or 0)
+            p_leg = int(round(float(lg.get("price_cents") or lg.get("entry_price_cents") or 0)))
+            role_str = str(lg.get("role") or ("atm_50" if idx == 1 else "pullback_limit")).strip().lower()
+            is_pullback = idx == 2 or role_str == "pullback_limit"
+
+            if not is_pullback:
+                if p_leg < DUAL_V1_FALLBACK_MIN_ASK_CENTS or p_leg > DUAL_V1_FALLBACK_MAX_ASK_CENTS:
+                    raise ValueError(
+                        f"قفل سخت پوزیشن اول ATM: قیمت خرید {p_leg}¢ روی {tkr_chk} خارج از بازه مجاز [۳۸¢ تا ۶۴¢] است."
+                    )
+                p_usd = round(p_leg / 100.0, 4)
+                leg_cost = round(c_leg * p_usd + compute_kalshi_taker_fee_dollars(c_leg, p_usd), 2)
+            else:
+                if p_leg < DUAL_V1_LIMIT_MIN_CENTS or p_leg > DUAL_V1_LIMIT_MAX_CENTS:
+                    raise ValueError(
+                        f"قفل سخت لیمیت پولبک پوزیشن دوم: قیمت سفارش {p_leg}¢ روی {tkr_chk} خارج از بازه مجاز [۳۵¢ تا ۴۸¢] است."
+                    )
+                if lg.get("bid_cents") is not None and p_leg >= int(round(float(lg["bid_cents"]))):
+                    raise ValueError(
+                        f"گارد عدم تقاطع اردربوک: قیمت لیمیت پوزیشن دوم ({p_leg}¢) باید اکیداً زیر Bid فعلی ({lg['bid_cents']}¢) باشد."
+                    )
+                leg2_strike = _extract_leg_strike(lg)
+                if leg1_strike is not None and leg2_strike is not None:
+                    if eff_dir == "UP" and not (leg2_strike < leg1_strike - 1e-6):
+                        raise ValueError(
+                            f"قانون هندسی پولبک UP نقض شد: استرایک پله دوم ({leg2_strike}) باید کوچک‌تر از استرایک اول ({leg1_strike}) باشد."
+                        )
+                    if eff_dir == "DOWN" and not (leg2_strike > leg1_strike + 1e-6):
+                        raise ValueError(
+                            f"قانون هندسی پولبک DOWN نقض شد: استرایک پله دوم ({leg2_strike}) باید بزرگ‌تر از استرایک اول ({leg1_strike}) باشد."
+                        )
+                p_usd = round(p_leg / 100.0, 4)
+                leg_cost = round(c_leg * p_usd + compute_kalshi_maker_fee_dollars(c_leg, p_usd), 2)
+
+            planned_committed_total = round(planned_committed_total + leg_cost, 2)
+
+        if planned_committed_total > float(cfg["max_order_usd"]) + 1e-9 or planned_committed_total > hard_order_cap + 1e-9:
+            raise ValueError(
+                f"جمع هزینه کل تعهدشده سبد دوپوزیشنی با کارمزد (${planned_committed_total:.2f}) از سقف مجاز (${hard_order_cap:.2f}) بیشتر است."
+            )
+
+        today_exp = self._compute_today_exposure_usd(mode=clean_mode)
+        if today_exp + planned_committed_total > float(cfg["max_daily_exposure_usd"]) + 1e-9:
+            raise ValueError(
+                f"مجموع ریسک روزانه (${today_exp + planned_committed_total:.2f}) از سقف روزانه (${cfg['max_daily_exposure_usd']:.2f}) عبور می‌کند."
+            )
+
+        first_ev_tkr = extract_event_ticker_from_market_ticker(str(active_legs[0]["ticker"]))
+        if first_ev_tkr:
+            dup_chk = self.check_existing_event_position(event_ticker=first_ev_tkr, mode=clean_mode)
+            if dup_chk["has_existing_position"]:
+                raise ValueError(
+                    dup_chk["warning_message"]
+                    or f"روی رویداد {first_ev_tkr} از قبل پوزیشن یا سفارش باز وجود دارد (محافظ ضد بت تکراری)."
+                )
+
+        # ---- Branch A: DRY-RUN Paper Execution (Leg 1 Immediate Fill + Leg 2 Resting Maker Limit Buy, Zero TP) ----
+        if clean_mode == "dry_run":
+            results_out: List[Dict[str, Any]] = []
+            total_filled_cost = 0.0
+            total_reserved_cost = 0.0
+
+            # Leg 1: Immediate ATM execution (`status = 'open'`, `hold_to_settlement = True`, `auto_tp_cents = None`)
+            lg1 = active_legs[0]
+            c1 = int(lg1.get("count") or lg1.get("contracts") or 1)
+            p1 = int(round(float(lg1.get("price_cents") or lg1.get("entry_price_cents") or 50)))
+            tkr1 = str(lg1["ticker"]).strip()
+            side1 = str(lg1.get("side") or ("NO" if eff_dir == "DOWN" else "YES")).strip().upper()
+            ev1_tkr = extract_event_ticker_from_market_ticker(tkr1)
+            p1_usd = round(p1 / 100.0, 4)
+            fee1 = round(compute_kalshi_taker_fee_dollars(c1, p1_usd), 2)
+            cost1 = round(c1 * p1_usd + fee1, 2)
+            fair1_c = lg1.get("fair_cents")
+            fair1_prob = (float(fair1_c) / 100.0) if fair1_c is not None else 0.50
+            edge1 = compute_fee_adjusted_edge_and_kelly(
+                fair_prob=fair1_prob,
+                price_cents=p1,
+                contracts=c1,
+                is_maker=False,
+            )
+            v2_p1 = build_v2_event_order_payload(
+                ticker=tkr1,
+                action="buy",
+                outcome=side1,
+                count=c1,
+                price_cents=p1,
+                time_in_force="good_till_canceled",
+            )
+            oid1 = f"paper-{uuid.uuid4().hex[:12]}"
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            rec1: Dict[str, Any] = {
+                "order_id": oid1,
+                "client_order_id": v2_p1["client_order_id"],
+                "mode": "dry_run",
+                "strategy": DUAL_V1_STRATEGY_ID,
+                "ticker": tkr1,
+                "event_ticker": ev1_tkr,
+                "side": side1,
+                "action": "buy",
+                "count": c1,
+                "filled_count": c1,
+                "remaining_count": 0,
+                "requested_price_cents": p1,
+                "price_cents": p1,
+                "fee_dollars": fee1,
+                "total_cost_usd": cost1,
+                "max_payout_usd": round(float(c1), 2),
+                "auto_tp_cents": None,
+                "auto_tp_contracts": 0,
+                "hold_to_settlement": True,
+                "is_resting_limit_buy": False,
+                "cancel_after_et": None,
+                "time_in_force": "good_till_canceled",
+                "v2_preview": v2_p1,
+                "status": "open",
+                "outcome": "PENDING",
+                "payout_usd": None,
+                "pnl_usd": None,
+                "target_date": target_date,
+                "predicted_dir": eff_dir,
+                "strike_type": lg1.get("strike_type") or "greater",
+                "floor_strike": lg1.get("floor_strike"),
+                "cap_strike": lg1.get("cap_strike"),
+                "fair_cents": fair1_c,
+                "net_edge_cents": edge1["net_edge_cents"] if fair1_c is not None else None,
+                "total_twins": lg1.get("total_twins"),
+                "win_twins": lg1.get("win_twins"),
+                "barbell_leg": "atm_50",
+                "created_at": now_iso,
+            }
+
+            paper_records_to_append: List[Dict[str, Any]] = [rec1]
+            total_filled_cost = round(total_filled_cost + cost1, 2)
+            results_out.append(
+                {
+                    "mode": "dry_run",
+                    "live_sent": False,
+                    "role": "atm_50",
+                    "ticker": tkr1,
+                    "side": side1,
+                    "entry_mode": "DRY_RUN_IMMEDIATE",
+                    "order_status": "FILLED",
+                    "order": rec1,
+                    "order_id": oid1,
+                    "requested_contracts": c1,
+                    "fill_count": c1,
+                    "filled_contracts": c1,
+                    "remaining_count": 0,
+                    "avg_entry_price_cents": p1,
+                    "fee_dollars": fee1,
+                    "total_cost_usd": cost1,
+                    "reserved_limit_cost_usd": 0.0,
+                    "cancel_after_et": None,
+                    "hold_to_settlement": True,
+                    "exit_strategy": "HOLD_TO_SETTLEMENT_1700",
+                    "auto_tp_cents": None,
+                    "auto_tp_contracts": 0,
+                    "freeroll_contracts": 0,
+                    "runner_contracts": c1,
+                    "auto_tp_order": None,
+                }
+            )
+
+            # Leg 2 (if present): Resting Pullback Maker Limit Buy (`status = 'resting'`, `cancel_after_et = '11:30'`, Zero TP)
+            if len(active_legs) == 2:
+                lg2 = active_legs[1]
+                c2 = int(lg2.get("count") or lg2.get("contracts") or 1)
+                lim2 = int(round(float(lg2.get("price_cents") or lg2.get("limit_price_cents") or lg2.get("entry_price_cents") or 45)))
+                tkr2 = str(lg2["ticker"]).strip()
+                side2 = str(lg2.get("side") or side1).strip().upper()
+                ev2_tkr = extract_event_ticker_from_market_ticker(tkr2)
+                p2_usd = round(lim2 / 100.0, 4)
+                fee2_maker = round(compute_kalshi_maker_fee_dollars(c2, p2_usd), 2)
+                committed2 = round(c2 * p2_usd + fee2_maker, 2)
+                fair2_c = lg2.get("fair_cents")
+                fair2_prob = (float(fair2_c) / 100.0) if fair2_c is not None else 0.50
+                edge2 = compute_fee_adjusted_edge_and_kelly(
+                    fair_prob=fair2_prob,
+                    price_cents=lim2,
+                    contracts=c2,
+                    is_maker=True,
+                )
+                v2_p2 = build_v2_event_order_payload(
+                    ticker=tkr2,
+                    action="buy",
+                    outcome=side2,
+                    count=c2,
+                    price_cents=lim2,
+                    time_in_force="good_till_canceled",
+                )
+                oid2 = f"paper-{uuid.uuid4().hex[:12]}"
+                rec2: Dict[str, Any] = {
+                    "order_id": oid2,
+                    "client_order_id": v2_p2["client_order_id"],
+                    "mode": "dry_run",
+                    "strategy": DUAL_V1_STRATEGY_ID,
+                    "ticker": tkr2,
+                    "event_ticker": ev2_tkr,
+                    "side": side2,
+                    "action": "buy",
+                    "count": c2,
+                    "filled_count": 0,
+                    "remaining_count": c2,
+                    "requested_price_cents": lim2,
+                    "price_cents": lim2,
+                    "fee_dollars": fee2_maker,
+                    "total_cost_usd": committed2,
+                    "max_payout_usd": round(float(c2), 2),
+                    "auto_tp_cents": None,
+                    "auto_tp_contracts": 0,
+                    "hold_to_settlement": True,
+                    "is_resting_limit_buy": True,
+                    "cancel_after_et": DUAL_V1_CANCEL_AFTER_ET,
+                    "time_in_force": "good_till_canceled",
+                    "v2_preview": v2_p2,
+                    "status": "resting",
+                    "outcome": "PENDING",
+                    "payout_usd": None,
+                    "pnl_usd": None,
+                    "target_date": target_date,
+                    "predicted_dir": eff_dir,
+                    "strike_type": lg2.get("strike_type") or "greater",
+                    "floor_strike": lg2.get("floor_strike"),
+                    "cap_strike": lg2.get("cap_strike"),
+                    "fair_cents": fair2_c,
+                    "net_edge_cents": edge2["net_edge_cents"] if fair2_c is not None else None,
+                    "total_twins": lg2.get("total_twins"),
+                    "win_twins": lg2.get("win_twins"),
+                    "barbell_leg": "pullback_limit",
+                    "created_at": now_iso,
+                }
+                paper_records_to_append.append(rec2)
+                total_reserved_cost = round(total_reserved_cost + committed2, 2)
+                results_out.append(
+                    {
+                        "mode": "dry_run",
+                        "live_sent": False,
+                        "role": "pullback_limit",
+                        "ticker": tkr2,
+                        "side": side2,
+                        "entry_mode": "DRY_RUN_RESTING_LIMIT",
+                        "order_status": "RESTING",
+                        "order": rec2,
+                        "order_id": oid2,
+                        "requested_contracts": c2,
+                        "fill_count": 0,
+                        "filled_contracts": 0,
+                        "remaining_count": c2,
+                        "avg_entry_price_cents": lim2,
+                        "limit_price_cents": lim2,
+                        "fee_dollars": 0.0,
+                        "planned_maker_fee_usd": fee2_maker,
+                        "total_cost_usd": 0.0,
+                        "reserved_limit_cost_usd": committed2,
+                        "cancel_after_et": DUAL_V1_CANCEL_AFTER_ET,
+                        "hold_to_settlement": True,
+                        "exit_strategy": "HOLD_TO_SETTLEMENT_1700",
+                        "auto_tp_cents": None,
+                        "auto_tp_contracts": 0,
+                        "freeroll_contracts": 0,
+                        "runner_contracts": c2,
+                        "auto_tp_order": None,
+                    }
+                )
+
+            trades = self._load_paper_trades()
+            trades.extend(paper_records_to_append)
+            self._save_paper_trades(trades)
+
+            return {
+                "mode": "dry_run",
+                "live_sent": False,
+                "strategy": DUAL_V1_STRATEGY_ID,
+                "legs_executed": len(results_out),
+                "total_basket_cost_usd": total_filled_cost,
+                "total_cost_usd": total_filled_cost,
+                "filled_cost_usd": total_filled_cost,
+                "reserved_limit_cost_usd": total_reserved_cost,
+                "committed_total_cost_usd": round(total_filled_cost + total_reserved_cost, 2),
+                "results": results_out,
+                "message": (
+                    f"سبد دوپوزیشنی DUAL_ATM_PULLBACK_V1 ({len(results_out)} پله · بدون TP · انقضای لیمیت ۱۱:۳۰ ET) "
+                    f"در حالت معامله کاغذی (DRY-RUN) ثبت شد (پرشده: ${total_filled_cost:.2f} | رزرو لیمیت: ${total_reserved_cost:.2f})."
+                ),
+            }
+
+        # ---- Branch B: LIVE Execution (Leg 1 5s Maker-First [38..64¢] + Leg 2 Real Resting Limit Buy [35..48¢], Zero TP) ----
+        wait_fn = sleep_fn if sleep_fn is not None else time.sleep
+        wait_budget_sec = max(0.0, min(5.0, float(maker_wait_sec)))
+        seed_base = (attempt_seed or f"{target_date or ''}:{first_ev_tkr}:{int(time.time())}").strip()
+
+        live_results: List[Dict[str, Any]] = []
+
+        # -- Live Leg 1 (`atm_50`) --
+        lg1 = active_legs[0]
+        tkr1 = str(lg1["ticker"]).strip()
+        ev1_tkr = extract_event_ticker_from_market_ticker(tkr1)
+        side1 = str(lg1.get("side") or ("NO" if eff_dir == "DOWN" else "YES")).strip().upper()
+        target_cnt1 = int(lg1.get("count") or lg1.get("contracts") or 1)
+        ask1_c = int(round(float(lg1.get("price_cents") or lg1.get("entry_price_cents") or 50)))
+        raw_bid1 = lg1.get("bid_cents")
+        if raw_bid1 is not None:
+            bid1_c: Optional[int] = int(round(float(raw_bid1)))
+        else:
+            _, bid1_c = self._fetch_live_side_ask_bid_cents(tkr1, side1, fallback_ask=ask1_c, fallback_bid=None)
+
+        spread1_c = (ask1_c - bid1_c) if (bid1_c is not None and ask1_c >= bid1_c) else 0
+        seed_hex1 = hashlib.sha256(f"{seed_base}:{tkr1}:{side1}:atm_50:1".encode("utf-8")).hexdigest()[:18]
+        mk_cid1 = f"bfp-d1mk-{seed_hex1}"
+        tk_cid1 = f"bfp-d1tk-{seed_hex1}"
+
+        mk_oid1 = ""
+        tk_oid1 = ""
+        mk_filled1 = 0
+        tk_filled1 = 0
+        tk_rem1 = 0
+        maker_price1 = max(1, ask1_c - 1)
+        taker_price1 = ask1_c
+        entry_mode1 = "TAKER"
+        taker_skip_note1: Optional[str] = None
+        raw_responses1: List[Dict[str, Any]] = []
+
+        use_maker_first1 = bool(maker_first_enabled and bid1_c is not None and spread1_c >= 2)
+        if use_maker_first1:
+            mk_payload1 = build_v2_event_order_payload(
+                ticker=tkr1,
+                action="buy",
+                outcome=side1,
+                count=target_cnt1,
+                price_cents=maker_price1,
+                time_in_force="good_till_canceled",
+                client_order_id=mk_cid1,
+            )
+            mk_resp1 = self._request_kalshi(
+                method="POST",
+                endpoint_path="/portfolio/events/orders",
+                json_body=mk_payload1,
+                authenticated=True,
+            )
+            mk_body1 = mk_resp1.get("order") if isinstance(mk_resp1.get("order"), dict) else mk_resp1
+            raw_responses1.append(mk_body1)
+            mk_oid1 = str(mk_body1.get("order_id") or "")
+            mk_filled1 = int(round(parse_fp_number(mk_body1, "fill_count_fp", "fill_count")))
+            mk_rem1 = int(round(parse_fp_number(mk_body1, "remaining_count_fp", "remaining_count")))
+
+            if mk_filled1 >= target_cnt1:
+                entry_mode1 = "MAKER_FILLED"
+            elif mk_oid1:
+                elapsed = 0.0
+                poll_slice = min(1.0, wait_budget_sec) if wait_budget_sec > 0.0 else 0.0
+                if wait_budget_sec > 0.0 and poll_slice > 0.0:
+                    while elapsed + 1e-9 < wait_budget_sec:
+                        step_s = min(poll_slice, wait_budget_sec - elapsed)
+                        wait_fn(step_s)
+                        elapsed += step_s
+                        st_now = self.fetch_live_order_state(mk_oid1, tkr1)
+                        if st_now["lookup_ok"]:
+                            mk_filled1 = max(mk_filled1, int(st_now["fill_count"]))
+                            if mk_filled1 >= target_cnt1 or st_now["status"] in ("executed", "canceled"):
+                                break
+                else:
+                    st_now = self.fetch_live_order_state(mk_oid1, tkr1)
+                    if st_now["lookup_ok"]:
+                        mk_filled1 = max(mk_filled1, int(st_now["fill_count"]))
+
+                if mk_filled1 >= target_cnt1:
+                    entry_mode1 = "MAKER_FILLED"
+                else:
+                    cancel_ok = False
+                    try:
+                        self.cancel_order(mk_oid1, market_ticker=tkr1)
+                        cancel_ok = True
+                    except Exception as cancel_exc:
+                        err_l = str(cancel_exc).lower()
+                        if any(tok in err_l for tok in ("404", "400", "not found", "executed", "canceled")):
+                            cancel_ok = True
+
+                    after_st = self.fetch_live_order_state(mk_oid1, tkr1)
+                    if after_st["lookup_ok"]:
+                        mk_filled1 = max(mk_filled1, int(after_st["fill_count"]))
+
+                    maker_closed = bool(
+                        after_st["lookup_ok"]
+                        and (after_st["remaining_count"] == 0 or after_st["status"] in ("canceled", "executed"))
+                    ) or (cancel_ok and not after_st["lookup_ok"] and mk_rem1 == 0)
+
+                    unfilled1 = max(0, target_cnt1 - mk_filled1)
+                    if unfilled1 == 0:
+                        entry_mode1 = "MAKER_FILLED"
+                    elif not maker_closed:
+                        entry_mode1 = "MAKER_PARTIAL_LOCKED"
+                        taker_skip_note1 = "عدم تایید لغو کامل سفارش Maker؛ برای جلوگیری از سفارش دوقلو سفارش تکمیلی ارسال نشد."
+                    else:
+                        live_ask_now, _ = self._fetch_live_side_ask_bid_cents(
+                            tkr1, side1, fallback_ask=ask1_c, fallback_bid=bid1_c
+                        )
+                        eff_tk_ask = int(live_ask_now) if live_ask_now is not None else ask1_c
+                        if eff_tk_ask < DUAL_V1_FALLBACK_MIN_ASK_CENTS or eff_tk_ask > DUAL_V1_FALLBACK_MAX_ASK_CENTS:
+                            entry_mode1 = "MAKER_PARTIAL_CLAMPED" if mk_filled1 > 0 else "SKIPPED_ASK_CLAMP"
+                            taker_skip_note1 = (
+                                f"قیمت Ask لحظه‌ای ({eff_tk_ask}¢) از سقف ۶۴¢ عبور کرد؛ مانده {unfilled1} قرارداد ارسال نشد."
+                            )
+                        else:
+                            mk_cost1 = (
+                                round(
+                                    mk_filled1 * (maker_price1 / 100.0)
+                                    + compute_kalshi_maker_fee_dollars(mk_filled1, maker_price1 / 100.0),
+                                    2,
+                                )
+                                if mk_filled1 > 0
+                                else 0.0
+                            )
+                            rem_cap1 = max(0.0, round(hard_order_cap - mk_cost1, 4))
+                            max_aff1, _, _ = compute_fixed_budget_contracts(
+                                price_cents=eff_tk_ask,
+                                budget_usd=rem_cap1,
+                                hard_cap_usd=rem_cap1,
+                                is_maker=False,
+                            )
+                            send_rem1 = min(unfilled1, max_aff1)
+                            if send_rem1 >= 1:
+                                taker_price1 = eff_tk_ask
+                                tk_payload1 = build_v2_event_order_payload(
+                                    ticker=tkr1,
+                                    action="buy",
+                                    outcome=side1,
+                                    count=send_rem1,
+                                    price_cents=taker_price1,
+                                    time_in_force="good_till_canceled",
+                                    client_order_id=tk_cid1,
+                                )
+                                tk_resp1 = self._request_kalshi(
+                                    method="POST",
+                                    endpoint_path="/portfolio/events/orders",
+                                    json_body=tk_payload1,
+                                    authenticated=True,
+                                )
+                                tk_body1 = tk_resp1.get("order") if isinstance(tk_resp1.get("order"), dict) else tk_resp1
+                                raw_responses1.append(tk_body1)
+                                tk_oid1 = str(tk_body1.get("order_id") or "")
+                                tk_filled1 = int(round(parse_fp_number(tk_body1, "fill_count_fp", "fill_count")))
+                                tk_rem1 = int(round(parse_fp_number(tk_body1, "remaining_count_fp", "remaining_count")))
+                                if tk_oid1 and tk_filled1 < send_rem1:
+                                    tk_st1 = self.fetch_live_order_state(tk_oid1, tkr1)
+                                    if tk_st1["lookup_ok"]:
+                                        tk_filled1 = max(tk_filled1, int(tk_st1["fill_count"]))
+                                        tk_rem1 = int(tk_st1["remaining_count"])
+                                entry_mode1 = "MAKER_PARTIAL_TAKER" if mk_filled1 > 0 else "MAKER_TIMEOUT_TAKER"
+                            else:
+                                entry_mode1 = "MAKER_PARTIAL_CAP" if mk_filled1 > 0 else "UNFILLED_CAP"
+        else:
+            tk_payload1 = build_v2_event_order_payload(
+                ticker=tkr1,
+                action="buy",
+                outcome=side1,
+                count=target_cnt1,
+                price_cents=ask1_c,
+                time_in_force="good_till_canceled",
+                client_order_id=tk_cid1,
+            )
+            tk_resp1 = self._request_kalshi(
+                method="POST",
+                endpoint_path="/portfolio/events/orders",
+                json_body=tk_payload1,
+                authenticated=True,
+            )
+            tk_body1 = tk_resp1.get("order") if isinstance(tk_resp1.get("order"), dict) else tk_resp1
+            raw_responses1.append(tk_body1)
+            tk_oid1 = str(tk_body1.get("order_id") or "")
+            tk_filled1 = int(round(parse_fp_number(tk_body1, "fill_count_fp", "fill_count")))
+            tk_rem1 = int(round(parse_fp_number(tk_body1, "remaining_count_fp", "remaining_count")))
+            if tk_oid1 and tk_filled1 < target_cnt1:
+                tk_st1 = self.fetch_live_order_state(tk_oid1, tkr1)
+                if tk_st1["lookup_ok"]:
+                    tk_filled1 = max(tk_filled1, int(tk_st1["fill_count"]))
+                    tk_rem1 = int(tk_st1["remaining_count"])
+            entry_mode1 = "TAKER"
+
+        confirmed_filled1 = max(0, mk_filled1 + tk_filled1)
+        mk_fee1 = compute_kalshi_maker_fee_dollars(mk_filled1, maker_price1 / 100.0) if mk_filled1 > 0 else 0.0
+        tk_fee1 = compute_kalshi_taker_fee_dollars(tk_filled1, taker_price1 / 100.0) if tk_filled1 > 0 else 0.0
+        filled_fee1_usd = round(mk_fee1 + tk_fee1, 2)
+        filled_cost1_usd = round(
+            mk_filled1 * (maker_price1 / 100.0) + tk_filled1 * (taker_price1 / 100.0) + filled_fee1_usd,
+            2,
+        )
+        avg_entry1_cents = (
+            int(round((mk_filled1 * maker_price1 + tk_filled1 * taker_price1) / confirmed_filled1))
+            if confirmed_filled1 > 0
+            else (taker_price1 if tk_oid1 else maker_price1)
+        )
+        resting_tk1_cost = (
+            round(
+                tk_rem1 * (taker_price1 / 100.0)
+                + compute_kalshi_taker_fee_dollars(tk_rem1, taker_price1 / 100.0),
+                2,
+            )
+            if tk_rem1 > 0
+            else 0.0
+        )
+        spent_leg1_total = round(filled_cost1_usd + resting_tk1_cost, 2)
+        primary_oid1 = tk_oid1 if (tk_oid1 and mk_filled1 == 0) else (mk_oid1 or tk_oid1)
+
+        with self._lock:
+            if confirmed_filled1 > 0 or tk_rem1 > 0:
+                track_key1 = primary_oid1 or f"live-{uuid.uuid4().hex[:10]}"
+                self._live_active_orders[track_key1] = {
+                    "order_id": track_key1,
+                    "ticker": tkr1.upper(),
+                    "event_ticker": ev1_tkr,
+                    "side": side1,
+                    "action": "buy",
+                    "count": confirmed_filled1 + tk_rem1,
+                    "price_cents": avg_entry1_cents,
+                    "status": "open" if confirmed_filled1 > 0 else "resting",
+                }
+
+        live_results.append(
+            {
+                "mode": "live",
+                "live_sent": True,
+                "role": "atm_50",
+                "ticker": tkr1,
+                "side": side1,
+                "entry_mode": entry_mode1,
+                "order_status": "FILLED" if (confirmed_filled1 > 0 and tk_rem1 == 0) else ("PARTIAL" if confirmed_filled1 > 0 else "RESTING"),
+                "order_id": primary_oid1,
+                "maker_order_id": mk_oid1 or None,
+                "taker_order_id": tk_oid1 or None,
+                "maker_client_order_id": mk_cid1 if use_maker_first1 else None,
+                "taker_client_order_id": tk_cid1 if (not use_maker_first1 or tk_oid1) else None,
+                "requested_contracts": target_cnt1,
+                "fill_count": confirmed_filled1,
+                "filled_contracts": confirmed_filled1,
+                "remaining_count": tk_rem1,
+                "maker_filled_contracts": mk_filled1,
+                "taker_filled_contracts": tk_filled1,
+                "avg_entry_price_cents": avg_entry1_cents,
+                "fee_dollars": filled_fee1_usd,
+                "total_cost_usd": filled_cost1_usd,
+                "resting_cost_usd": resting_tk1_cost,
+                "reserved_limit_cost_usd": resting_tk1_cost,
+                "cancel_after_et": None,
+                "hold_to_settlement": True,
+                "exit_strategy": "HOLD_TO_SETTLEMENT_1700",
+                "auto_tp_cents": None,
+                "auto_tp_contracts": 0,
+                "freeroll_contracts": 0,
+                "runner_contracts": confirmed_filled1,
+                "auto_tp_order": None,
+                "auto_tp_error": None,
+                "taker_skip_note": taker_skip_note1,
+                "kalshi_responses": raw_responses1,
+            }
+        )
+
+        # -- Live Leg 2 (`pullback_limit`: Simultaneous Resting Maker Limit Buy, `cancel_after_et = '11:30'`, Zero TP) --
+        total_reserved_limit_usd = resting_tk1_cost
+        total_filled_basket_usd = filled_cost1_usd
+
+        if len(active_legs) == 2 and (confirmed_filled1 > 0 or tk_rem1 > 0):
+            lg2 = active_legs[1]
+            tkr2 = str(lg2["ticker"]).strip()
+            ev2_tkr = extract_event_ticker_from_market_ticker(tkr2)
+            side2 = str(lg2.get("side") or side1).strip().upper()
+            req_cnt2 = int(lg2.get("count") or lg2.get("contracts") or 1)
+            lim2_c = int(round(float(lg2.get("price_cents") or lg2.get("limit_price_cents") or lg2.get("entry_price_cents") or 45)))
+
+            # Live Non-Crossing Resting Limit re-check right before submission
+            live_ask2, live_bid2 = self._fetch_live_side_ask_bid_cents(
+                tkr2,
+                side2,
+                fallback_ask=int(lg2["current_ask_cents"]) if lg2.get("current_ask_cents") is not None else None,
+                fallback_bid=int(lg2["bid_cents"]) if lg2.get("bid_cents") is not None else None,
+            )
+            non_crossing_ok = True
+            if live_bid2 is not None and live_ask2 is not None:
+                lim2_c = compute_dual_pullback_limit_price_cents(
+                    target_limit_cents=lim2_c,
+                    side_bid_2_cents=int(live_bid2),
+                    side_ask_2_cents=int(live_ask2),
+                )
+                if lim2_c >= int(live_bid2) or lim2_c >= int(live_ask2):
+                    non_crossing_ok = False
+
+            rem_cap2 = round(max(0.0, hard_order_cap - spent_leg1_total), 4)
+            p2_usd = round(lim2_c / 100.0, 4)
+            send_cnt2 = req_cnt2
+            while send_cnt2 > 0:
+                cand_c2_cost = round(send_cnt2 * p2_usd + compute_kalshi_maker_fee_dollars(send_cnt2, p2_usd), 2)
+                if round(spent_leg1_total + cand_c2_cost, 2) <= hard_order_cap + 1e-9 and cand_c2_cost <= rem_cap2 + 1e-9:
+                    break
+                send_cnt2 -= 1
+
+            if non_crossing_ok and send_cnt2 >= 1:
+                seed_hex2 = hashlib.sha256(f"{seed_base}:{tkr2}:{side2}:pullback_limit:2".encode("utf-8")).hexdigest()[:18]
+                pb_cid2 = f"bfp-d2pb-{seed_hex2}"
+                pb_payload2 = build_v2_event_order_payload(
+                    ticker=tkr2,
+                    action="buy",
+                    outcome=side2,
+                    count=send_cnt2,
+                    price_cents=lim2_c,
+                    time_in_force="good_till_canceled",
+                    client_order_id=pb_cid2,
+                )
+                pb_resp2 = self._request_kalshi(
+                    method="POST",
+                    endpoint_path="/portfolio/events/orders",
+                    json_body=pb_payload2,
+                    authenticated=True,
+                )
+                pb_body2 = pb_resp2.get("order") if isinstance(pb_resp2.get("order"), dict) else pb_resp2
+                pb_oid2 = str(pb_body2.get("order_id") or "")
+                pb_filled2 = int(round(parse_fp_number(pb_body2, "fill_count_fp", "fill_count")))
+                raw_pb_rem2 = pb_body2.get("remaining_count_fp") if pb_body2.get("remaining_count_fp") is not None else pb_body2.get("remaining_count")
+                if raw_pb_rem2 is not None:
+                    pb_rem2 = int(round(parse_fp_number(pb_body2, "remaining_count_fp", "remaining_count")))
+                else:
+                    pb_rem2 = max(0, send_cnt2 - pb_filled2)
+
+                filled_fee2 = round(compute_kalshi_maker_fee_dollars(pb_filled2, p2_usd), 2) if pb_filled2 > 0 else 0.0
+                filled_cost2 = round(pb_filled2 * p2_usd + filled_fee2, 2) if pb_filled2 > 0 else 0.0
+                reserved_fee2 = round(compute_kalshi_maker_fee_dollars(pb_rem2, p2_usd), 2) if pb_rem2 > 0 else 0.0
+                reserved_cost2 = round(pb_rem2 * p2_usd + reserved_fee2, 2) if pb_rem2 > 0 else 0.0
+
+                total_filled_basket_usd = round(total_filled_basket_usd + filled_cost2, 2)
+                total_reserved_limit_usd = round(total_reserved_limit_usd + reserved_cost2, 2)
+
+                if pb_filled2 >= send_cnt2 and pb_rem2 == 0:
+                    ord_st2 = "FILLED"
+                elif pb_filled2 > 0 and pb_rem2 > 0:
+                    ord_st2 = "PARTIAL"
+                else:
+                    ord_st2 = "RESTING"
+
+                with self._lock:
+                    if pb_filled2 > 0 or pb_rem2 > 0:
+                        track_key2 = pb_oid2 or f"live-{uuid.uuid4().hex[:10]}"
+                        self._live_active_orders[track_key2] = {
+                            "order_id": track_key2,
+                            "ticker": tkr2.upper(),
+                            "event_ticker": ev2_tkr,
+                            "side": side2,
+                            "action": "buy",
+                            "count": pb_filled2 + pb_rem2,
+                            "price_cents": lim2_c,
+                            "status": "resting" if pb_rem2 > 0 and pb_filled2 == 0 else "open",
+                        }
+
+                live_results.append(
+                    {
+                        "mode": "live",
+                        "live_sent": True,
+                        "role": "pullback_limit",
+                        "ticker": tkr2,
+                        "side": side2,
+                        "entry_mode": "RESTING_MAKER_LIMIT",
+                        "order_status": ord_st2,
+                        "order_id": pb_oid2,
+                        "maker_order_id": pb_oid2 or None,
+                        "taker_order_id": None,
+                        "maker_client_order_id": pb_cid2,
+                        "taker_client_order_id": None,
+                        "requested_contracts": send_cnt2,
+                        "fill_count": pb_filled2,
+                        "filled_contracts": pb_filled2,
+                        "remaining_count": pb_rem2,
+                        "maker_filled_contracts": pb_filled2,
+                        "taker_filled_contracts": 0,
+                        "avg_entry_price_cents": lim2_c,
+                        "limit_price_cents": lim2_c,
+                        "fee_dollars": filled_fee2,
+                        "planned_maker_fee_usd": round(filled_fee2 + reserved_fee2, 2),
+                        "total_cost_usd": filled_cost2,
+                        "resting_cost_usd": reserved_cost2,
+                        "reserved_limit_cost_usd": reserved_cost2,
+                        "cancel_after_et": DUAL_V1_CANCEL_AFTER_ET,
+                        "hold_to_settlement": True,
+                        "exit_strategy": "HOLD_TO_SETTLEMENT_1700",
+                        "auto_tp_cents": None,
+                        "auto_tp_contracts": 0,
+                        "freeroll_contracts": 0,
+                        "runner_contracts": pb_filled2 + pb_rem2,
+                        "auto_tp_order": None,
+                        "auto_tp_error": None,
+                        "taker_skip_note": None,
+                        "kalshi_responses": [pb_body2],
+                    }
+                )
+
+        return {
+            "mode": "live",
+            "live_sent": True,
+            "strategy": DUAL_V1_STRATEGY_ID,
+            "legs_executed": len(live_results),
+            "total_basket_cost_usd": total_filled_basket_usd,
+            "total_cost_usd": total_filled_basket_usd,
+            "filled_cost_usd": total_filled_basket_usd,
+            "reserved_limit_cost_usd": total_reserved_limit_usd,
+            "committed_total_cost_usd": round(total_filled_basket_usd + total_reserved_limit_usd, 2),
+            "results": live_results,
+            "message": (
+                f"سبد زنده دوپوزیشنی DUAL_ATM_PULLBACK_V1 ({len(live_results)} پله · بدون TP · انقضای لیمیت ۱۱:۳۰ ET) "
+                f"در کالشی ثبت شد (سرمایه پرشده: ${total_filled_basket_usd:.2f} | رزرو لیمیت: ${total_reserved_limit_usd:.2f})."
+            ),
+        }
+
+    async def execute_dual_atm_pullback_v1_async(
+        self,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Non-blocking async entrypoint running `execute_dual_atm_pullback_v1` on a worker thread."""
+        return await asyncio.to_thread(self.execute_dual_atm_pullback_v1, **kwargs)
+
 

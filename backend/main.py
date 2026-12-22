@@ -649,6 +649,8 @@ class KalshiBarbellLegModel(BaseModel):
     count: int
     price_cents: int
     bid_cents: Optional[int] = None
+    current_ask_cents: Optional[int] = None
+    nominal_strike: Optional[float] = None
     time_in_force: str = "good_till_canceled"
     auto_tp_cents: Optional[int] = None
     strike_type: Optional[str] = None
@@ -667,8 +669,9 @@ class KalshiBarbellRequest(BaseModel):
     predicted_dir: Optional[str] = None
     timeframe: Optional[str] = None
     chain_id: Optional[str] = None
+    use_dual_pullback_v1: bool = False
     use_strategy4: bool = False
-    auto_tp_enabled: bool = True
+    auto_tp_enabled: bool = False
     maker_first_enabled: bool = True
     maker_wait_sec: float = 5.0
 
@@ -676,6 +679,7 @@ class KalshiBarbellRequest(BaseModel):
 class AutoPilotConfigRequest(BaseModel):
     enabled: Optional[bool] = None
     execution_mode: Optional[str] = None  # 'DRY_RUN' | 'LIVE'
+    strategy_mode: Optional[str] = None  # 'DUAL_ATM_PULLBACK_V1' | 'LEGACY_STRATEGY4_2TRANCHE'
     daily_enabled: Optional[bool] = None
     weekly_enabled: Optional[bool] = None
     daily_chain_id: Optional[str] = None
@@ -2037,7 +2041,18 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     async def api_kalshi_place_barbell(payload: KalshiBarbellRequest) -> Dict[str, Any]:
         legs_dumped = [lg.model_dump() for lg in payload.legs]
         try:
-            if payload.use_strategy4:
+            if payload.use_dual_pullback_v1:
+                res = await kalshi_manager.execute_dual_atm_pullback_v1_async(
+                    mode=payload.mode,
+                    legs=legs_dumped,
+                    confirm_live=payload.confirm_live,
+                    target_date=payload.target_date,
+                    predicted_dir=payload.predicted_dir,
+                    maker_first_enabled=payload.maker_first_enabled,
+                    maker_wait_sec=payload.maker_wait_sec,
+                    attempt_seed=f"manual-dualv1:{payload.timeframe or 'daily'}:{payload.target_date or ''}:{uuid.uuid4().hex[:8]}",
+                )
+            elif payload.use_strategy4:
                 res = await kalshi_manager.execute_strategy4_basket_async(
                     mode=payload.mode,
                     legs=legs_dumped,
@@ -2075,6 +2090,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 order_results=res.get("results") or [],
                 timeframe=payload.timeframe,
                 chain_id=payload.chain_id,
+                strategy_version="DUAL_ATM_PULLBACK_V1" if payload.use_dual_pullback_v1 else None,
             )
             if man_rep:
                 report_id = str(man_rep["report_id"])

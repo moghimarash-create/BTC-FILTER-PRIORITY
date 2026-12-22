@@ -1497,6 +1497,129 @@ export interface KalshiStrategy4Recommendation {
   reason: string | null;
 }
 
+export interface KalshiDualPullbackLeg {
+  bucket_index: number;
+  role: 'atm_50' | 'pullback_limit' | string;
+  role_label: string;
+  order_execution_type: 'IMMEDIATE_MAKER_FIRST' | 'RESTING_MAKER_LIMIT' | string;
+  weight_pct: number;
+  weight_fraction: number;
+  ticker: string;
+  event_ticker: string;
+  strike_type: string;
+  strike_display: string;
+  nominal_strike: number;
+  floor_strike: number | null;
+  cap_strike: number | null;
+  side: 'YES' | 'NO';
+  price_cents: number;
+  entry_price_cents: number;
+  limit_price_cents?: number;
+  target_limit_cents?: number;
+  current_ask_cents: number;
+  bid_cents: number;
+  spread_cents: number;
+  fair_cents: number;
+  fair_prob: number;
+  contracts: number;
+  requested_contracts: number;
+  filled_contracts: number;
+  remaining_contracts: number;
+  raw_contracts: number;
+  fee_dollars: number;
+  planned_maker_fee_usd?: number;
+  total_cost_usd: number;
+  reserved_limit_cost_usd: number;
+  committed_cost_usd: number;
+  max_payout_usd: number;
+  max_profit_usd: number;
+  net_edge_cents: number;
+  ev_per_dollar: number;
+  raw_quarter_kelly_pct: number;
+  adjusted_quarter_kelly_pct: number;
+  win_twins: number;
+  total_twins: number;
+  auto_tp_cents: null;
+  auto_tp_enabled: boolean;
+  auto_tp_contracts: number;
+  freeroll_contracts: number;
+  runner_contracts: number;
+  hold_to_settlement: boolean;
+  exit_strategy: string;
+  order_status: 'FILLED' | 'RESTING' | 'EXPIRED_CANCELED_1130' | 'CANCELED' | string;
+  cancel_after_et: string | null;
+}
+
+export interface KalshiDualPullbackRecommendation {
+  available: boolean;
+  status_code?: string;
+  strategy: string;
+  strategy_label: string;
+  predicted_dir: 'UP' | 'DOWN';
+  side: 'YES' | 'NO';
+  consensus_tier: string;
+  is_cautious_2of3?: boolean;
+  vote_ratio?: string;
+  consensus_badge_text?: string;
+  smart_sizing_enabled: boolean;
+  consensus_multiplier: number;
+  effective_multiplier: number;
+  signal_win_prob_q: number;
+  max_spread_cents: number;
+  atm_primary_range_cents: [number, number];
+  atm_fallback_range_cents: [number, number];
+  pullback_ideal_range_cents: [number, number];
+  cancel_after_et: string;
+  hold_to_settlement: boolean;
+  auto_tp_enabled: boolean;
+  b_eff_usd: number;
+  effective_budget_usd: number;
+  max_order_usd: number;
+  regime?: string;
+  regime_label_fa?: string;
+  sizing_regime_label_fa?: string;
+  w1?: number;
+  w2?: number;
+  c2_unit_cost?: number | null;
+  n1?: number;
+  n2?: number;
+  fee_1_usd?: number;
+  cost_1_usd?: number;
+  b_rem_usd?: number;
+  fee_2_maker_usd?: number;
+  committed_cost_2_usd?: number;
+  leg1_band?: string | null;
+  leg2_band?: string | null;
+  active_split_label: string;
+  legs: KalshiDualPullbackLeg[];
+  legs_count: number;
+  atm_leg: KalshiDualPullbackLeg | null;
+  pullback_leg: KalshiDualPullbackLeg | null;
+  strike_1_val?: number | null;
+  strike_2_val?: number | null;
+  target_limit_2_cents?: number | null;
+  limit_2_cents?: number | null;
+  total_contracts: number;
+  filled_contracts: number;
+  reserved_limit_contracts: number;
+  filled_cost_usd: number;
+  reserved_limit_cost_usd: number;
+  committed_total_cost_usd: number;
+  total_cost_usd: number;
+  total_fee_usd: number;
+  planned_maker_fee_2_usd?: number;
+  total_max_payout_usd: number;
+  total_max_profit_usd: number;
+  filter_diagnostics?: {
+    rejected_bracket_count: number;
+    rejected_quote_or_spread_count: number;
+    rejected_lottery_under_38_count: number;
+    rejected_expensive_over_64_count: number;
+    valid_t_strikes_count: number;
+  };
+  reason: string | null;
+}
+
 export interface KalshiLiveMarketsResponse {
   ok: boolean;
   profile_id: string;
@@ -1532,6 +1655,7 @@ export interface KalshiLiveMarketsResponse {
   scaling_mode: KalshiScalingMode;
   base_price: number;
   base_price_source?: KalshiBasePriceSource;
+  signal_win_prob_q?: number;
   consensus_meta?: KalshiConsensusMeta | null;
   consensus_sizing_enabled?: boolean;
   consensus_sizing?: KalshiConsensusSizing | null;
@@ -1555,6 +1679,7 @@ export interface KalshiLiveMarketsResponse {
   atm_recommendation?: KalshiAtmRecommendation | null;
   barbell_recommendation: KalshiBarbellRecommendation;
   strategy4_recommendation?: KalshiStrategy4Recommendation | null;
+  dual_pullback_recommendation?: KalshiDualPullbackRecommendation | null;
   fetched_at: string;
 }
 
@@ -1585,6 +1710,8 @@ export type AutoPilotMinConsensus = 'ANY' | 'CAUTIOUS' | 'STRONG' | 'FULL';
 export interface AutoPilotConfig {
   enabled: boolean;
   execution_mode: AutoPilotExecutionMode;
+  strategy_mode?: 'DUAL_ATM_PULLBACK_V1' | 'LEGACY_STRATEGY4_2TRANCHE' | string;
+  dual_pullback_v1_migrated?: boolean;
   daily_enabled: boolean;
   weekly_enabled: boolean;
   daily_chain_id: string;
@@ -1610,6 +1737,8 @@ export interface AutoPilotConfig {
 
 export interface AutoPilotAnchorTelemetry {
   enabled: boolean;
+  strategy_mode?: string;
+  strategy_badge_fa?: string;
   target_date: string | null;
   event_ticker: string | null;
   predicted_dir: 'UP' | 'DOWN' | string | null;
@@ -1665,6 +1794,8 @@ export interface AutoPilotEventLogItem {
 export interface AutoPilotStatusResponse {
   ok: boolean;
   config: AutoPilotConfig;
+  strategy_mode?: string;
+  strategy_badge_fa?: string;
   scheduler_running: boolean;
   kalshi_connected: boolean;
   kalshi_env?: string;
@@ -1713,21 +1844,31 @@ export interface DailyReportPositionLeg {
   weight_pct: number;
   entry_mode?: string;
   exit_strategy?: string;
+  hold_to_settlement?: boolean;
+  is_resting_limit_buy?: boolean;
+  order_status?: 'FILLED' | 'RESTING' | 'PARTIAL_CANCELED_1130' | 'EXPIRED_CANCELED_1130' | 'CANCELED' | string;
+  cancel_after_et?: string | null;
+  canceled_at_et?: string | null;
+  filled_in_pullback_at_et?: string | null;
   order_id: string;
   auto_tp_order_id?: string | null;
   ticker: string;
   strike_display: string;
   strike_type: string;
+  nominal_strike?: number | null;
   floor_strike: number | null;
   cap_strike: number | null;
   side: 'YES' | 'NO';
   raw_contracts: number;
+  requested_contracts?: number;
   contracts: number;
   filled_contracts?: number;
+  remaining_contracts?: number;
   freeroll_contracts?: number;
   runner_contracts?: number;
   auto_tp_contracts?: number;
   entry_price_cents: number;
+  current_ask_cents?: number | null;
   fair_cents: number;
   win_twins: number;
   total_twins: number;
@@ -1737,7 +1878,10 @@ export interface DailyReportPositionLeg {
   raw_quarter_kelly_pct: number;
   adjusted_quarter_kelly_pct: number;
   fee_dollars: number;
+  planned_maker_fee_usd?: number;
   total_cost_usd: number;
+  reserved_limit_cost_usd?: number;
+  committed_cost_usd?: number;
   max_payout_usd: number;
   auto_tp_cents: number | null;
   current_bid_cents: number | null;
@@ -1812,6 +1956,7 @@ export interface DailyPositionReport {
   up_twins: number;
   down_twins: number;
   confidence_pct: number;
+  signal_win_prob_q?: number;
   base_price: number;
   base_price_source: string;
   implied_spot_price: number | null;
@@ -1824,6 +1969,8 @@ export interface DailyPositionReport {
   strategy_layout_mode?: string;
   strategy_split_label?: string;
   waterfall_reallocated?: boolean;
+  cancel_after_et?: string | null;
+  hold_to_settlement?: boolean;
   member_votes: DailyReportMemberVote[];
   best_candidate_snapshot?: {
     ticker: string;
@@ -1838,7 +1985,11 @@ export interface DailyPositionReport {
   } | null;
   legs: DailyReportPositionLeg[];
   total_contracts: number;
+  reserved_limit_contracts?: number;
   total_cost_usd: number;
+  filled_cost_usd?: number;
+  reserved_limit_cost_usd?: number;
+  committed_total_cost_usd?: number;
   total_fee_usd: number;
   open_exposure_usd: number;
   unrealized_pnl_usd: number;
@@ -1881,6 +2032,8 @@ export interface DailyReportsKpiSummary {
   total_fees_usd: number;
   total_invested_usd: number;
   open_exposure_usd: number;
+  reserved_limit_exposure_usd?: number;
+  committed_open_exposure_usd?: number;
   unrealized_pnl_usd: number;
   realized_pnl_usd: number;
   net_total_pnl_usd: number;

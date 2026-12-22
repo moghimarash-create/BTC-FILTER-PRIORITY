@@ -63,6 +63,8 @@ const DEFAULT_KPI: DailyReportsKpiSummary = {
   total_fees_usd: 0,
   total_invested_usd: 0,
   open_exposure_usd: 0,
+  reserved_limit_exposure_usd: 0,
+  committed_open_exposure_usd: 0,
   unrealized_pnl_usd: 0,
   realized_pnl_usd: 0,
   net_total_pnl_usd: 0,
@@ -160,6 +162,7 @@ export const DailyReportTab: React.FC<Props> = ({
   const [configDraft, setConfigDraft] = useState<AutoPilotConfig>({
     enabled: false,
     execution_mode: 'DRY_RUN',
+    strategy_mode: 'DUAL_ATM_PULLBACK_V1',
     daily_enabled: true,
     weekly_enabled: false,
     daily_chain_id: 'ens_ref3_aligned',
@@ -177,7 +180,7 @@ export const DailyReportTab: React.FC<Props> = ({
     tranche1_weight: 0.60,
     anti_chase_max_atr: 0.60,
     gift_boost_atr: 0.25,
-    auto_tp_enabled: true,
+    auto_tp_enabled: false,
     maker_first_enabled: true,
     maker_wait_sec: 5.0,
     auto_sync_sheets: true,
@@ -514,6 +517,28 @@ export const DailyReportTab: React.FC<Props> = ({
           </div>
         }
       >
+        {/* Active Strategy Banner: DUAL_ATM_PULLBACK_V1 */}
+        <div
+          data-testid="autopilot-active-strategy-badge"
+          className="rounded-xl border-2 border-emerald-400 bg-gradient-to-l from-emerald-50 via-white to-amber-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs shadow-2xs"
+        >
+          <div className="flex flex-wrap items-center gap-2 font-extrabold text-emerald-950">
+            <span>
+              {statusData?.strategy_badge_fa ||
+                anchorTel?.strategy_badge_fa ||
+                '🎯 دو پوزیشنی دقیق: پله ۱ ATM (~50¢) + پله ۲ لیمیت پولبک (انقضا 11:30 ET · بدون TP)'}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+            <span className="rounded bg-emerald-800 text-amber-200 px-2 py-0.5 font-mono ltr-num">
+              3/3 (q≥80%): 60/40 @45¢ | 3/3 (q&lt;80%): w₁=1−c₂ (~54.6/45.4) | 2/3: 50/50 @43¢ (0.5x)
+            </span>
+            <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-2 py-0.5">
+              ⏰ لغو خودکار ۱۱:۳۰ ET در صورت عدم پولبک ($0.00)
+            </span>
+          </div>
+        </div>
+
         {/* Top Live Telemetry Strip */}
         <div
           data-testid="autopilot-telemetry-strip"
@@ -559,7 +584,7 @@ export const DailyReportTab: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Phase 2.5 Live Anchor P0 + anchor_ticker · P0 Implied ¢ · Live Implied Move $ · 2-Tranche & Anti-Chase Telemetry Strip */}
+        {/* Phase 2.5 Live Anchor P0 + anchor_ticker · P0 Implied ¢ · Live Implied Move $ · Dual-Position & Anti-Chase Telemetry Strip */}
         <div
           data-testid="autopilot-anchor-atr-strip"
           className="rounded-xl border border-indigo-200 bg-gradient-to-l from-indigo-50/80 via-slate-50 to-sky-50/70 p-3 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-2.5 text-xs"
@@ -653,9 +678,9 @@ export const DailyReportTab: React.FC<Props> = ({
                   {isChaseBand ? (
                     <span className="text-amber-900">⚠️ پیش‌خور بالای ۶۸¢ (قفل Anti-Chase)</span>
                   ) : isGiftBand ? (
-                    <span className="text-emerald-800">🎁 تخفیف Gift Boost (۱۸..۳۸¢ · ۱۰۰٪)</span>
+                    <span className="text-emerald-800">🎁 تخفیف نسبت به لنگر (۱۸..۳۸¢)</span>
                   ) : isShockBand ? (
-                    <span className="text-slate-700">🛡️ گارد شوک &lt; ۱۸¢ (سقف ۶۰٪ قسط ۱)</span>
+                    <span className="text-slate-700">🛡️ ناحیه زیر ۱۸¢ لنگر</span>
                   ) : isNormalBand ? (
                     <span className="text-sky-900">✓ ناحیه نرمال ورود (۳۸..۶۸¢)</span>
                   ) : (
@@ -717,19 +742,19 @@ export const DailyReportTab: React.FC<Props> = ({
             );
           })()}
 
-          {/* 4. Tranche 1 (60%) & Tranche 2 (40%) Live State */}
+          {/* 4. Position 1 (ATM ~50¢) & Position 2 (Resting Pullback Limit 11:30 ET) Live State */}
           <div
             data-testid="autopilot-tranches-state-card"
             className="rounded-lg bg-white border border-amber-300 px-3 py-2 flex flex-col justify-between gap-1"
           >
             <span className="text-[10px] font-extrabold text-amber-950">
-              ⚖️ وضعیت قسط ۱ ({anchorTel?.tranche1_weight_pct ?? 60}٪) و قسط ۲ ({anchorTel?.tranche2_weight_pct ?? 40}٪)
+              ⚖️ وضعیت پله ۱ ATM ({anchorTel?.tranche1_weight_pct ?? 60}٪) و پله ۲ لیمیت ({anchorTel?.tranche2_weight_pct ?? 40}٪)
             </span>
             <div className="text-[10px] font-extrabold text-slate-900 truncate" title={anchorTel?.tranche1_label_fa}>
-              ۱) {anchorTel?.tranche1_label_fa || 'آماده قسط ۱ (۶۰٪ از ۱۹:۳۰ ET)'}
+              ۱) {anchorTel?.tranche1_label_fa || 'آماده پله ۱ ATM (~50¢ · بدون TP)'}
             </div>
             <div className="text-[10px] font-bold text-indigo-900 truncate" title={anchorTel?.tranche2_label_fa}>
-              ۲) {anchorTel?.tranche2_label_fa || 'کمین لندن ≤۵۳¢ / نیویورک ≤۶۰¢ (۴۰٪)'}
+              ۲) {anchorTel?.tranche2_label_fa || 'آماده لیمیت پولبک صرافی (@45¢/43¢ تا 11:30 ET)'}
             </div>
           </div>
 
@@ -1004,7 +1029,7 @@ export const DailyReportTab: React.FC<Props> = ({
                     : 'bg-white text-slate-700 border-slate-300 hover:bg-emerald-50'
                 }`}
               >
-                ⚓ 19:30 لنگر ۲قسطی ★
+                🎯 19:30 دو پوزیشنی ★
               </button>
 
               <button
@@ -1091,10 +1116,10 @@ export const DailyReportTab: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Col 4: Min Net Edge, Max Budget & Strategy 4 + Phase 2 2-Tranche / Anti-Chase Switches */}
+          {/* Col 4: Max Budget, Dual-Position ATM + Resting Pullback Limit (11:30 ET) & Safety Switches */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
             <div className="font-extrabold text-slate-900">
-              ۴. بودجه، ۲قسطی لنگرمحور و خروج هوشمند Free-Roll
+              ۴. بودجه، دو پوزیشنی دقیق (انقضا ۱۱:۳۰ ET) و نگهداری بدون TP
             </div>
 
             <div className="grid grid-cols-2 gap-2">
@@ -1122,7 +1147,7 @@ export const DailyReportTab: React.FC<Props> = ({
 
               <div>
                 <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
-                  سقف بودجه سبد ($)
+                  سقف بودجه روز ($)
                 </label>
                 <input
                   dir="ltr"
@@ -1142,15 +1167,13 @@ export const DailyReportTab: React.FC<Props> = ({
               </div>
             </div>
 
-            <div className="rounded-lg border border-indigo-200 bg-indigo-50/80 px-2.5 py-1 text-[10px] font-extrabold text-indigo-950">
-              🛡️ قفل <span className="font-mono ltr-num">[14¢..62¢]</span> · اسپرد{' '}
-              <span className="font-mono ltr-num">≤ 8¢/12¢</span> · فقط <span className="font-mono">T-Strike</span> ·{' '}
-              <span className="font-mono ltr-num">
-                EV/$ ≥ +{Math.round((configDraft.min_ev_per_dollar ?? 0.15) * 100)}%
-              </span>
+            <div className="rounded-lg border border-emerald-300 bg-emerald-50/85 px-2.5 py-1 text-[10px] font-extrabold text-emerald-950">
+              🎯 پله ۱ ATM <span className="font-mono ltr-num">[42¢..60¢]</span> + پله ۲ لیمیت پولبک{' '}
+              <span className="font-mono ltr-num">@45¢/43¢</span> (انقضا{' '}
+              <span className="font-mono ltr-num">11:30 ET</span> · بدون TP)
             </div>
 
-            {/* Phase 2 Anchor-Aware 2-Tranche + Anti-Chase ATR Controls */}
+            {/* Anchor / Anti-Chase Guard Controls */}
             <div
               data-testid="autopilot-two-tranche-controls"
               className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-2 space-y-1.5"
@@ -1168,14 +1191,14 @@ export const DailyReportTab: React.FC<Props> = ({
                   }
                   className="accent-emerald-700 h-3.5 w-3.5"
                 />
-                <span>ورود ۲قسطی لنگرمحور (۶۰٪ شب ۱۹:۳۰ + ۴۰٪ لندن/NY) + Anti-Chase</span>
+                <span>گارد لنگر P₀ و ضدتعقیب (Anti-Chase &gt; ۶۸¢) فعال</span>
               </label>
 
               {configDraft.anchor_two_tranche_enabled !== false && (
                 <div className="grid grid-cols-3 gap-1.5 pt-0.5">
                   <div>
                     <label className="block text-[9px] font-bold text-slate-600 mb-0.5">
-                      سهم قسط ۱
+                      سهم پایه ۱
                     </label>
                     <input
                       dir="ltr"
@@ -1254,12 +1277,13 @@ export const DailyReportTab: React.FC<Props> = ({
                   }
                   className="accent-emerald-600 h-3.5 w-3.5"
                 />
-                <span>هیبرید تطبیقی توافق (3/3: ۵۰/۳۰/۲۰ · 2/3: ۷۵/۲۵ ۰.۵x)</span>
+                <span>سایزینگ ریاضی توافق (3/3: ۱۰۰٪ بودجه · 2/3: ۵۰٪ احتیاطی)</span>
               </label>
 
               <label className="flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
                 <input
                   type="checkbox"
+                  data-testid="autopilot-autotp-checkbox"
                   checked={configDraft.auto_tp_enabled}
                   onChange={(e) =>
                     setConfigDraft((prev) => ({
@@ -1269,7 +1293,7 @@ export const DailyReportTab: React.FC<Props> = ({
                   }
                   className="accent-amber-600 h-3.5 w-3.5"
                 />
-                <span>خروج Free-Roll (بازگشت ۱۰۰٪ اصل از پله ۱ + Runner $1.00)</span>
+                <span>Auto-TP (پیش‌فرض خاموش · نگهداری تا تسویه ۱۷:۰۰ بدون TP)</span>
               </label>
 
               <label className="flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
@@ -1285,7 +1309,7 @@ export const DailyReportTab: React.FC<Props> = ({
                   }
                   className="accent-indigo-600 h-3.5 w-3.5"
                 />
-                <span>ورود امن Maker-First در LIVE (ask - 1¢ · ۵ ثانیه)</span>
+                <span>ورود امن Maker-First پله ۱ در LIVE (ask - 1¢ · ۵ ثانیه)</span>
               </label>
 
               <label className="flex items-center gap-1.5 font-bold text-slate-700 cursor-pointer">
@@ -1333,7 +1357,7 @@ export const DailyReportTab: React.FC<Props> = ({
           </div>
 
           <div className="text-[11px] text-slate-600 font-semibold">
-            پنجره آگاه به تاریخ (ET) + محافظ HTTP 429 و مظنه صفر + قفل ضدتکرار قطعی در هر ۷ روز هفته فعال است.
+            پنجره آگاه به تاریخ (ET) + انقضای خودکار ۱۱:۳۰ ET لیمیت پولبک + قفل ضدتکرار قطعی در هر ۷ روز هفته فعال است.
           </div>
         </div>
 
@@ -1381,6 +1405,11 @@ export const DailyReportTab: React.FC<Props> = ({
             <span className="rounded bg-sky-100 text-sky-900 border border-sky-300 px-2 py-0.5 text-[10px] font-extrabold">
               باز: <span className="font-mono ltr-num">{kpi.open_count}</span>
             </span>
+            {(kpi.reserved_limit_exposure_usd ?? 0) > 0 && (
+              <span className="rounded bg-amber-100 text-amber-950 border border-amber-300 px-2 py-0.5 text-[10px] font-extrabold">
+                رزرو لیمیت: <span className="font-mono ltr-num">${(kpi.reserved_limit_exposure_usd ?? 0).toFixed(2)}</span>
+              </span>
+            )}
             <span className="rounded bg-emerald-100 text-emerald-900 border border-emerald-300 px-2 py-0.5 text-[10px] font-extrabold">
               Win Rate: <span className="font-mono ltr-num">{kpi.win_rate_pct.toFixed(1)}%</span>
             </span>
@@ -1438,10 +1467,13 @@ export const DailyReportTab: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* KPI 3: Open Exposure & Unrealized PnL */}
-          <div className="rounded-xl border border-sky-200 bg-sky-50/45 p-3 flex flex-col justify-between gap-2">
+          {/* KPI 3: Filled Open Exposure vs Reserved Limit Capital & Unrealized PnL */}
+          <div
+            data-testid="daily-kpi-exposure-card"
+            className="rounded-xl border border-sky-200 bg-sky-50/45 p-3 flex flex-col justify-between gap-2"
+          >
             <div className="text-[11px] font-extrabold text-sky-950">
-              ۳. سرمایه درگیر و سود/زیان شناور لحظه‌ای
+              ۳. سرمایه پرشده درگیر vs رزرو لیمیت و PnL شناور
             </div>
             <div dir="ltr" className="flex items-baseline justify-between">
               <span className="text-xl font-extrabold font-mono text-slate-950 ltr-num">
@@ -1455,10 +1487,22 @@ export const DailyReportTab: React.FC<Props> = ({
                 {formatSignedUsd(kpi.unrealized_pnl_usd)}
               </span>
             </div>
-            <div className="pt-1.5 border-t border-sky-200/70 flex items-center justify-between text-[10px] text-sky-900 font-semibold">
-              <span>سرمایه کل واردشده:</span>
-              <span dir="ltr" className="font-mono font-bold ltr-num">
-                ${kpi.total_invested_usd.toFixed(2)}
+            <div className="pt-1.5 border-t border-sky-200/70 flex flex-wrap items-center justify-between gap-1 text-[10px] font-semibold">
+              <span className="text-amber-900 font-extrabold">
+                رزرو لیمیت:{' '}
+                <span
+                  dir="ltr"
+                  data-testid="daily-kpi-reserved-limit-usd"
+                  className="font-mono ltr-num"
+                >
+                  ${(kpi.reserved_limit_exposure_usd ?? 0).toFixed(2)}
+                </span>
+              </span>
+              <span className="text-sky-900">
+                کل پرشده:{' '}
+                <span dir="ltr" className="font-mono font-bold ltr-num">
+                  ${kpi.total_invested_usd.toFixed(2)}
+                </span>
               </span>
             </div>
           </div>
@@ -1621,8 +1665,8 @@ export const DailyReportTab: React.FC<Props> = ({
                   <th className="px-2.5 py-2">فرمول و توافق اعضا</th>
                   <th className="px-2.5 py-2 text-center">سیگنال و تارگت میانه TP2 (روی P₀ ورود)</th>
                   <th className="px-2 py-2 text-center">ضریب سایز و چینش</th>
-                  <th className="px-2.5 py-2">استرایک‌ها و تعداد قرارداد</th>
-                  <th className="px-2 py-2 text-center">هزینه کل و Free-Roll / TP</th>
+                  <th className="px-2.5 py-2">استرایک‌ها و وضعیت پله‌ها</th>
+                  <th className="px-2 py-2 text-center">سرمایه پرشده / رزرو لیمیت</th>
                   <th className="px-2.5 py-2 text-center">وضعیت / نحوه خروج</th>
                   <th className="px-2.5 py-2 text-center">سود و زیان / عملیات قفل</th>
                 </tr>
@@ -1633,12 +1677,16 @@ export const DailyReportTab: React.FC<Props> = ({
                   const isUp = rep.predicted_dir === 'UP';
                   const cs = rep.consensus_sizing;
                   const rawSplitStr =
-                    rep.strategy_split_label || cs?.barbell_split_label || '70/30';
+                    rep.strategy_split_label || cs?.barbell_split_label || '60/40';
                   const splitFa = toPersianDigits(rawSplitStr);
-                  const isS4Record = Boolean(
-                    rep.strategy_version || rep.strategy_split_label || rep.legs.length >= 3
-                  );
+                  const isDualV1Record = rep.strategy_version === 'DUAL_ATM_PULLBACK_V1';
+                  const isS4Record =
+                    !isDualV1Record &&
+                    Boolean(
+                      rep.strategy_version || rep.strategy_split_label || rep.legs.length >= 3
+                    );
                   const effMult = cs?.effective_multiplier ?? 1.0;
+                  const reservedLimitUsd = Number(rep.reserved_limit_cost_usd ?? 0);
                   const isClosed =
                     rep.status === 'TP_HIT' ||
                     rep.status === 'SETTLED_WIN' ||
@@ -1654,6 +1702,62 @@ export const DailyReportTab: React.FC<Props> = ({
                   const displayPnl = isClosed ? rep.realized_pnl_usd : rep.net_pnl_usd;
                   const canDeleteOrReset = isDeletableOrUnlockableReport(rep);
                   const isDeletingThis = deletingReportId === rep.report_id;
+
+                  const renderLegPullbackBadge = (lg: (typeof rep.legs)[number]) => {
+                    const ordSt = String(lg.order_status || '').toUpperCase();
+                    const legSt = String(lg.leg_status || '').toUpperCase();
+                    const isLeg2Pullback =
+                      lg.role === 'pullback_limit' || Boolean(lg.is_resting_limit_buy);
+                    if (!isLeg2Pullback && ordSt !== 'RESTING' && ordSt !== 'EXPIRED_CANCELED_1130') {
+                      return null;
+                    }
+                    if (ordSt === 'RESTING' || legSt === 'RESTING') {
+                      return (
+                        <span
+                          data-testid="report-leg2-status-badge"
+                          className="rounded bg-amber-100 border border-amber-400 text-amber-950 px-1.5 py-0.2 font-sans text-[9px] font-extrabold"
+                        >
+                          RESTING @ {lg.entry_price_cents}¢ تا {lg.cancel_after_et || '11:30'} ET
+                        </span>
+                      );
+                    }
+                    if (
+                      ordSt === 'EXPIRED_CANCELED_1130' ||
+                      legSt === 'EXPIRED_CANCELED_1130' ||
+                      ((ordSt === 'CANCELED' || legSt === 'CANCELED') &&
+                        (lg.filled_contracts ?? 0) === 0)
+                    ) {
+                      return (
+                        <span
+                          data-testid="report-leg2-status-badge"
+                          className="rounded bg-slate-200 border border-slate-300 text-slate-700 px-1.5 py-0.2 font-sans text-[9px] font-extrabold"
+                        >
+                          CANCELED 11:30 ($0.00)
+                        </span>
+                      );
+                    }
+                    if (ordSt === 'PARTIAL_CANCELED_1130') {
+                      return (
+                        <span
+                          data-testid="report-leg2-status-badge"
+                          className="rounded bg-emerald-100 border border-emerald-300 text-emerald-950 px-1.5 py-0.2 font-sans text-[9px] font-extrabold"
+                        >
+                          FILLED در پولبک ({lg.filled_contracts ?? lg.contracts}×) · CANCELED 11:30
+                        </span>
+                      );
+                    }
+                    if ((lg.filled_contracts ?? lg.contracts) > 0) {
+                      return (
+                        <span
+                          data-testid="report-leg2-status-badge"
+                          className="rounded bg-emerald-100 border border-emerald-300 text-emerald-950 px-1.5 py-0.2 font-sans text-[9px] font-extrabold"
+                        >
+                          FILLED در پولبک ({lg.filled_contracts ?? lg.contracts}×)
+                        </span>
+                      );
+                    }
+                    return null;
+                  };
 
                   return (
                     <React.Fragment key={rep.report_id}>
@@ -1802,13 +1906,21 @@ export const DailyReportTab: React.FC<Props> = ({
                           )}
                         </td>
 
-                        {/* 5. Consensus Multiplier & Strategy 4 / Barbell Split */}
+                        {/* 5. Consensus Multiplier & Dual-Position / Strategy 4 / Barbell Split */}
                         <td className="px-2 py-2.5 text-center whitespace-nowrap">
                           <div className="font-mono text-xs font-extrabold text-slate-900 ltr-num">
                             {effMult.toFixed(2)}x
                           </div>
-                          <div className="text-[10px] font-bold text-amber-900">
-                            {isS4Record ? `هیبرید ${splitFa}` : `باربل ${splitFa}`}
+                          <div
+                            className={`text-[10px] font-bold ${
+                              isDualV1Record ? 'text-emerald-800' : 'text-amber-900'
+                            }`}
+                          >
+                            {isDualV1Record
+                              ? `🎯 دو پوزیشنی ${splitFa}`
+                              : isS4Record
+                              ? `هیبرید ${splitFa}`
+                              : `باربل ${splitFa}`}
                           </div>
                           {rep.waterfall_reallocated && (
                             <div className="text-[9px] font-extrabold text-indigo-700">
@@ -1817,20 +1929,24 @@ export const DailyReportTab: React.FC<Props> = ({
                           )}
                         </td>
 
-                        {/* 6. Strikes & Contracts (1–3 Legs + Free-Roll / Runner Pills) */}
+                        {/* 6. Strikes & Contracts + Leg 2 Pullback Status (`RESTING @ 45¢ تا 11:30 ET` / `FILLED در پولبک` / `CANCELED 11:30`) */}
                         <td className="px-2.5 py-2.5 whitespace-nowrap">
                           {rep.legs.length > 0 ? (
                             <div className="space-y-0.5">
                               {rep.legs.map((lg, legIdx) => {
                                 const frCnt = lg.freeroll_contracts ?? 0;
                                 const rnCnt = lg.runner_contracts ?? 0;
+                                const dispCnt =
+                                  lg.requested_contracts && lg.order_status === 'RESTING'
+                                    ? lg.requested_contracts
+                                    : lg.contracts;
                                 return (
                                   <div
                                     key={`${rep.report_id}-${lg.ticker}-${lg.role}-${legIdx}`}
                                     dir="ltr"
                                     className="font-mono text-[11px] text-slate-900 ltr-num flex items-center gap-1 flex-wrap"
                                   >
-                                    <span className="font-extrabold">{lg.contracts}×</span>
+                                    <span className="font-extrabold">{dispCnt}×</span>
                                     <span
                                       className={`px-1 rounded text-[9px] font-extrabold ${
                                         lg.side === 'YES'
@@ -1842,6 +1958,7 @@ export const DailyReportTab: React.FC<Props> = ({
                                     </span>
                                     <span className="font-semibold">{lg.strike_display}</span>
                                     <span className="text-slate-500">@{lg.entry_price_cents}¢</span>
+                                    {renderLegPullbackBadge(lg)}
                                     {frCnt > 0 && (
                                       <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-1 text-[9px] font-extrabold">
                                         FR:{frCnt}× | Run:{rnCnt}×
@@ -1865,18 +1982,34 @@ export const DailyReportTab: React.FC<Props> = ({
                           )}
                         </td>
 
-                        {/* 7. Total Cost & Free-Roll / Auto-TP */}
+                        {/* 7. Filled Capital vs Reserved Limit Capital & Exit Rule */}
                         <td className="px-2 py-2.5 text-center whitespace-nowrap font-mono ltr-num">
                           {rep.legs.length > 0 ? (
                             <>
-                              <div className="font-extrabold text-slate-950">
+                              <div
+                                data-testid={`report-filled-cost-${rep.report_id}`}
+                                className="font-extrabold text-slate-950"
+                              >
+                                <span className="font-sans text-[9px] text-slate-500 font-bold">
+                                  پرشده:{' '}
+                                </span>
                                 ${rep.total_cost_usd.toFixed(2)}
                               </div>
-                              <div className="text-[10px] text-amber-800 font-bold">
-                                TP:{' '}
-                                {rep.legs
-                                  .map((l) => (l.auto_tp_cents ? `${l.auto_tp_cents}¢` : '—'))
-                                  .join(' / ')}
+                              {(isDualV1Record || reservedLimitUsd > 0) && (
+                                <div
+                                  data-testid={`report-reserved-cost-${rep.report_id}`}
+                                  className="text-[10px] text-amber-900 font-extrabold"
+                                >
+                                  <span className="font-sans">رزرو لیمیت: </span>$
+                                  {reservedLimitUsd.toFixed(2)}
+                                </div>
+                              )}
+                              <div className="text-[10px] text-emerald-800 font-bold font-sans">
+                                {isDualV1Record || rep.legs.every((l) => !l.auto_tp_cents)
+                                  ? 'بدون TP · تسویه ۱۷:۰۰'
+                                  : `TP: ${rep.legs
+                                      .map((l) => (l.auto_tp_cents ? `${l.auto_tp_cents}¢` : '—'))
+                                      .join(' / ')}`}
                               </div>
                             </>
                           ) : (
@@ -2079,19 +2212,29 @@ export const DailyReportTab: React.FC<Props> = ({
                                 </div>
                               )}
 
-                              {/* Section C: Strike Order Legs Breakdown Table (1–3 Strategy 4 Legs + Legacy 2-Leg Compatible) */}
+                              {/* Section C: Strike Order Legs Breakdown Table (DUAL_ATM_PULLBACK_V1 + Strategy 4 + Legacy 2-Leg Compatible) */}
                               {rep.legs && rep.legs.length > 0 && (
                                 <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
                                   <div className="px-3 py-2 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 font-extrabold text-slate-800">
                                     <span>
                                       جدول ریز پله‌های سفارش و استرایک‌های کالشی بیت‌کوین ({rep.legs.length} پله)
                                     </span>
-                                    {isS4Record && (
-                                      <span className="rounded bg-indigo-100 border border-indigo-300 text-indigo-950 px-2 py-0.5 text-[10px] font-extrabold">
-                                        استراتژی ۴ · چینش {splitFa}
-                                        {rep.waterfall_reallocated ? ' (بازتوزیع آبشاری)' : ''} + خروج Free-Roll
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="rounded bg-white border border-slate-300 px-2 py-0.5 font-mono text-[10px] ltr-num">
+                                        پرشده: ${rep.total_cost_usd.toFixed(2)} | رزرو لیمیت: $
+                                        {reservedLimitUsd.toFixed(2)}
                                       </span>
-                                    )}
+                                      {isDualV1Record ? (
+                                        <span className="rounded bg-emerald-100 border border-emerald-300 text-emerald-950 px-2 py-0.5 text-[10px] font-extrabold">
+                                          🎯 دو پوزیشنی دقیق ({splitFa}) · انقضا ۱۱:۳۰ ET · بدون TP
+                                        </span>
+                                      ) : isS4Record ? (
+                                        <span className="rounded bg-indigo-100 border border-indigo-300 text-indigo-950 px-2 py-0.5 text-[10px] font-extrabold">
+                                          استراتژی ۴ · چینش {splitFa}
+                                          {rep.waterfall_reallocated ? ' (بازتوزیع آبشاری)' : ''} + خروج Free-Roll
+                                        </span>
+                                      ) : null}
+                                    </div>
                                   </div>
                                   <div className="overflow-x-auto">
                                     <table className="w-full text-[11px] text-right" dir="rtl">
@@ -2099,12 +2242,12 @@ export const DailyReportTab: React.FC<Props> = ({
                                         <tr>
                                           <th className="px-2.5 py-1.5">نقش پله و تیکر رسمی کالشی</th>
                                           <th className="px-2 py-1.5 text-center">سمت</th>
-                                          <th className="px-2 py-1.5 text-center">تعداد (Free-Roll / Runner)</th>
-                                          <th className="px-2 py-1.5 text-center">خرید (¢)</th>
+                                          <th className="px-2 py-1.5 text-center">تعداد (پرشده / درخواستی)</th>
+                                          <th className="px-2 py-1.5 text-center">خرید / لیمیت (¢)</th>
                                           <th className="px-2 py-1.5 text-center">Fair Value ¢ (x/N)</th>
                                           <th className="px-2 py-1.5 text-center">Net Edge / EV/$</th>
-                                          <th className="px-2 py-1.5 text-center">کارمزد / کل ($)</th>
-                                          <th className="px-2 py-1.5 text-center">هدف Free-Roll / TP ¢</th>
+                                          <th className="px-2 py-1.5 text-center">سرمایه پرشده / رزرو ($)</th>
+                                          <th className="px-2 py-1.5 text-center">نحوه خروج</th>
                                           <th className="px-2 py-1.5 text-center">Bid فعلی / خروج</th>
                                           <th className="px-2.5 py-1.5 text-center">وضعیت و PnL پله</th>
                                         </tr>
@@ -2114,12 +2257,15 @@ export const DailyReportTab: React.FC<Props> = ({
                                           const legClosed =
                                             lg.leg_status === 'TP_HIT' ||
                                             lg.leg_status === 'SETTLED_WIN' ||
-                                            lg.leg_status === 'SETTLED_LOSS';
+                                            lg.leg_status === 'SETTLED_LOSS' ||
+                                            lg.leg_status === 'EXPIRED_CANCELED_1130' ||
+                                            lg.leg_status === 'CANCELED';
                                           const legPnl = legClosed
                                             ? lg.realized_pnl_usd
                                             : lg.unrealized_pnl_usd;
                                           const frCnt = lg.freeroll_contracts ?? 0;
                                           const rnCnt = lg.runner_contracts ?? 0;
+                                          const legResUsd = Number(lg.reserved_limit_cost_usd ?? 0);
                                           const evPct =
                                             lg.ev_per_dollar !== undefined && lg.ev_per_dollar !== null
                                               ? lg.ev_per_dollar * 100
@@ -2136,6 +2282,7 @@ export const DailyReportTab: React.FC<Props> = ({
                                                       {lg.entry_mode}
                                                     </span>
                                                   )}
+                                                  {renderLegPullbackBadge(lg)}
                                                 </div>
                                                 <div dir="ltr" className="font-mono text-[10px] text-sky-800 ltr-num">
                                                   {lg.ticker} ({lg.strike_display})
@@ -2154,7 +2301,16 @@ export const DailyReportTab: React.FC<Props> = ({
                                               </td>
                                               <td className="px-2 py-1.5 text-center font-mono ltr-num">
                                                 <div>
-                                                  {lg.raw_contracts !== lg.contracts ? (
+                                                  {lg.requested_contracts !== undefined &&
+                                                  lg.filled_contracts !== undefined &&
+                                                  lg.requested_contracts !== lg.filled_contracts ? (
+                                                    <span>
+                                                      <b>{lg.filled_contracts}×</b> /{' '}
+                                                      <span className="text-slate-500">
+                                                        {lg.requested_contracts}×
+                                                      </span>
+                                                    </span>
+                                                  ) : lg.raw_contracts !== lg.contracts ? (
                                                     <span>
                                                       <span className="text-slate-400">
                                                         {lg.raw_contracts}×
@@ -2165,13 +2321,11 @@ export const DailyReportTab: React.FC<Props> = ({
                                                     <b>{lg.contracts}×</b>
                                                   )}
                                                 </div>
-                                                {(frCnt > 0 || rnCnt > 0) && (
+                                                {frCnt > 0 && (
                                                   <div className="flex items-center justify-center gap-1 mt-0.5 text-[9px] font-extrabold">
-                                                    {frCnt > 0 && (
-                                                      <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-1">
-                                                        Free-Roll: {frCnt}×
-                                                      </span>
-                                                    )}
+                                                    <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-1">
+                                                      Free-Roll: {frCnt}×
+                                                    </span>
                                                     {rnCnt > 0 && (
                                                       <span className="rounded bg-emerald-100 border border-emerald-300 text-emerald-950 px-1">
                                                         Runner: {rnCnt}×
@@ -2202,20 +2356,29 @@ export const DailyReportTab: React.FC<Props> = ({
                                                 )}
                                               </td>
                                               <td className="px-2 py-1.5 text-center font-mono ltr-num">
-                                                ${lg.fee_dollars.toFixed(2)} /{' '}
-                                                <b>${lg.total_cost_usd.toFixed(2)}</b>
+                                                <div>
+                                                  ${lg.fee_dollars.toFixed(2)} /{' '}
+                                                  <b>${lg.total_cost_usd.toFixed(2)}</b>
+                                                </div>
+                                                {legResUsd > 0 && (
+                                                  <div className="text-[9px] font-extrabold text-amber-900">
+                                                    رزرو: ${legResUsd.toFixed(2)}
+                                                  </div>
+                                                )}
                                               </td>
-                                              <td className="px-2 py-1.5 text-center font-mono font-bold text-amber-800 ltr-num">
+                                              <td className="px-2 py-1.5 text-center font-mono font-bold text-emerald-800 ltr-num">
                                                 {lg.auto_tp_cents ? (
                                                   frCnt > 0 ? (
-                                                    <span>
+                                                    <span className="text-amber-800">
                                                       {frCnt}× @ {lg.auto_tp_cents}¢
                                                     </span>
                                                   ) : (
-                                                    `${lg.auto_tp_cents}¢`
+                                                    <span className="text-amber-800">
+                                                      {lg.auto_tp_cents}¢
+                                                    </span>
                                                   )
                                                 ) : (
-                                                  'تسویه $1.00'
+                                                  'بدون TP · تسویه $1.00'
                                                 )}
                                               </td>
                                               <td className="px-2 py-1.5 text-center font-mono ltr-num">
@@ -2230,11 +2393,17 @@ export const DailyReportTab: React.FC<Props> = ({
                                                   className={`font-bold ${
                                                     lg.leg_status === 'FREEROLL_OPEN'
                                                       ? 'text-emerald-800'
+                                                      : lg.leg_status === 'RESTING'
+                                                      ? 'text-amber-800'
+                                                      : lg.leg_status === 'EXPIRED_CANCELED_1130'
+                                                      ? 'text-slate-500'
                                                       : ''
                                                   }`}
                                                 >
                                                   {lg.leg_status === 'FREEROLL_OPEN'
                                                     ? 'FREE-ROLL ✓ (Runner باز)'
+                                                    : lg.leg_status === 'EXPIRED_CANCELED_1130'
+                                                    ? 'CANCELED 11:30'
                                                     : lg.leg_status}
                                                 </span>
                                                 {' · '}

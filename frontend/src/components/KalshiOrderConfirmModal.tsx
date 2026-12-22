@@ -51,15 +51,19 @@ export interface BarbellLegDraft {
   side: 'YES' | 'NO';
   count: number;
   priceCents: number;
+  currentAskCents?: number | null;
   bidCents?: number | null;
   fairCents: number;
   enableAutoTp: boolean;
   autoTpCents: number;
+  isRestingMakerLimit?: boolean;
+  cancelAfterEt?: string | null;
   freerollContracts?: number;
   runnerContracts?: number;
   evPerDollarPct?: number;
   exitStrategy?: string;
   strikeType?: string | null;
+  nominalStrike?: number | null;
   floorStrike?: number | null;
   capStrike?: number | null;
   totalTwins?: number | null;
@@ -75,6 +79,7 @@ export interface BarbellOrderDraft {
   splitLabel?: string;
   consensusBadgeText?: string;
   effectiveMultiplier?: number;
+  useDualPullbackV1?: boolean;
   useStrategy4?: boolean;
   autoTpEnabled?: boolean;
   makerFirstEnabled?: boolean;
@@ -193,6 +198,7 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
         onExecuted(res.message);
         onClose();
       } else {
+        const isDualV1 = Boolean(draft.useDualPullbackV1);
         const res = await api.placeKalshiBarbell({
           mode,
           confirm_live: isLive,
@@ -200,8 +206,9 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
           predicted_dir: draft.predictedDir,
           timeframe: draft.timeframe,
           chain_id: draft.chainId,
-          use_strategy4: draft.useStrategy4 ?? false,
-          auto_tp_enabled: draft.autoTpEnabled ?? true,
+          use_dual_pullback_v1: isDualV1,
+          use_strategy4: isDualV1 ? false : (draft.useStrategy4 ?? false),
+          auto_tp_enabled: isDualV1 ? false : (draft.autoTpEnabled ?? false),
           maker_first_enabled: draft.makerFirstEnabled ?? true,
           legs: draft.legs.map((lg) => ({
             role: lg.role,
@@ -211,10 +218,12 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
             side: lg.side,
             count: lg.count,
             price_cents: lg.priceCents,
+            current_ask_cents: lg.currentAskCents ?? null,
             bid_cents: lg.bidCents ?? null,
             time_in_force: 'good_till_canceled',
-            auto_tp_cents: lg.enableAutoTp ? lg.autoTpCents : null,
+            auto_tp_cents: isDualV1 ? null : (lg.enableAutoTp ? lg.autoTpCents : null),
             strike_type: lg.strikeType,
+            nominal_strike: lg.nominalStrike ?? null,
             floor_strike: lg.floorStrike,
             cap_strike: lg.capStrike,
             fair_cents: lg.fairCents,
@@ -274,7 +283,7 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                 <div className="font-extrabold">هشدار حالت LIVE:</div>
                 <div className="text-[11px] mt-0.5">
                   با تایید این پنجره، سفارش مستقیماً به اندپوینت رسمی{' '}
-                  <span className="font-mono ltr-num">POST /trade-api/v2/portfolio/events/orders</span> در حساب
+                  <span className="font-mono ltr-num">POST /trade-api/v2/portfolio/orders</span> در حساب
                   کالشی شما ارسال می‌شود.
                 </div>
               </div>
@@ -534,14 +543,16 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
             </>
             )
           ) : (
-            /* Dynamic Consensus-Scaled Barbell / Strategy 4 Hybrid + Free-Roll Summary */
+            /* DUAL_ATM_PULLBACK_V1 / Dynamic Consensus-Scaled Barbell / Strategy 4 Summary */
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-extrabold text-slate-800">
-                  {draft.useStrategy4
+                  {draft.useDualPullbackV1
+                    ? `🎯 دو پوزیشنی دقیق (ATM ~50¢ + لیمیت پولبک ${draft.splitLabel ? `· ${draft.splitLabel}` : ''}) · بدون TP`
+                    : draft.useStrategy4
                     ? `خلاصه سبد استراتژی ۴ · هیبرید تطبیقی ${draft.splitLabel ? `(${draft.splitLabel})` : ''} + خروج Free-Roll`
                     : `خلاصه سبد باربل ${draft.splitLabel ? `(${draft.splitLabel})` : ''}`}{' '}
-                  · {draft.legs.length} پله فعال هم‌جهت با سیگنال{' '}
+                  · {draft.legs.length} پله هم‌جهت با سیگنال{' '}
                   <span className="font-mono">{draft.predictedDir}</span>:
                 </div>
                 {draft.consensusBadgeText && (
@@ -551,7 +562,19 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                 )}
               </div>
 
-              {draft.useStrategy4 && (
+              {draft.useDualPullbackV1 && (
+                <div className="rounded-xl border border-emerald-300 bg-emerald-50/80 px-3 py-2 text-[11px] font-bold text-emerald-950 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    🎯 پله ۱ اجرای فوری ATM <span className="font-mono ltr-num">[42¢..60¢]</span> + پله ۲ لیمیت پولبک استراحت‌کننده Maker با انقضای خودکار{' '}
+                    <span className="font-mono ltr-num">11:30 ET</span>
+                  </span>
+                  <span className="rounded bg-emerald-700 text-white px-2 py-0.5 text-[10px] font-extrabold">
+                    ✓ بدون حد سود (Hold to 17:00 ET)
+                  </span>
+                </div>
+              )}
+
+              {draft.useStrategy4 && !draft.useDualPullbackV1 && (
                 <div className="rounded-xl border border-indigo-200 bg-indigo-50/75 px-3 py-2 text-[11px] font-bold text-indigo-950 flex flex-wrap items-center justify-between gap-2">
                   <span>
                     🛡️ قفل سخت <span className="font-mono ltr-num">[14¢..62¢]</span> · فقط استرایک جهت‌دار{' '}
@@ -568,10 +591,14 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
               )}
 
               {draft.legs.map((lg) => {
+                const isRestingLeg2 = Boolean(
+                  draft.useDualPullbackV1 && (lg.isRestingMakerLimit || lg.role === 'pullback_limit')
+                );
                 const met = computeKalshiFeeAdjustedMetrics({
                   fairCents: lg.fairCents,
                   priceCents: lg.priceCents,
                   contracts: lg.count,
+                  isMaker: isRestingLeg2,
                 });
                 const v2 = previewKalshiV2OrderConversion({
                   action: 'buy',
@@ -581,16 +608,26 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                 });
                 const hasFreeRollSplit =
                   draft.useStrategy4 &&
+                  !draft.useDualPullbackV1 &&
                   lg.role === 'anchor_atm' &&
                   (lg.freerollContracts ?? 0) > 0;
                 return (
                   <div
                     key={lg.ticker}
-                    className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5"
+                    className={`rounded-xl border p-3 space-y-1.5 ${
+                      isRestingLeg2
+                        ? 'border-amber-300 bg-amber-50/50'
+                        : 'border-slate-200 bg-slate-50'
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <span className="font-extrabold text-slate-900">{lg.roleLabel}</span>
                       <div className="flex items-center gap-1.5">
+                        {isRestingLeg2 && (
+                          <span className="rounded bg-amber-200 border border-amber-400 text-amber-950 px-2 py-0.5 font-mono text-[10px] font-extrabold ltr-num">
+                            RESTING @ {lg.priceCents}¢ تا {lg.cancelAfterEt || '11:30'} ET
+                          </span>
+                        )}
                         {lg.evPerDollarPct !== undefined && (
                           <span className="rounded bg-emerald-100 border border-emerald-300 text-emerald-900 px-1.5 py-0.5 font-mono text-[10px] font-extrabold ltr-num">
                             EV/$: +{lg.evPerDollarPct.toFixed(1)}%
@@ -601,14 +638,28 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono ltr-num">
                       <span>
-                        BUY {lg.count}× {lg.side} @ {lg.priceCents}¢ (Fair: {lg.fairCents.toFixed(1)}¢)
+                        {isRestingLeg2 ? 'LIMIT BUY (Maker)' : 'BUY'} {lg.count}× {lg.side} @ {lg.priceCents}¢ (Fair: {lg.fairCents.toFixed(1)}¢)
                       </span>
                       <span>
-                        Fee: ${met.activeFeeDollars.toFixed(2)} | Cost: $
-                        {met.totalCostDollars.toFixed(2)} | Payout: ${met.maxPayoutDollars.toFixed(2)}
+                        {isRestingLeg2 ? 'Maker Fee' : 'Fee'}: ${met.activeFeeDollars.toFixed(2)} |{' '}
+                        {isRestingLeg2 ? 'Reserved' : 'Cost'}: ${met.totalCostDollars.toFixed(2)} | Payout: $
+                        {met.maxPayoutDollars.toFixed(2)}
                       </span>
                     </div>
-                    {draft.useStrategy4 && (
+                    {draft.useDualPullbackV1 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] font-bold">
+                        {isRestingLeg2 ? (
+                          <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-2 py-0.5">
+                            ⏳ سفارش استراحت‌کننده در اردربوک کالشی (۷۵٪ تخفیف کارمزد Maker · لغو خودکار ۱۱:۳۰ ET در صورت پرنشدن با هزینه $0.00)
+                          </span>
+                        ) : (
+                          <span className="rounded bg-emerald-100 border border-emerald-300 text-emerald-950 px-2 py-0.5">
+                            ✓ اجرای فوری ATM · نگهداری ۱۰۰٪ تا تسویه ساعت ۱۷:۰۰ ($1.00 · بدون TP)
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {draft.useStrategy4 && !draft.useDualPullbackV1 && (
                       <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] font-bold">
                         {hasFreeRollSplit ? (
                           <>
@@ -643,7 +694,7 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                       <span>
                         V2: side=&quot;{v2.side}&quot;, price=&quot;{v2.price}&quot;, count=&quot;{v2.count}&quot;
                       </span>
-                      {lg.enableAutoTp && (
+                      {!draft.useDualPullbackV1 && lg.enableAutoTp && (
                         <span className="text-amber-800 font-bold">
                           {hasFreeRollSplit
                             ? `Free-Roll ${lg.freerollContracts}× @ ${lg.autoTpCents}¢`
@@ -655,14 +706,25 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                 );
               })}
               {(() => {
-                const totalOutlay = draft.legs.reduce((acc, lg) => {
+                let immediateFilledOutlay = 0;
+                let reservedLimitOutlay = 0;
+                for (const lg of draft.legs) {
+                  const isRest2 = Boolean(
+                    draft.useDualPullbackV1 && (lg.isRestingMakerLimit || lg.role === 'pullback_limit')
+                  );
                   const m = computeKalshiFeeAdjustedMetrics({
                     fairCents: lg.fairCents,
                     priceCents: lg.priceCents,
                     contracts: lg.count,
+                    isMaker: isRest2,
                   });
-                  return acc + m.totalCostDollars;
-                }, 0);
+                  if (isRest2) {
+                    reservedLimitOutlay += m.totalCostDollars;
+                  } else {
+                    immediateFilledOutlay += m.totalCostDollars;
+                  }
+                }
+                const totalOutlay = immediateFilledOutlay + reservedLimitOutlay;
                 const overCap = totalOutlay > maxOrderUsd + 1e-6;
                 return (
                   <div
@@ -672,13 +734,25 @@ export const KalshiOrderConfirmModal: React.FC<Props> = ({
                         : 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
                     }`}
                   >
-                    <span>
-                      {draft.useStrategy4
-                        ? 'جمع کل هزینه سبد استراتژی ۴ (شامل کارمزد کالشی):'
-                        : 'جمع کل هزینه سبد باربل (شامل کارمزد کالشی):'}
-                    </span>
+                    {draft.useDualPullbackV1 ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span>
+                          سرمایه پرشده فوری: <b className="font-mono ltr-num">${immediateFilledOutlay.toFixed(2)}</b>
+                        </span>
+                        <span className="text-slate-400">|</span>
+                        <span className="text-amber-900">
+                          سرمایه رزرو لیمیت: <b className="font-mono ltr-num">${reservedLimitOutlay.toFixed(2)}</b>
+                        </span>
+                      </div>
+                    ) : (
+                      <span>
+                        {draft.useStrategy4
+                          ? 'جمع کل هزینه سبد استراتژی ۴ (شامل کارمزد کالشی):'
+                          : 'جمع کل هزینه سبد باربل (شامل کارمزد کالشی):'}
+                      </span>
+                    )}
                     <span className="font-mono font-extrabold ltr-num">
-                      ${totalOutlay.toFixed(2)} / سقف مجاز ${maxOrderUsd.toFixed(2)}
+                      جمع متعهدشده: ${totalOutlay.toFixed(2)} / سقف مجاز ${maxOrderUsd.toFixed(2)}
                     </span>
                   </div>
                 );
