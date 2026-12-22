@@ -4603,8 +4603,11 @@ class KalshiTradingManager:
              `1 <= side_bid <= side_ask <= 99` and `side_ask - side_bid <= 12¢`.
           2. Leg 1 (`atm_50`): `side_ask_cents` in `[42, 60]` closest to `50¢` (fallback `[38, 64]` ONLY if `[42, 60]` empty;
              strictly forbids `< 38¢` lottery strikes and `> 64¢` expensive strikes). Executed immediately, `hold_to_settlement=True`.
-          3. Leg 2 (`pullback_limit`): Symmetric safer geometric bracket (`strike_2 < strike_1` for `UP`, `strike_2 > strike_1` for `DOWN`)
-             with `side_ask_2 > side_ask_1` in ideal `[56, 78]` closest to `63¢` (fallback: nearest adjacent safer bracket to `strike_1`),
+          3. Leg 2 (`pullback_limit`): Always locked to the **1st adjacent safer `T`-strike bracket**
+             (`UP` / `BUY YES`: largest `strike_2 < strike_1`, i.e., 1 bracket immediately below `strike_1`;
+              `DOWN` / `BUY NO`: smallest `strike_2 > strike_1`, i.e., 1 bracket immediately above `strike_1`)
+             satisfying `1 <= side_bid_2 <= side_ask_2 <= 99`, `spread <= 12¢`, and `side_ask_2 > side_ask_1`
+             (stepping to the next adjacent safer bracket ONLY if the 1st adjacent bracket lacks liquidity or has spread `> 12¢`),
              priced via Non-Crossing Resting Limit Guard `clamp(min(target, side_bid_2 - 2, side_ask_2 - 3), 35, 48)` (`target = 45¢` for `3/3`, `43¢` for `2/3`),
              resting Maker Limit Buy with `cancel_after_et = "11:30"` and `hold_to_settlement = True`.
           4. Mathematical 3-regime sizing (`60/40` for `3/3` & `q>=0.80`; `round(1-c2,4)/round(1-w1,4)` for `3/3` & `q<0.80`;
@@ -4652,6 +4655,7 @@ class KalshiTradingManager:
         rejected_brackets = 0
         rejected_quotes = 0
         rejected_spread = 0
+        all_t_strike_values: set[float] = set()
         screened_pool: List[Dict[str, Any]] = []
 
         for m in markets or []:
@@ -4659,32 +4663,6 @@ class KalshiTradingManager:
                 continue
             if not is_directional_threshold_market(m):
                 rejected_brackets += 1
-                continue
-
-            raw_ask = m.get("yes_ask_cents") if side == "YES" else m.get("no_ask_cents")
-            raw_bid = m.get("yes_bid_cents") if side == "YES" else m.get("no_bid_cents")
-            if raw_ask is None or raw_bid is None:
-                rejected_quotes += 1
-                continue
-            try:
-                ask_f = float(raw_ask)
-                bid_f = float(raw_bid)
-            except (TypeError, ValueError):
-                rejected_quotes += 1
-                continue
-            if math.isnan(ask_f) or math.isinf(ask_f) or math.isnan(bid_f) or math.isinf(bid_f):
-                rejected_quotes += 1
-                continue
-
-            ask_int = int(round(ask_f))
-            bid_int = int(round(bid_f))
-            if not (1 <= bid_int <= ask_int <= 99):
-                rejected_quotes += 1
-                continue
-
-            spread_f = round(max(0.0, ask_f - bid_f), 2)
-            if (ask_int - bid_int) > eff_max_spread + 1e-9 or spread_f > eff_max_spread + 1e-9:
-                rejected_spread += 1
                 continue
 
             raw_strike = m.get("nominal_strike")
@@ -4713,6 +4691,34 @@ class KalshiTradingManager:
                 rejected_quotes += 1
                 continue
 
+            all_t_strike_values.add(strike_val)
+
+            raw_ask = m.get("yes_ask_cents") if side == "YES" else m.get("no_ask_cents")
+            raw_bid = m.get("yes_bid_cents") if side == "YES" else m.get("no_bid_cents")
+            if raw_ask is None or raw_bid is None:
+                rejected_quotes += 1
+                continue
+            try:
+                ask_f = float(raw_ask)
+                bid_f = float(raw_bid)
+            except (TypeError, ValueError):
+                rejected_quotes += 1
+                continue
+            if math.isnan(ask_f) or math.isinf(ask_f) or math.isnan(bid_f) or math.isinf(bid_f):
+                rejected_quotes += 1
+                continue
+
+            ask_int = int(round(ask_f))
+            bid_int = int(round(bid_f))
+            if not (1 <= bid_int <= ask_int <= 99):
+                rejected_quotes += 1
+                continue
+
+            spread_f = round(max(0.0, ask_f - bid_f), 2)
+            if (ask_int - bid_int) > eff_max_spread + 1e-9 or spread_f > eff_max_spread + 1e-9:
+                rejected_spread += 1
+                continue
+
             q_Key = "fair_yes_prob" if side == "YES" else "fair_no_prob"
             c_Key = "fair_yes_cents" if side == "YES" else "fair_no_cents"
             q_model = float(m[q_Key]) if m.get(q_Key) is not None else 0.50
@@ -4729,6 +4735,9 @@ class KalshiTradingManager:
                     "fair_cents": fair_c,
                 }
             )
+
+        # Deterministically sort valid directional `T`-strikes by strike price (`strike_val`)
+        screened_pool.sort(key=lambda c: (float(c["strike_val"]), float(c["spread_cents"])))
 
         primary_leg1 = [
             c
@@ -4836,68 +4845,63 @@ class KalshiTradingManager:
         strike_1 = float(pick1["strike_val"])
         ask_1 = int(pick1["ask_cents"])
 
-        # Symmetric Geometric Pullback Bracket Selection (`strike_2 < strike_1` for UP, `strike_2 > strike_1` for DOWN)
-        safer_pool: List[Dict[str, Any]] = []
-        for cand in screened_pool:
-            if str(cand["market"]["ticker"]) == tkr_1:
-                continue
-            s_val = float(cand["strike_val"])
-            is_geom_safer = (s_val < strike_1 - 1e-6) if clean_dir == "UP" else (s_val > strike_1 + 1e-6)
-            if not is_geom_safer:
-                continue
-            if int(cand["ask_cents"]) <= ask_1:
-                continue
-            # Ensure `bid_2 >= 36` so `limit_2_cents` (`>= 35`) sits strictly below `bid_2` (`Non-Crossing Resting Maker`)
-            if int(cand["bid_cents"]) < DUAL_V1_LIMIT_MIN_CENTS + 1:
-                continue
-            safer_pool.append(cand)
-
-        ideal_safer = [
-            c
-            for c in safer_pool
-            if DUAL_V1_PULLBACK_IDEAL_MIN_ASK_CENTS <= c["ask_cents"] <= DUAL_V1_PULLBACK_IDEAL_MAX_ASK_CENTS
-        ]
-        pick2: Optional[Dict[str, Any]] = None
-        if ideal_safer:
-            pick2 = min(
-                ideal_safer,
-                key=lambda c: (
-                    abs(int(c["ask_cents"]) - DUAL_V1_PULLBACK_TARGET_ASK_CENTS),
-                    abs(float(c["strike_val"]) - strike_1),
-                    float(c["spread_cents"]),
-                ),
-            )
-            leg2_band = "IDEAL_56_78"
-        elif safer_pool:
-            # Fallback when all safer brackets are above 78¢ (or 55¢): nearest adjacent safer bracket to `strike_1`
-            pick2 = min(
-                safer_pool,
-                key=lambda c: (
-                    abs(float(c["strike_val"]) - strike_1),
-                    abs(int(c["ask_cents"]) - DUAL_V1_PULLBACK_TARGET_ASK_CENTS),
-                    float(c["spread_cents"]),
-                ),
-            )
-            leg2_band = "ADJACENT_FALLBACK"
-        else:
-            leg2_band = "NONE_SINGLE_LEG"
-
         target_lim_2 = (
             DUAL_V1_LIMIT_TARGET_CAUTIOUS_CENTS
             if is_cautious_2of3
             else DUAL_V1_LIMIT_TARGET_STRONG_CENTS
         )
+
+        # Always lock Leg 2 on the **1st adjacent safer `T`-strike bracket** sorted by strike price:
+        #   - `UP` (`BUY YES`): largest `strike_2 < strike_1` (1st strike immediately below `strike_1`, e.g. $44,750 below $45,000)
+        #   - `DOWN` (`BUY NO`): smallest `strike_2 > strike_1` (1st strike immediately above `strike_1`)
+        # Steps to the next adjacent safer bracket ONLY if the 1st adjacent bracket lacked liquidity/spread <= 12¢
+        # (already excluded from `screened_pool`), failed `side_ask_2 > side_ask_1`, or failed the non-crossing Bid guard.
+        if clean_dir == "UP":
+            ordered_safer = sorted(
+                [
+                    c
+                    for c in screened_pool
+                    if str(c["market"]["ticker"]) != tkr_1 and float(c["strike_val"]) < strike_1 - 1e-6
+                ],
+                key=lambda c: (-float(c["strike_val"]), float(c["spread_cents"])),
+            )
+            board_safer_strikes = sorted(
+                [sv for sv in all_t_strike_values if sv < strike_1 - 1e-6],
+                reverse=True,
+            )
+        else:
+            ordered_safer = sorted(
+                [
+                    c
+                    for c in screened_pool
+                    if str(c["market"]["ticker"]) != tkr_1 and float(c["strike_val"]) > strike_1 + 1e-6
+                ],
+                key=lambda c: (float(c["strike_val"]), float(c["spread_cents"])),
+            )
+            board_safer_strikes = sorted(
+                [sv for sv in all_t_strike_values if sv > strike_1 + 1e-6]
+            )
+
+        pick2: Optional[Dict[str, Any]] = None
         limit_2_cents: Optional[int] = None
-        if pick2 is not None:
+        leg2_band = "NONE_SINGLE_LEG"
+        for cand in ordered_safer:
+            if int(cand["ask_cents"]) <= ask_1:
+                continue
             cand_lim = compute_dual_pullback_limit_price_cents(
                 target_limit_cents=target_lim_2,
-                side_bid_2_cents=int(pick2["bid_cents"]),
-                side_ask_2_cents=int(pick2["ask_cents"]),
+                side_bid_2_cents=int(cand["bid_cents"]),
+                side_ask_2_cents=int(cand["ask_cents"]),
             )
-            if cand_lim < int(pick2["bid_cents"]) and cand_lim < int(pick2["ask_cents"]):
+            if cand_lim < int(cand["bid_cents"]) and cand_lim < int(cand["ask_cents"]):
+                pick2 = cand
                 limit_2_cents = cand_lim
+                is_first_board_adj = bool(
+                    board_safer_strikes and abs(float(cand["strike_val"]) - board_safer_strikes[0]) <= 1e-6
+                )
+                leg2_band = "ADJACENT_1ST" if is_first_board_adj else "ADJACENT_NEXT_LIQUID"
+                break
             else:
-                pick2 = None
                 leg2_band = "NONE_CROSSING_GUARD"
 
         eff_q = float(signal_win_prob_q) if signal_win_prob_q is not None else float(pick1["fair_prob"])

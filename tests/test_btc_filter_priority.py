@@ -8707,7 +8707,7 @@ def test_dual_v1_strike_selection_up_and_down_symmetry_clamp_no_lottery_or_expen
     )
     assert sel_fb["available"] is True
     assert sel_fb["leg1_band"] == "FALLBACK_38_64"
-    assert sel_fb["leg2_band"] == "ADJACENT_FALLBACK"
+    assert sel_fb["leg2_band"] == "ADJACENT_1ST"
     assert sel_fb["legs"][0]["price_cents"] == 62
     assert sel_fb["legs"][1]["ticker"] == "KXBTCD-26DEC2317-T97500"
 
@@ -9326,4 +9326,170 @@ def test_dual_v1_startup_migration_2026_12_22_tranche1_open_hard_lock_and_rtl_bu
         assert dual_tid in bundle_text, f"Missing DUAL_ATM_PULLBACK_V1 test ID in compiled bundle: {dual_tid}"
     for forbidden_gold in ("KXGOLDD", "KXGOLDW", "GOLD-FILTER-PRIORITY", "XAUUSD"):
         assert forbidden_gold not in bundle_text
+
+
+def test_dual_v1_leg2_locked_to_1st_adjacent_safer_bracket_44750_over_44500_and_illiquid_skip() -> None:
+    """
+    Verify `select_dual_atm_pullback_v1` always locks Leg 2 (`pullback_limit`) on the **1st adjacent safer `T`-strike bracket**
+    sorted by strike price (rather than jumping 2 brackets back toward `63¢`):
+      1) `UP` (`BUY YES`): when `$45,000` is at `49¢`, `$44,750` is at `57¢`, and `$44,500` is at `64¢`
+         (even when passed in unsorted order), Leg 1 selects `$45,000` and Leg 2 strictly selects the 1st adjacent
+         lower bracket **`$44,750`** (NOT `$44,500`), preserving Non-Crossing Resting Limit Guard (`45¢ < bid`),
+         3-regime math sizing, `cancel_after_et == "11:30"`, and `hold_to_settlement == True` (Zero TP).
+      2) `DOWN` (`BUY NO`): symmetric rule — when `$45,000` NO is at `49¢`, `$45,250` NO is at `57¢`, and `$45,500` NO is at `64¢`,
+         Leg 2 strictly selects the 1st adjacent higher bracket **`$45,250`** (NOT `$45,500`).
+      3) Fallback to 2nd adjacent bracket ONLY when the 1st adjacent bracket (`$44,750`) itself lacks liquidity (`bid=0`/`None`)
+         or has wide spread `> 12¢` (`42/57¢` = `15¢` spread) -> steps cleanly to `$44,500` (`ADJACENT_NEXT_LIQUID`).
+    """
+    from backend.kalshi_client import KalshiTradingManager
+
+    # 1) Exact user scenario (`UP` / `BUY YES`, deliberately shuffled input order):
+    # `$44,500` @ `64¢` (only 1¢ from 63¢) vs `$44,750` @ `57¢` (1st adjacent below `$45,000` @ `49¢`) -> MUST pick `$44,750`!
+    markets_up_45k = [
+        {
+            "ticker": "KXBTCD-26DEC2317-T44500",
+            "strike_type": "greater",
+            "floor_strike": 44500.0,
+            "yes_bid_cents": 61,
+            "yes_ask_cents": 64,
+            "no_bid_cents": 36,
+            "no_ask_cents": 39,
+            "fair_yes_prob": 0.88,
+        },
+        {
+            "ticker": "KXBTCD-26DEC2317-T45000",
+            "strike_type": "greater",
+            "floor_strike": 45000.0,
+            "yes_bid_cents": 47,
+            "yes_ask_cents": 49,
+            "no_bid_cents": 51,
+            "no_ask_cents": 53,
+            "fair_yes_prob": 0.82,
+        },
+        {
+            "ticker": "KXBTCD-26DEC2317-T44750",
+            "strike_type": "greater",
+            "floor_strike": 44750.0,
+            "yes_bid_cents": 54,
+            "yes_ask_cents": 57,
+            "no_bid_cents": 43,
+            "no_ask_cents": 46,
+            "fair_yes_prob": 0.85,
+        },
+        {
+            "ticker": "KXBTCD-26DEC2317-T45250",
+            "strike_type": "greater",
+            "floor_strike": 45250.0,
+            "yes_bid_cents": 36,
+            "yes_ask_cents": 39,
+            "no_bid_cents": 61,
+            "no_ask_cents": 64,
+            "fair_yes_prob": 0.76,
+        },
+    ]
+    res_up = KalshiTradingManager.select_dual_atm_pullback_v1(
+        markets=markets_up_45k,
+        predicted_dir="UP",
+        bankroll_usd=500.0,
+        max_order_usd=50.0,
+        remaining_daily_exposure_usd=200.0,
+        max_budget_usd=50.0,
+        consensus_sizing={"tier": "FULL", "agree_count": 3, "total_members": 3, "multiplier": 1.0},
+        smart_sizing_enabled=True,
+        signal_win_prob_q=0.82,
+    )
+    assert res_up["available"] is True
+    assert res_up["legs_count"] == 2
+    assert res_up["strike_1_val"] == 45000.0
+    assert res_up["strike_2_val"] == 44750.0  # Strictly 1st adjacent bracket `$44,750` (NOT `$44,500`)!
+    assert res_up["leg2_band"] == "ADJACENT_1ST"
+    leg1_u, leg2_u = res_up["legs"]
+    assert leg1_u["ticker"] == "KXBTCD-26DEC2317-T45000" and leg1_u["price_cents"] == 49
+    assert leg2_u["ticker"] == "KXBTCD-26DEC2317-T44750"
+    assert leg2_u["current_ask_cents"] == 57
+    assert leg2_u["price_cents"] == 45  # Non-Crossing Limit Guard: `min(45, 54-2, 57-3) = 45¢ < bid 54¢`
+    assert leg2_u["cancel_after_et"] == "11:30"
+    assert leg1_u["hold_to_settlement"] is True and leg2_u["hold_to_settlement"] is True
+    assert leg1_u["auto_tp_cents"] is None and leg2_u["auto_tp_cents"] is None
+    assert res_up["committed_total_cost_usd"] <= 50.00
+
+    # 2) Symmetric `DOWN` (`BUY NO`) check: `$45,000` NO @ `49¢`, `$45,250` NO @ `57¢`, `$45,500` NO @ `64¢` -> MUST pick `$45,250`!
+    markets_dn_45k = [
+        {
+            "ticker": "KXBTCD-26DEC2317-T45500",
+            "strike_type": "greater",
+            "floor_strike": 45500.0,
+            "yes_bid_cents": 36,
+            "yes_ask_cents": 39,
+            "no_bid_cents": 61,
+            "no_ask_cents": 64,
+            "fair_no_prob": 0.88,
+        },
+        {
+            "ticker": "KXBTCD-26DEC2317-T45000",
+            "strike_type": "greater",
+            "floor_strike": 45000.0,
+            "yes_bid_cents": 51,
+            "yes_ask_cents": 53,
+            "no_bid_cents": 47,
+            "no_ask_cents": 49,
+            "fair_no_prob": 0.82,
+        },
+        {
+            "ticker": "KXBTCD-26DEC2317-T45250",
+            "strike_type": "greater",
+            "floor_strike": 45250.0,
+            "yes_bid_cents": 43,
+            "yes_ask_cents": 46,
+            "no_bid_cents": 54,
+            "no_ask_cents": 57,
+            "fair_no_prob": 0.85,
+        },
+    ]
+    res_dn = KalshiTradingManager.select_dual_atm_pullback_v1(
+        markets=markets_dn_45k,
+        predicted_dir="DOWN",
+        bankroll_usd=500.0,
+        max_order_usd=50.0,
+        remaining_daily_exposure_usd=200.0,
+        max_budget_usd=50.0,
+        consensus_sizing={"tier": "FULL", "agree_count": 3, "total_members": 3, "multiplier": 1.0},
+        smart_sizing_enabled=True,
+        signal_win_prob_q=0.82,
+    )
+    assert res_dn["available"] is True
+    assert res_dn["strike_1_val"] == 45000.0
+    assert res_dn["strike_2_val"] == 45250.0  # Strictly 1st adjacent higher bracket `$45,250` (NOT `$45,500`)!
+    assert res_dn["leg2_band"] == "ADJACENT_1ST"
+    assert res_dn["legs"][1]["ticker"] == "KXBTCD-26DEC2317-T45250"
+    assert res_dn["legs"][1]["side"] == "NO"
+    assert res_dn["legs"][1]["price_cents"] == 45
+
+    # 3) Step to next adjacent bracket (`$44,500`) ONLY when 1st adjacent (`$44,750`) has spread > 12¢ (`42/57¢` = `15¢`) or `bid=0`
+    markets_wide_1st = [
+        dict(markets_up_45k[0]),  # $44,500 @ 61/64¢ (spread 3¢ <= 12¢)
+        dict(markets_up_45k[1]),  # $45,000 @ 47/49¢ (Leg 1)
+        {
+            **markets_up_45k[2],  # $44,750 with wide 15¢ spread (> 12¢) -> skipped!
+            "yes_bid_cents": 42,
+            "yes_ask_cents": 57,
+        },
+    ]
+    res_step = KalshiTradingManager.select_dual_atm_pullback_v1(
+        markets=markets_wide_1st,
+        predicted_dir="UP",
+        bankroll_usd=500.0,
+        max_order_usd=50.0,
+        remaining_daily_exposure_usd=200.0,
+        max_budget_usd=50.0,
+        consensus_sizing={"tier": "FULL", "agree_count": 3, "total_members": 3, "multiplier": 1.0},
+        smart_sizing_enabled=True,
+        signal_win_prob_q=0.82,
+    )
+    assert res_step["available"] is True
+    assert res_step["strike_1_val"] == 45000.0
+    assert res_step["strike_2_val"] == 44500.0
+    assert res_step["leg2_band"] == "ADJACENT_NEXT_LIQUID"
+    assert res_step["legs"][1]["ticker"] == "KXBTCD-26DEC2317-T44500"
+
 
