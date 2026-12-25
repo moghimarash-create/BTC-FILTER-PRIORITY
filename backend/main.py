@@ -727,23 +727,66 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         invalidate_profile_fn=_invalidate_profile_caches,
     )
 
-    def _autopilot_sync_sheets(profile_id: str) -> Dict[str, Any]:
-        if os.environ.get("PYTEST_CURRENT_TEST"):
-            return {"synced": False, "skipped_pytest": True}
-        prof = storage.get_profile(profile_id)
-        if not str(prof.get("spreadsheet_url") or "").strip():
-            return {"synced": False, "skipped_no_sheet_url": True}
+    def _sync_gsheet_with_1700_settlement(prof: Dict[str, Any], trigger_tag: str) -> Dict[str, Any]:
         raw_rows, auth_mode = fetch_google_sheet_readonly(
             spreadsheet_url_or_id=prof["spreadsheet_url"],
             sheet_tab=prof["sheet_tab"],
             gid=prof.get("gid"),
         )
         pq_path = storage.parquet_path(prof["id"])
-        summary = rows_to_parquet(raw_rows, pq_path, source_label=f"gsheet:{auth_mode}")
+        staged_pq = pq_path.with_name(f".gsheet_stage_{pq_path.name}")
+        try:
+            summary = rows_to_parquet(raw_rows, staged_pq, source_label=f"gsheet:{auth_mode}")
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                try:
+                    from .price_sync import (
+                        fetch_btc_1700_ny_closes_resilient,
+                        latest_closed_1700_et_date,
+                        settle_parquet_closed_candles_in_place,
+                    )
+
+                    now_u = datetime.datetime.now(datetime.timezone.utc)
+                    cutoff_d = latest_closed_1700_et_date(now_u)
+                    closes_m, _ = fetch_btc_1700_ny_closes_resilient(
+                        cutoff_d - datetime.timedelta(days=45),
+                        cutoff_d,
+                        now_utc=now_u,
+                    )
+                    if closes_m:
+                        settle_parquet_closed_candles_in_place(
+                            staged_pq,
+                            closes_m,
+                            settled_cutoff_iso=cutoff_d.isoformat(),
+                        )
+                except Exception:
+                    pass
+            os.replace(staged_pq, pq_path)
+        finally:
+            if staged_pq.exists():
+                try:
+                    staged_pq.unlink()
+                except Exception:
+                    pass
         storage.update_profile_sync_meta(prof["id"], f"gsheet:{auth_mode}")
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                price_sync_manager.sync_closed_1700_candles(
+                    profile_id=prof["id"],
+                    trigger_source=trigger_tag,
+                )
+            except Exception:
+                pass
         engine.invalidate(prof["id"])
         smart_engine.invalidate(prof["id"])
-        return {"synced": True, "summary": summary}
+        return {"synced": True, "summary": summary, "auth_mode": auth_mode}
+
+    def _autopilot_sync_sheets(profile_id: str) -> Dict[str, Any]:
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return {"synced": False, "skipped_pytest": True}
+        prof = storage.get_profile(profile_id)
+        if not str(prof.get("spreadsheet_url") or "").strip():
+            return {"synced": False, "skipped_no_sheet_url": True}
+        return _sync_gsheet_with_1700_settlement(prof, "POST_GSHEET_AUTO_SYNC")
 
     autopilot = AutoPilotScheduler(
         storage=storage,
@@ -1067,16 +1110,9 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc))
 
         try:
-            raw_rows, auth_mode = fetch_google_sheet_readonly(
-                spreadsheet_url_or_id=prof["spreadsheet_url"],
-                sheet_tab=prof["sheet_tab"],
-                gid=prof.get("gid"),
-            )
+            res_sync = _sync_gsheet_with_1700_settlement(prof, "POST_GSHEET_MANUAL_SYNC")
+            summary = res_sync["summary"]
             pq_path = storage.parquet_path(prof["id"])
-            summary = rows_to_parquet(raw_rows, pq_path, source_label=f"gsheet:{auth_mode}")
-            storage.update_profile_sync_meta(prof["id"], f"gsheet:{auth_mode}")
-            engine.invalidate(prof["id"])
-            smart_engine.invalidate(prof["id"])
             audit = engine.get_dataset_audit(prof["id"], pq_path)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))

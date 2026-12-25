@@ -2753,6 +2753,12 @@ class AutoPilotScheduler:
                             f"همگام‌سازی خودکار Read-Only شیت اکسل بیت‌کوین برای روز {today_et_date} انجام شد.",
                             now_utc=dt_now,
                         )
+                        try:
+                            post_sheet_ps = self.price_sync_manager.maybe_run_scheduled_sync(now_utc=dt_now)
+                            if post_sheet_ps and post_sheet_ps.get("synced"):
+                                price_sync_summary = post_sheet_ps
+                        except Exception:
+                            pass
                 except Exception as exc:
                     self._push_event(
                         "WARN",
