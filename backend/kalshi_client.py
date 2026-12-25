@@ -36,8 +36,92 @@ DEMO_PRIMARY_BASE_URL = "https://external-api.demo.kalshi.co/trade-api/v2"
 DEMO_FALLBACK_BASE_URL = "https://demo-api.kalshi.co/trade-api/v2"
 
 DEFAULT_PAPER_BANKROLL_USD = 1000.0
-DEFAULT_MAX_ORDER_USD = 50.0
-DEFAULT_MAX_DAILY_EXPOSURE_USD = 200.0
+DEFAULT_MAX_ORDER_USD = 100.0
+DEFAULT_MAX_DAILY_EXPOSURE_USD = 301.0
+
+BTC_CLIENT_ORDER_ID_PREFIX = "bfp"
+FORBIDDEN_FOREIGN_CLIENT_ORDER_PREFIXES = ("gfp", "sfp")
+FORBIDDEN_FOREIGN_SERIES_PREFIXES = (
+    "KXGOLDD",
+    "KXGOLDW",
+    "KXGOLD",
+    "KXSILVERD",
+    "KXSILVERW",
+    "KXSILVER",
+)
+ALLOWED_BTC_SERIES_PREFIXES = ("KXBTCD", "KXBTCW", "KXBTC", "BTCD", "BTC")
+
+
+def is_forbidden_foreign_client_order_id(client_order_id: Optional[str]) -> bool:
+    """Return True if `client_order_id` carries a Gold (`gfp*`) or Silver (`sfp*`) prefix."""
+    raw = str(client_order_id or "").strip().lower()
+    if not raw:
+        return False
+    for pref in FORBIDDEN_FOREIGN_CLIENT_ORDER_PREFIXES:
+        p = pref.lower()
+        if raw == p or raw.startswith(f"{p}-") or raw.startswith(f"{p}_"):
+            return True
+    return False
+
+
+def normalize_and_assert_btc_client_order_id(
+    client_order_id: Optional[str],
+    fallback_suffix: str = "",
+) -> str:
+    """
+    Guarantee 100% of Bitcoin Kalshi orders carry the dedicated `bfp` prefix and
+    explicitly block any foreign Gold (`gfp*`) or Silver (`sfp*`) `client_order_id`.
+    """
+    raw = str(client_order_id or "").strip()
+    if is_forbidden_foreign_client_order_id(raw):
+        raise ValueError(
+            f"ایزولاسیون حساب مشترک کالشی: شناسه سفارش '{raw}' متعلق به سرویس طلا/نقره است و در سرویس بیت‌کوین مسدود شد."
+        )
+    if not raw:
+        eff_sfx = fallback_suffix or uuid.uuid4().hex[:12]
+        return f"{BTC_CLIENT_ORDER_ID_PREFIX}-{eff_sfx}"
+    low = raw.lower()
+    pref = BTC_CLIENT_ORDER_ID_PREFIX.lower()
+    if low == pref or low.startswith(f"{pref}-"):
+        return raw
+    return f"{BTC_CLIENT_ORDER_ID_PREFIX}-{raw}"
+
+
+def is_btc_series_ticker(
+    ticker_or_event: Optional[str],
+    extra_allowed_prefixes: Optional[Sequence[str]] = None,
+) -> bool:
+    """
+    Verify a Kalshi market/event ticker belongs strictly to Bitcoin (`KXBTCD`, `KXBTCW`, etc.)
+    and NEVER to Gold (`KXGOLDD`, `KXGOLDW`) or Silver (`KXSILVERD`, `KXSILVERW`).
+    """
+    raw = str(ticker_or_event or "").strip().upper()
+    if not raw:
+        return False
+    series_part = raw.split("-", 1)[0]
+    for bad in FORBIDDEN_FOREIGN_SERIES_PREFIXES:
+        if series_part == bad or raw.startswith(bad):
+            return False
+    allowed = list(ALLOWED_BTC_SERIES_PREFIXES)
+    if extra_allowed_prefixes:
+        for ep in extra_allowed_prefixes:
+            ep_up = str(ep or "").strip().upper()
+            if ep_up and not any(ep_up.startswith(bad) for bad in FORBIDDEN_FOREIGN_SERIES_PREFIXES):
+                if ep_up not in allowed:
+                    allowed.append(ep_up)
+    return any(series_part == pref or series_part.startswith(pref) for pref in allowed)
+
+
+def assert_btc_ticker_isolation(
+    ticker_or_event: Optional[str],
+    extra_allowed_prefixes: Optional[Sequence[str]] = None,
+) -> None:
+    """Raise ValueError immediately if a non-Bitcoin (e.g. Gold or Silver) ticker is targeted."""
+    raw = str(ticker_or_event or "").strip()
+    if not is_btc_series_ticker(raw, extra_allowed_prefixes=extra_allowed_prefixes):
+        raise ValueError(
+            f"ایزولاسیون حساب مشترک کالشی: تیکر '{raw}' متعلق به بیت‌کوین (KXBTCD / KXBTCW) نیست و برای حفاظت از سفارش‌های طلا و نقره مسدود شد."
+        )
 
 MONTH_ABBR_MAP = {
     "JAN": 1,
@@ -1043,7 +1127,7 @@ def build_v2_event_order_payload(
     if yes_basis_cents < 1 or yes_basis_cents > 99:
         raise ValueError("قیمت تبدیل‌شده پایه YES خارج از محدوده ۰.۰۱ تا ۰.۹۹ دلار است.")
 
-    cid = (client_order_id or "").strip() or f"bfp-{uuid.uuid4().hex[:16]}"
+    cid = normalize_and_assert_btc_client_order_id(client_order_id, uuid.uuid4().hex[:16])
     payload: Dict[str, Any] = {
         "ticker": clean_ticker,
         "client_order_id": cid,
@@ -1653,6 +1737,27 @@ class KalshiTradingManager:
         self._last_live_positions: List[Dict[str, Any]] = []
         self._last_live_resting_orders: List[Dict[str, Any]] = []
         self._http = httpx.Client(timeout=12.0, follow_redirects=True)
+        self._ensure_risk_caps_migrated_once()
+
+    def _ensure_risk_caps_migrated_once(self) -> None:
+        """
+        One-time non-destructive migration on existing `/app/data/kalshi_auth.json`:
+        Raises `max_order_usd` to `>= 100.0` and `max_daily_exposure_usd` to `>= 301.0` for `$100` weekly BTC orders
+        without touching `api_key_id`, `private_key_pem`, `env`, `paper_bankroll_usd`, or `0600` file permissions.
+        """
+        with self._lock:
+            if not self.auth_file.exists():
+                return
+            saved = self._load_saved_config_raw()
+            if not saved or saved.get("btc_weekly_100_risk_migrated"):
+                return
+            cur_max_ord = float(saved.get("max_order_usd") or 0.0)
+            cur_max_exp = float(saved.get("max_daily_exposure_usd") or 0.0)
+            migrated = dict(saved)
+            migrated["max_order_usd"] = round(max(cur_max_ord, DEFAULT_MAX_ORDER_USD), 2)
+            migrated["max_daily_exposure_usd"] = round(max(cur_max_exp, DEFAULT_MAX_DAILY_EXPOSURE_USD), 2)
+            migrated["btc_weekly_100_risk_migrated"] = True
+            self._write_saved_config_raw(migrated)
 
     # ---- Credential & Risk Configuration Persistence (0600 Permissions, Strict Redaction) ----
     def _load_saved_config_raw(self) -> Dict[str, Any]:
@@ -1849,6 +1954,7 @@ class KalshiTradingManager:
                 ),
                 2,
             ),
+            "btc_weekly_100_risk_migrated": True,
             "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
         self._write_saved_config_raw(updated)
@@ -1889,6 +1995,7 @@ class KalshiTradingManager:
                 "max_daily_exposure_usd": existing.get(
                     "max_daily_exposure_usd", DEFAULT_MAX_DAILY_EXPOSURE_USD
                 ),
+                "btc_weekly_100_risk_migrated": True,
                 "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             }
             self._write_saved_config_raw(cleaned)
@@ -2340,7 +2447,14 @@ class KalshiTradingManager:
         w_series = (weekly_series or d_series or "KXBTCD").strip().upper()
 
         cfg = self._resolve_credentials_and_settings()
-        series_list = [s for s in ([w_series, d_series] if tf == "weekly" else [d_series, w_series]) if s]
+        weekly_allowed_series = list(
+            dict.fromkeys([s for s in [w_series, "KXBTCW", d_series, "KXBTCD"] if s])
+        )
+        series_list = [
+            s
+            for s in (weekly_allowed_series if tf == "weekly" else [d_series, w_series])
+            if s
+        ]
         seen_s = set()
         unique_series: List[str] = []
         for s in series_list:
@@ -2535,7 +2649,7 @@ class KalshiTradingManager:
             ev_sd = oe_copy.get("settlement_date")
             ev_series = str(oe_copy.get("series_ticker") or d_series).upper()
             if tf == "weekly":
-                if ev_series == w_series:
+                if ev_series in weekly_allowed_series:
                     oe_copy["requires_weekly_mode"] = False
                     oe_copy["hours_to_settlement"] = self.compute_hours_to_1700_et(ev_sd, now_utc=now_utc)
                     open_events.append(oe_copy)
@@ -2572,8 +2686,8 @@ class KalshiTradingManager:
                 req_tkr = ""
 
             req_series = req_tkr.split("-", 1)[0] if "-" in req_tkr else ""
-            if req_tkr and tf == "weekly" and req_series and req_series != w_series:
-                # Ignore mismatched series ticker when in weekly mode; fall through to weekly auto-match
+            if req_tkr and tf == "weekly" and req_series and req_series not in weekly_allowed_series:
+                # Ignore non-Bitcoin / mismatched series ticker when in weekly mode; fall through to weekly auto-match
                 req_tkr = ""
 
             if req_tkr:
@@ -2647,8 +2761,12 @@ class KalshiTradingManager:
             and not board_error
         ):
             # Ensure target_date 17:00 ET event is probed directly if 24-hourly pagination hid it
-            target_series_primary = w_series if tf == "weekly" else d_series
-            _probe_direct_1700_event(target_series_primary, target_date)
+            if tf == "weekly":
+                for s_cand in weekly_allowed_series:
+                    if _probe_direct_1700_event(s_cand, target_date):
+                        break
+            else:
+                _probe_direct_1700_event(d_series, target_date)
 
             date_cands = list(recent_events_by_date.get(target_date) or [])
             for oe in all_open_events:
@@ -2659,15 +2777,22 @@ class KalshiTradingManager:
 
             if tf == "weekly":
                 # WEEKLY mode (`MONDAY .. SUNDAY` with `P0 = Week_Open_Price`):
-                #   1. First search exact `Target_Week_End_Date` (Sunday `17:00 ET` event).
+                #   1. First search exact `Target_Week_End_Date` (`KXBTCW` or `KXBTCD` `17:00 ET` event).
                 #   2. If Kalshi has not yet listed Sunday `17:00 ET` mid-week and same-week Friday `17:00 ET`
-                #      multi-day contract is open, connect to Friday `17:00 ET` with transparent `weekly_anchor_note`.
+                #      multi-day contract (`KXBTCW` or `KXBTCD-YYMMMDD17`) is open, connect to Friday `17:00 ET`
+                #      with transparent `weekly_anchor_note`.
                 #   3. If on Saturday (after Friday `17:00 ET` settled and before Sunday `17:00 ET` opens) an open
-                #      `17:00 ET` event exists inside the same week, connect to it with `weekly_anchor_note` so the
-                #      weekly panel never goes blank during the active week.
-                weekly_cands = [c for c in date_cands if c.get("series_ticker") == w_series]
+                #      `17:00 ET` event exists inside the same week (or next Friday's open weekly contract),
+                #      connect to it with `weekly_anchor_note` so the weekly panel never goes blank.
+                weekly_cands = [c for c in date_cands if c.get("series_ticker") in weekly_allowed_series]
                 if weekly_cands:
-                    weekly_cands.sort(key=lambda c: (0 if c.get("is_open") else 1, c["event_ticker"]))
+                    weekly_cands.sort(
+                        key=lambda c: (
+                            0 if c.get("is_open") else 1,
+                            0 if c.get("series_ticker") == "KXBTCW" else 1,
+                            c["event_ticker"],
+                        )
+                    )
                     chosen_event_ticker = weekly_cands[0]["event_ticker"]
                     matched_target_date_exact = True
                     market_board_status = "open_matched" if weekly_cands[0].get("is_open") else "settled_matched"
@@ -2683,15 +2808,30 @@ class KalshiTradingManager:
                     except ValueError:
                         pass
 
-                    fri_info = _probe_direct_1700_event(w_series, friday_iso) if friday_iso else None
-                    open_fri = next(
-                        (
-                            oe
-                            for oe in all_open_events
-                            if oe.get("series_ticker") == w_series and oe.get("settlement_date") == friday_iso
-                        ),
-                        None,
+                    fri_infos: List[Dict[str, Any]] = []
+                    if friday_iso:
+                        for s_cand in weekly_allowed_series:
+                            f_hit = _probe_direct_1700_event(s_cand, friday_iso)
+                            if f_hit:
+                                fri_infos.append(f_hit)
+                    fri_infos.sort(
+                        key=lambda c: (
+                            0 if c.get("is_open") else 1,
+                            0 if c.get("series_ticker") == "KXBTCW" else 1,
+                            c["event_ticker"],
+                        )
                     )
+                    fri_info = fri_infos[0] if fri_infos else None
+                    open_fri_list = [
+                        oe
+                        for oe in all_open_events
+                        if oe.get("series_ticker") in weekly_allowed_series
+                        and oe.get("settlement_date") == friday_iso
+                    ]
+                    open_fri_list.sort(
+                        key=lambda c: (0 if c.get("series_ticker") == "KXBTCW" else 1, c["event_ticker"])
+                    )
+                    open_fri = open_fri_list[0] if open_fri_list else None
                     has_known_week_open = kalshi_targets.get("actual_open_price") is not None
                     p0_note_suffix = "با حفظ قیمت پایه Week_Open_Price متصل شد." if has_known_week_open else "متصل شد."
                     if open_fri or (fri_info and fri_info.get("is_open")):
@@ -2710,7 +2850,7 @@ class KalshiTradingManager:
                                 (
                                     oe
                                     for oe in all_open_events
-                                    if oe.get("series_ticker") == w_series
+                                    if oe.get("series_ticker") in weekly_allowed_series
                                     and oe.get("settlement_date")
                                     and monday_iso <= str(oe.get("settlement_date")) <= target_date
                                 ),
@@ -2864,6 +3004,18 @@ class KalshiTradingManager:
                             for m in (m_res.get("markets") or [])
                             if is_1700_et_settlement_event(m, event_ticker=chosen_event_ticker)
                         ]
+
+                    if raw_norm_markets:
+                        dedup_mkts: List[Dict[str, Any]] = []
+                        seen_mkt_tkrs: Set[str] = set()
+                        for m_cand in raw_norm_markets:
+                            m_tkr_key = str(m_cand.get("ticker") or "").strip().upper()
+                            if m_tkr_key and m_tkr_key in seen_mkt_tkrs:
+                                continue
+                            if m_tkr_key:
+                                seen_mkt_tkrs.add(m_tkr_key)
+                            dedup_mkts.append(m_cand)
+                        raw_norm_markets = dedup_mkts
 
                     any_open = any(m["is_tradable"] for m in raw_norm_markets)
                     if market_board_status == "selected_event":
@@ -5168,6 +5320,7 @@ class KalshiTradingManager:
                     for t in trades
                     if t.get("status") in ("open", "resting", "settled")
                     and str(t.get("created_at") or "").startswith(today_prefix)
+                    and (not t.get("ticker") or is_btc_series_ticker(str(t.get("ticker"))))
                 ),
                 2,
             )
@@ -5291,14 +5444,15 @@ class KalshiTradingManager:
     ) -> Dict[str, Any]:
         """
         Return unified portfolio view (`GET /api/kalshi/portfolio`):
-        - Live Kalshi balance, unsettled positions (`GET /portfolio/positions?limit=100&settlement_status=unsettled`),
-          and resting orders (`GET /portfolio/orders?status=resting`) when API key is connected.
-        - Reconciled Dry-Run paper trades & paper bankroll summary from `/app/data/kalshi_paper_trades.json`.
+        - Live Kalshi balance, unsettled BTC positions (`GET /portfolio/positions?limit=100&settlement_status=unsettled`),
+          and BTC resting orders (`GET /portfolio/orders?status=resting`) when API key is connected.
+        - Strict Shared-Account Isolation: excludes foreign Gold (`KXGOLDD`, `KXGOLDW`, `gfp-*`) and
+          Silver (`KXSILVERD`, `KXSILVERW`, `sfp-*`) positions/orders on shared Kalshi accounts.
         """
         cfg = self._resolve_credentials_and_settings()
         paper_trades = self.reconcile_paper_trades_settlement(settled_close_by_date=settled_close_by_date)
         paper_summary = self._compute_paper_summary(cfg["paper_bankroll_usd"])
-        prefixes = [p.upper() for p in (gold_series_prefixes or ["KXBTCD", "KXBTC"]) if p]
+        prefixes = [p.upper() for p in (gold_series_prefixes or ["KXBTCD", "KXBTCW", "KXBTC"]) if p]
 
         live_connected = cfg["has_credentials"]
         live_error: Optional[str] = None
@@ -5318,6 +5472,8 @@ class KalshiTradingManager:
                 )
                 for mp in pos_raw.get("market_positions") or []:
                     tkr = str(mp.get("ticker") or "")
+                    if not is_btc_series_ticker(tkr, extra_allowed_prefixes=prefixes):
+                        continue
                     pos_qty = parse_fp_number(mp, "position_fp", "position")
                     if abs(pos_qty) < 1e-6:
                         continue
@@ -5333,8 +5489,8 @@ class KalshiTradingManager:
                     if "fees_paid_dollars" not in mp and "fees_paid" in mp:
                         fees_usd = round(fees_usd / 100.0, 2)
 
-                    is_gold = any(tkr.upper().startswith(pref) for pref in prefixes)
-                    if is_gold:
+                    is_btc = is_btc_series_ticker(tkr, extra_allowed_prefixes=prefixes)
+                    if is_btc:
                         gold_positions_count += 1
                     positions.append(
                         {
@@ -5345,7 +5501,8 @@ class KalshiTradingManager:
                             "market_exposure_dollars": round(exp_usd, 2),
                             "realized_pnl_dollars": round(realized_usd, 2),
                             "fees_paid_dollars": round(fees_usd, 2),
-                            "is_gold": is_gold,
+                            "is_gold": is_btc,
+                            "is_btc": is_btc,
                             "last_updated_ts": mp.get("last_updated_ts"),
                         }
                     )
@@ -5358,6 +5515,11 @@ class KalshiTradingManager:
                 )
                 for od in ord_raw.get("orders") or []:
                     tkr = str(od.get("ticker") or "")
+                    cid_str = str(od.get("client_order_id") or "")
+                    if not is_btc_series_ticker(tkr, extra_allowed_prefixes=prefixes):
+                        continue
+                    if is_forbidden_foreign_client_order_id(cid_str):
+                        continue
                     yes_p = parse_kalshi_price_to_cents(od, "yes_price_dollars", "yes_price")
                     no_p = parse_kalshi_price_to_cents(od, "no_price_dollars", "no_price")
                     rem_cnt = parse_fp_number(od, "remaining_count_fp", "remaining_count")
@@ -5371,7 +5533,7 @@ class KalshiTradingManager:
                     resting_orders.append(
                         {
                             "order_id": str(od.get("order_id") or ""),
-                            "client_order_id": str(od.get("client_order_id") or ""),
+                            "client_order_id": cid_str,
                             "ticker": tkr,
                             "side": side_str,
                             "action": act_str,
@@ -5399,6 +5561,7 @@ class KalshiTradingManager:
             "balance": balance,
             "positions": positions,
             "gold_positions_count": gold_positions_count,
+            "btc_positions_count": gold_positions_count,
             "resting_orders": resting_orders,
             "paper_summary": paper_summary,
             "paper_trades": paper_trades[:100],
@@ -5439,6 +5602,7 @@ class KalshiTradingManager:
         - Enforces optional `require_3of3_lock` (`قفل ورود فقط در توافق کامل ۳ از ۳ ★`).
         - Enforces `Duplicate Position Guard` on `event_ticker` before submitting BUY orders.
         """
+        assert_btc_ticker_isolation(ticker)
         cfg = self._resolve_credentials_and_settings()
         clean_mode = (mode or "dry_run").strip().lower()
         if clean_mode not in ("dry_run", "live"):
@@ -5783,6 +5947,8 @@ class KalshiTradingManager:
             target = next((t for t in trades if t.get("order_id") == oid), None)
             if not target:
                 raise KeyError(f"سفارش کاغذی '{oid}' یافت نشد.")
+            if target.get("ticker"):
+                assert_btc_ticker_isolation(str(target.get("ticker")))
             if target.get("status") == "settled":
                 raise ValueError("این معامله کاغذی قبلاً تسویه شده و قابل لغو نیست.")
             target["status"] = "canceled"
@@ -5795,9 +5961,26 @@ class KalshiTradingManager:
                 "message": f"سفارش کاغذی {oid} لغو و بودجه کاغذی آزاد شد.",
             }
 
+        clean_mkt = (market_ticker or "").strip()
+        if clean_mkt:
+            assert_btc_ticker_isolation(clean_mkt)
+        else:
+            st_chk = self.fetch_live_order_state(oid)
+            if st_chk.get("lookup_ok") and isinstance(st_chk.get("raw_order"), dict):
+                raw_od = st_chk["raw_order"]
+                live_tkr = str(raw_od.get("ticker") or "").strip()
+                live_cid = str(raw_od.get("client_order_id") or "").strip()
+                if is_forbidden_foreign_client_order_id(live_cid):
+                    raise ValueError(
+                        f"ایزولاسیون حساب مشترک کالشی: سفارش '{oid}' دارای پیشوند طلا/نقره ('{live_cid}') است و لغو آن در سرویس بیت‌کوین مسدود شد."
+                    )
+                if live_tkr:
+                    assert_btc_ticker_isolation(live_tkr)
+                    clean_mkt = live_tkr
+
         params: Optional[Dict[str, Any]] = None
-        if market_ticker and market_ticker.strip():
-            params = {"market_ticker": market_ticker.strip()}
+        if clean_mkt:
+            params = {"market_ticker": clean_mkt}
 
         resp = self._request_kalshi(
             method="DELETE",
@@ -6066,6 +6249,7 @@ class KalshiTradingManager:
             tkr_chk = str(lg.get("ticker") or "").strip().upper()
             if not tkr_chk:
                 raise ValueError("تیکر استرایک در پله استراتژی ۴ خالی است.")
+            assert_btc_ticker_isolation(tkr_chk)
             if tkr_chk in seen_tickers:
                 raise ValueError(f"تیکر تکراری در سبد استراتژی ۴ مجاز نیست: {tkr_chk}")
             seen_tickers.add(tkr_chk)
@@ -6706,6 +6890,7 @@ class KalshiTradingManager:
             tkr_chk = str(lg.get("ticker") or "").strip().upper()
             if not tkr_chk:
                 raise ValueError("تیکر استرایک در پله DUAL_ATM_PULLBACK_V1 خالی است.")
+            assert_btc_ticker_isolation(tkr_chk)
             if tkr_chk in seen_tickers:
                 raise ValueError(f"تیکر تکراری در سبد دوپوزیشنی مجاز نیست: {tkr_chk}")
             seen_tickers.add(tkr_chk)

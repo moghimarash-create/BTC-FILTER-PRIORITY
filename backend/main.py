@@ -32,6 +32,7 @@ from .schema import COLUMNS_94, CORE_3X3_COLUMNS, DRAWER_TITLES, GROUP_TITLES, K
 from .smart_narrowing import ALL_BUILTIN_CHAIN_IDS, ALL_ENSEMBLE_CHAIN_IDS, SmartNarrowingEngine
 from .storage import StorageManager
 from .kalshi_client import KalshiTradingManager
+from .price_sync import BitcoinPriceSyncManager
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
@@ -691,6 +692,8 @@ class AutoPilotConfigRequest(BaseModel):
     min_net_edge_cents: Optional[float] = None
     min_ev_per_dollar: Optional[float] = None
     max_budget_usd: Optional[float] = None
+    daily_max_budget_usd: Optional[float] = None
+    weekly_max_budget_usd: Optional[float] = None
     consensus_sizing_enabled: Optional[bool] = None
     smart_sizing_enabled: Optional[bool] = None
     anchor_two_tranche_enabled: Optional[bool] = None
@@ -714,6 +717,15 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     engine = DuckDBEngine()
     smart_engine = SmartNarrowingEngine()
     kalshi_manager = KalshiTradingManager(data_dir=storage.data_dir)
+
+    def _invalidate_profile_caches(profile_id: str) -> None:
+        engine.invalidate(profile_id)
+        smart_engine.invalidate(profile_id)
+
+    price_sync_manager = BitcoinPriceSyncManager(
+        storage=storage,
+        invalidate_profile_fn=_invalidate_profile_caches,
+    )
 
     def _autopilot_sync_sheets(profile_id: str) -> Dict[str, Any]:
         if os.environ.get("PYTEST_CURRENT_TEST"):
@@ -739,6 +751,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         smart_engine=smart_engine,
         kalshi_manager=kalshi_manager,
         sync_profile_fn=_autopilot_sync_sheets,
+        price_sync_manager=price_sync_manager,
     )
 
     @asynccontextmanager
@@ -760,6 +773,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     app.state.engine = engine
     app.state.smart_engine = smart_engine
     app.state.kalshi_manager = kalshi_manager
+    app.state.price_sync_manager = price_sync_manager
     app.state.autopilot = autopilot
 
     @app.middleware("http")
@@ -927,6 +941,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         if pq_path.exists():
             full_audit = engine.get_dataset_audit(active_id, pq_path)
             audit = {k: v for k, v in full_audit.items() if k not in ("dates", "weekly_dates")}
+        ap_cfg = autopilot.get_config()
+        k_pub = kalshi_manager.get_public_status()
         return {
             "ok": True,
             "service": "BTC-FILTER-PRIORITY",
@@ -937,6 +953,21 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "active_profile_id": active_id,
             "has_service_account_env": bool(os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()),
             "dataset": audit,
+            "price_sync": price_sync_manager.get_status(),
+            "autopilot_summary": {
+                "enabled": bool(ap_cfg.get("enabled")),
+                "execution_mode": ap_cfg.get("execution_mode"),
+                "daily_enabled": bool(ap_cfg.get("daily_enabled")),
+                "weekly_enabled": bool(ap_cfg.get("weekly_enabled")),
+                "daily_max_budget_usd": ap_cfg.get("daily_max_budget_usd"),
+                "weekly_max_budget_usd": ap_cfg.get("weekly_max_budget_usd"),
+                "weekly_chain_id": ap_cfg.get("weekly_chain_id"),
+                "strategy_mode": ap_cfg.get("strategy_mode"),
+                "kalshi_connected": bool(k_pub.get("connected")),
+                "kalshi_env": k_pub.get("env"),
+                "max_order_usd": k_pub.get("max_order_usd"),
+                "max_daily_exposure_usd": k_pub.get("max_daily_exposure_usd"),
+            },
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
 
@@ -2114,6 +2145,40 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc))
         return {"ok": True, **res}
+
+    # ---- 7-Day 17:00 America/New_York Automatic Daily Bitcoin Price Sync Endpoints ----
+    @app.get("/api/prices/status")
+    def api_prices_status() -> Dict[str, Any]:
+        return {"ok": True, **price_sync_manager.get_status()}
+
+    @app.post("/api/prices/sync")
+    async def api_prices_sync() -> Dict[str, Any]:
+        sync_res = await asyncio.to_thread(
+            price_sync_manager.sync_closed_1700_candles,
+            None,
+            "API_MANUAL_SYNC",
+        )
+        state = storage.load_profiles_state()
+        active_id = state["active_profile_id"]
+        pq_path = storage.parquet_path(active_id)
+        engine.invalidate(active_id)
+        smart_engine.invalidate(active_id)
+        audit = engine.get_dataset_audit(active_id, pq_path) if pq_path.exists() else None
+        if sync_res.get("daily_settled_count", 0) > 0 or sync_res.get("weekly_settled_count", 0) > 0:
+            autopilot._push_event(
+                "INFO",
+                (
+                    f"همگام‌سازی ۱۷:۰۰ NY بیت‌کوین: {sync_res.get('daily_settled_count', 0)} روز و "
+                    f"{sync_res.get('weekly_settled_count', 0)} هفته تسویه شد "
+                    f"(آخرین تاریخ تسویه: {sync_res.get('last_settled_date')})."
+                ),
+            )
+        return {
+            "ok": bool(sync_res.get("ok", True)),
+            **sync_res,
+            "price_sync": price_sync_manager.get_status(),
+            "dataset": audit,
+        }
 
     # ---- Autonomous 24/7 Bitcoin AutoPilot & Tab 5 Daily Position Reports Endpoints ----
     @app.get("/api/autopilot/status")

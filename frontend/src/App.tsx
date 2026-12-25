@@ -139,8 +139,10 @@ export const App: React.FC = () => {
   const [includePending52, setIncludePending52] = useState<boolean>(true);
   const [weeklyData, setWeeklyData] = useState<WeeklyScheduleResponse | null>(null);
 
-  // Sync / Upload / Settings / AutoPilot Header Badge states
+  // Sync / Upload / Settings / AutoPilot Header Badge / 7D 17:00 NY Price Sync states
   const [isSyncing, setIsSyncing] = useState(false);
+  const [isSyncingPrices, setIsSyncingPrices] = useState(false);
+  const [priceSyncStatus, setPriceSyncStatus] = useState<import('./types').PriceSyncStatus | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -286,6 +288,9 @@ export const App: React.FC = () => {
           executionMode: apStatusRes.config?.execution_mode || 'DRY_RUN',
           openPositionsCount: Number(apStatusRes.open_positions_count || 0),
         });
+        if (apStatusRes.price_sync) {
+          setPriceSyncStatus(apStatusRes.price_sync);
+        }
       }
       setAllColumns(schemaRes.columns);
       setProfiles(profRes.profiles);
@@ -566,6 +571,37 @@ export const App: React.FC = () => {
     );
   }, [autoData, activeChain?.is_ensemble, extraCols, timeframe, notify]);
 
+  const handleSyncBitcoinPrices = async () => {
+    setIsSyncingPrices(true);
+    try {
+      const res = await api.syncBitcoinPrices();
+      if (res.price_sync) {
+        setPriceSyncStatus(res.price_sync);
+      }
+      if (res.dataset) {
+        setAudit(res.dataset);
+      }
+      refreshManual();
+      refreshAuto();
+      refreshWeekly();
+      if (!res.ok && res.error) {
+        notify(`خطا در همگام‌سازی کندل ۱۷:۰۰ بیت‌کوین: ${res.error}`, true);
+      } else if (res.daily_settled_count > 0 || res.weekly_settled_count > 0) {
+        notify(
+          `تسویه کندل‌های ۱۷:۰۰ بیت‌کوین کامل شد: ${res.daily_settled_count} روز و ${res.weekly_settled_count} هفته (تا ${res.last_settled_date}).`
+        );
+      } else {
+        notify(
+          `کندل‌های ۱۷:۰۰ بیت‌کوین تا ${res.last_settled_date || '—'} کاملاً تسویه و به‌روز هستند.`
+        );
+      }
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'خطا در تسویه کندل‌های ۱۷:۰۰ بیت‌کوین', true);
+    } finally {
+      setIsSyncingPrices(false);
+    }
+  };
+
   const handleSync = async () => {
     setIsSyncing(true);
     try {
@@ -763,6 +799,9 @@ export const App: React.FC = () => {
           autoPilotEnabled={autoPilotBadge.enabled}
           autoPilotMode={autoPilotBadge.executionMode}
           openReportsCount={autoPilotBadge.openPositionsCount}
+          onSyncPrices={handleSyncBitcoinPrices}
+          isSyncingPrices={isSyncingPrices}
+          priceSyncStatus={priceSyncStatus}
         />
 
         <main className="flex-1 max-w-[1640px] mx-auto w-full px-4 py-3 flex flex-col gap-3">
@@ -906,6 +945,13 @@ export const App: React.FC = () => {
               dailyChains={chainsByTf.daily}
               weeklyChains={chainsByTf.weekly}
               onAutoPilotStateChange={setAutoPilotBadge}
+              onPriceSyncComplete={(ds, pst) => {
+                if (ds) setAudit(ds);
+                if (pst) setPriceSyncStatus(pst);
+                refreshManual();
+                refreshAuto();
+                refreshWeekly();
+              }}
               onJumpToTargetDate={async (tf, d) => {
                 await handleSwitchTimeframe(tf, d);
                 setActiveTab('auto');

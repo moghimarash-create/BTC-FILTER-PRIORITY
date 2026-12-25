@@ -500,6 +500,17 @@ export const api = {
     });
   },
 
+  // ---- 7-Day 17:00 NY Automatic Bitcoin Price Sync API ----
+  getPriceSyncStatus(): Promise<{ ok: boolean } & import('./types').PriceSyncStatus> {
+    return requestJson('/api/prices/status');
+  },
+
+  syncBitcoinPrices(): Promise<import('./types').PriceSyncResponse> {
+    return requestJson('/api/prices/sync', {
+      method: 'POST',
+    });
+  },
+
   // ---- Autonomous 24/7 Bitcoin AutoPilot & Tab 5 Daily Position Reports API ----
   getAutoPilotStatus(): Promise<AutoPilotStatusResponse> {
     return requestJson('/api/autopilot/status');

@@ -43,8 +43,11 @@ from .kalshi_client import (
     extract_event_ticker_from_market_ticker,
     extract_ny_settlement_date_and_time,
     is_1700_et_settlement_event,
+    is_btc_series_ticker,
     is_directional_threshold_market,
+    is_forbidden_foreign_client_order_id,
 )
+from .price_sync import BitcoinPriceSyncManager
 from .smart_narrowing import SmartNarrowingEngine
 from .storage import StorageManager
 
@@ -77,7 +80,7 @@ STATUS_LABELS_FA: Dict[str, str] = {
     "TP_HIT": "نقدشده با حد سود (Auto-TP ✓)",
     "SETTLED_WIN": "تسویه‌شده ۱۷:۰۰ · برنده ✓",
     "SETTLED_LOSS": "تسویه‌شده ۱۷:۰۰ · بازنده ✕",
-    "WAITING_FOR_WINDOW": "در انتظار شروع پنجره ورود روز هدف",
+    "WAITING_FOR_WINDOW": "در انتظار شروع پنجره ورود روز/هفته هدف",
     "WAITING_FOR_EDGE": "در حال رصد استرایک ATM و لیمیت پولبک...",
     "WAITING_PULLBACK_ANTI_CHASE": "مسدود موقت محافظ ضدتعقیب (در انتظار پولبک P₀ ≤ ۶۳¢ / ≤ ۰.۴۵ ATR)",
     "MARKET_DATA_UNAVAILABLE": "داده/مظنه فعال تابلو موقتاً ناموجود (تلاش مجدد در تیک بعد)",
@@ -105,8 +108,8 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "enabled": False,
     "execution_mode": "DRY_RUN",
     "strategy_mode": DUAL_V1_STRATEGY_ID,
-    "daily_enabled": True,
-    "weekly_enabled": False,
+    "daily_enabled": False,
+    "weekly_enabled": True,
     "daily_chain_id": "ens_ref3_aligned",
     "weekly_chain_id": "weekly_ens_ref3_aligned",
     "entry_window_start_et": "19:30",
@@ -115,7 +118,9 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "min_consensus_level": "CAUTIOUS",
     "min_net_edge_cents": 2.0,
     "min_ev_per_dollar": STRATEGY4_DEFAULT_MIN_EV_PER_DOLLAR,
-    "max_budget_usd": 50.0,
+    "max_budget_usd": 100.0,
+    "daily_max_budget_usd": 50.0,
+    "weekly_max_budget_usd": 100.0,
     "consensus_sizing_enabled": True,
     "smart_sizing_enabled": True,
     "anchor_two_tranche_enabled": True,
@@ -242,12 +247,14 @@ class AutoPilotScheduler:
         smart_engine: SmartNarrowingEngine,
         kalshi_manager: KalshiTradingManager,
         sync_profile_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
+        price_sync_manager: Optional[BitcoinPriceSyncManager] = None,
     ) -> None:
         self.storage = storage
         self.engine = engine
         self.smart_engine = smart_engine
         self.kalshi_manager = kalshi_manager
         self.sync_profile_fn = sync_profile_fn
+        self.price_sync_manager = price_sync_manager or BitcoinPriceSyncManager(storage=storage)
 
         self.data_dir = storage.data_dir
         self.config_file = self.data_dir / "autopilot_config.json"
@@ -275,19 +282,21 @@ class AutoPilotScheduler:
     def _ensure_initialized(self) -> None:
         with self._file_lock:
             self.data_dir.mkdir(parents=True, exist_ok=True)
+            kalshi_connected = bool(self.kalshi_manager.get_public_status().get("connected"))
             if not self.config_file.exists():
-                _atomic_write_json(
-                    self.config_file,
-                    {
-                        **DEFAULT_AUTOPILOT_CONFIG,
-                        "phase2_anchor_tranche_migrated": True,
-                        "dual_pullback_v1_migrated": True,
-                    },
-                )
+                init_cfg = {
+                    **DEFAULT_AUTOPILOT_CONFIG,
+                    "phase2_anchor_tranche_migrated": True,
+                    "dual_pullback_v1_migrated": True,
+                    "btc_weekly_100_live_v1_migrated": True,
+                }
+                if kalshi_connected and self.kalshi_manager.auth_file.exists():
+                    init_cfg["enabled"] = True
+                    init_cfg["execution_mode"] = "LIVE"
+                _atomic_write_json(self.config_file, init_cfg)
             else:
                 # Non-destructive startup migrations on `/app/data/autopilot_config.json`:
-                # Strictly preserves Kalshi API keys, `LIVE` mode, `$50` budget, `19:30..15:45 ET` window, and active horizons;
-                # `dual_pullback_v1_migrated=True` migrates `auto_tp_enabled -> False` and `strategy_mode -> DUAL_ATM_PULLBACK_V1` once.
+                # Strictly preserves Kalshi API keys, open positions, and `/app/data` journals.
                 try:
                     with open(self.config_file, "r", encoding="utf-8") as f:
                         raw_cfg = json.load(f)
@@ -313,6 +322,23 @@ class AutoPilotScheduler:
                         migrated["auto_tp_enabled"] = False
                         migrated["strategy_mode"] = DUAL_V1_STRATEGY_ID
                         migrated["dual_pullback_v1_migrated"] = True
+                        dirty_mig = True
+                    if not migrated.get("btc_weekly_100_live_v1_migrated"):
+                        prev_daily_b = _clean_num(migrated.get("daily_max_budget_usd") or migrated.get("max_budget_usd"), 50.0, 2)
+                        migrated["daily_enabled"] = False
+                        migrated["weekly_enabled"] = True
+                        migrated["daily_max_budget_usd"] = max(1.0, prev_daily_b)
+                        migrated["weekly_max_budget_usd"] = 100.0
+                        migrated["max_budget_usd"] = 100.0
+                        migrated["weekly_chain_id"] = "weekly_ens_ref3_aligned"
+                        migrated["strategy_mode"] = DUAL_V1_STRATEGY_ID
+                        migrated["auto_tp_enabled"] = False
+                        migrated["consensus_sizing_enabled"] = True
+                        migrated["smart_sizing_enabled"] = True
+                        if kalshi_connected:
+                            migrated["enabled"] = True
+                            migrated["execution_mode"] = "LIVE"
+                        migrated["btc_weekly_100_live_v1_migrated"] = True
                         dirty_mig = True
                     if dirty_mig:
                         _atomic_write_json(self.config_file, migrated)
@@ -358,6 +384,10 @@ class AutoPilotScheduler:
                 except Exception:
                     raw = {}
             merged = {**DEFAULT_AUTOPILOT_CONFIG, **raw}
+            if "weekly_max_budget_usd" not in raw and "max_budget_usd" in raw:
+                merged["weekly_max_budget_usd"] = raw["max_budget_usd"]
+            if "daily_max_budget_usd" not in raw and "max_budget_usd" in raw:
+                merged["daily_max_budget_usd"] = min(float(raw["max_budget_usd"]), 50.0) if float(raw["max_budget_usd"]) == 100.0 else raw["max_budget_usd"]
             if "smart_sizing_enabled" not in raw and "consensus_sizing_enabled" in raw:
                 merged["smart_sizing_enabled"] = bool(raw["consensus_sizing_enabled"])
             elif "consensus_sizing_enabled" not in raw and "smart_sizing_enabled" in raw:
@@ -447,12 +477,34 @@ class AutoPilotScheduler:
             max_budget = float(
                 candidate.get("max_budget_usd")
                 if candidate.get("max_budget_usd") is not None
-                else 50.0
+                else 100.0
             )
         except (TypeError, ValueError):
             raise ValueError("سقف بودجه دلاری سبد باید عدد معتبر باشد.")
         if math.isnan(max_budget) or math.isinf(max_budget) or max_budget < 1.0 or max_budget > 100000.0:
             raise ValueError("سقف بودجه دلاری سبد باید حداقل ۱ دلار باشد.")
+
+        try:
+            daily_max_budget = float(
+                candidate.get("daily_max_budget_usd")
+                if candidate.get("daily_max_budget_usd") is not None
+                else 50.0
+            )
+        except (TypeError, ValueError):
+            raise ValueError("سقف بودجه روزانه (`daily_max_budget_usd`) باید عدد معتبر باشد.")
+        if math.isnan(daily_max_budget) or math.isinf(daily_max_budget) or daily_max_budget < 1.0 or daily_max_budget > 100000.0:
+            raise ValueError("سقف بودجه روزانه (`daily_max_budget_usd`) باید حداقل ۱ دلار باشد.")
+
+        try:
+            weekly_max_budget = float(
+                candidate.get("weekly_max_budget_usd")
+                if candidate.get("weekly_max_budget_usd") is not None
+                else max_budget
+            )
+        except (TypeError, ValueError):
+            raise ValueError("سقف بودجه هفتگی (`weekly_max_budget_usd`) باید عدد معتبر باشد.")
+        if math.isnan(weekly_max_budget) or math.isinf(weekly_max_budget) or weekly_max_budget < 1.0 or weekly_max_budget > 100000.0:
+            raise ValueError("سقف بودجه هفتگی (`weekly_max_budget_usd`) باید حداقل ۱ دلار باشد.")
 
         try:
             t1_w = float(
@@ -512,8 +564,8 @@ class AutoPilotScheduler:
             "enabled": bool(candidate.get("enabled", False)),
             "execution_mode": mode_raw,
             "strategy_mode": strat_raw,
-            "daily_enabled": bool(candidate.get("daily_enabled", True)),
-            "weekly_enabled": bool(candidate.get("weekly_enabled", False)),
+            "daily_enabled": bool(candidate.get("daily_enabled", False)),
+            "weekly_enabled": bool(candidate.get("weekly_enabled", True)),
             "daily_chain_id": daily_cid,
             "weekly_chain_id": weekly_cid,
             "entry_window_start_et": start_hm,
@@ -523,6 +575,8 @@ class AutoPilotScheduler:
             "min_net_edge_cents": round(min_edge, 2),
             "min_ev_per_dollar": round(min_ev, 4),
             "max_budget_usd": round(max_budget, 2),
+            "daily_max_budget_usd": round(daily_max_budget, 2),
+            "weekly_max_budget_usd": round(weekly_max_budget, 2),
             "consensus_sizing_enabled": smart_sz,
             "smart_sizing_enabled": smart_sz,
             "anchor_two_tranche_enabled": two_tranche,
@@ -539,6 +593,13 @@ class AutoPilotScheduler:
         with self._file_lock:
             current = self.get_config()
             clean_updates = {k: v for k, v in updates.items() if v is not None}
+            if "weekly_max_budget_usd" in clean_updates and "max_budget_usd" not in clean_updates:
+                clean_updates["max_budget_usd"] = clean_updates["weekly_max_budget_usd"]
+            elif "max_budget_usd" in clean_updates:
+                if "weekly_max_budget_usd" not in clean_updates:
+                    clean_updates["weekly_max_budget_usd"] = clean_updates["max_budget_usd"]
+                if "daily_max_budget_usd" not in clean_updates:
+                    clean_updates["daily_max_budget_usd"] = clean_updates["max_budget_usd"]
             if "smart_sizing_enabled" in clean_updates and "consensus_sizing_enabled" not in clean_updates:
                 clean_updates["consensus_sizing_enabled"] = bool(clean_updates["smart_sizing_enabled"])
             elif "consensus_sizing_enabled" in clean_updates and "smart_sizing_enabled" not in clean_updates:
@@ -551,9 +612,14 @@ class AutoPilotScheduler:
                     **validated,
                     "phase2_anchor_tranche_migrated": True,
                     "dual_pullback_v1_migrated": True,
+                    "btc_weekly_100_live_v1_migrated": True,
                 },
             )
             state_txt = f"روشن ({validated['execution_mode']})" if validated["enabled"] else "خاموش"
+            horiz_txt = (
+                f"DAILY={'ON' if validated['daily_enabled'] else 'OFF'}(${validated['daily_max_budget_usd']:.0f}) · "
+                f"WEEKLY={'ON' if validated['weekly_enabled'] else 'OFF'}(${validated['weekly_max_budget_usd']:.0f})"
+            )
             if validated["strategy_mode"] == DUAL_V1_STRATEGY_ID:
                 tr_txt = "🎯 دو پوزیشنی ATM (~50¢) + لیمیت پولبک (انقضا 11:30 ET · بدون TP)"
             else:
@@ -564,7 +630,7 @@ class AutoPilotScheduler:
                 )
             self._push_event(
                 "INFO",
-                f"تنظیمات اتوپایلوت ۲۴/۷ بیت‌کوین ذخیره شد: وضعیت={state_txt} · پنجره={validated['entry_window_start_et']}..{validated['entry_window_cutoff_et']} ET · {tr_txt}.",
+                f"تنظیمات اتوپایلوت ۲۴/۷ بیت‌کوین ذخیره شد: وضعیت={state_txt} · {horiz_txt} · پنجره={validated['entry_window_start_et']}..{validated['entry_window_cutoff_et']} ET · {tr_txt}.",
             )
             return validated
 
@@ -1233,9 +1299,22 @@ class AutoPilotScheduler:
 
     async def _background_worker(self) -> None:
         try:
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(1.0)
         except asyncio.CancelledError:
             return
+
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                ps_init = await asyncio.to_thread(
+                    self.price_sync_manager.sync_closed_1700_candles,
+                    trigger_source="STARTUP_AUTO_SYNC",
+                )
+                if ps_init.get("synced"):
+                    self._push_event("SUCCESS", str(ps_init.get("message") or "همگام‌سازی استارت‌آپ قیمت ۱۷:۰۰ بیت‌کوین انجام شد."))
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                self._push_event("WARN", f"هشدار همگام‌سازی اولیه کندل ۱۷:۰۰ بیت‌کوین در استارت‌آپ (تلاش مجدد در تیک بعد): {exc}")
 
         while self._stop_event is not None and not self._stop_event.is_set():
             if not os.environ.get("PYTEST_CURRENT_TEST"):
@@ -1588,6 +1667,13 @@ class AutoPilotScheduler:
                                         or (int(pre_st.get("fill_count") or 0) >= req_cnt and int(pre_st.get("remaining_count") or 0) == 0)
                                     )
                                 )
+                                leg_cid = str(
+                                    lg.get("maker_client_order_id") or lg.get("client_order_id") or ""
+                                ).strip()
+                                if tkr and not is_btc_series_ticker(tkr, extra_allowed_prefixes=prefixes):
+                                    continue
+                                if is_forbidden_foreign_client_order_id(leg_cid):
+                                    continue
                                 if not already_done and oid_rest:
                                     try:
                                         self.kalshi_manager.cancel_order(oid_rest, market_ticker=tkr)
@@ -2165,7 +2251,7 @@ class AutoPilotScheduler:
         audit = self.engine.get_dataset_audit(prof["id"], pq_path)
 
         if tf == "weekly":
-            series_to_check = list(dict.fromkeys([s for s in [w_series, "KXBTCW", d_series] if s]))
+            series_to_check = list(dict.fromkeys([s for s in ["KXBTCW", w_series, d_series, "KXBTCD"] if s]))
         else:
             series_to_check = list(dict.fromkeys([s for s in [d_series] if s]))
 
@@ -2204,12 +2290,13 @@ class AutoPilotScheduler:
             except Exception as exc:
                 fetch_errors.append(str(exc))
 
-            # Also scan open events list so 24-hourly market pagination on KXBTCD never hides the 17:00 ET event
+            # Also scan open events list (with nested markets) so 24-hourly market pagination on KXBTCD
+            # never hides or starves the 17:00 ET daily or Friday 17:00 ET weekly event!
             try:
                 ev_open_res = self.kalshi_manager._cached_public_get(
-                    cache_key=f"events_open:{s_tkr}",
+                    cache_key=f"events_open_nested:{s_tkr}",
                     endpoint_path="/events",
-                    params={"series_ticker": s_tkr, "status": "open", "limit": 50},
+                    params={"series_ticker": s_tkr, "status": "open", "limit": 50, "with_nested_markets": "true"},
                     force_refresh=False,
                 )
                 any_series_succeeded = True
@@ -2228,6 +2315,14 @@ class AutoPilotScheduler:
                         }
                     elif ny_d and not open_events_by_tkr[ev_tkr].get("settlement_date"):
                         open_events_by_tkr[ev_tkr]["settlement_date"] = ny_d
+                    if not open_events_by_tkr[ev_tkr]["markets"]:
+                        nested_raw = ev.get("markets") or []
+                        for nm_raw in nested_raw:
+                            if not is_1700_et_settlement_event(nm_raw, event_ticker=ev_tkr):
+                                continue
+                            nm_obj = self.kalshi_manager._normalize_market_dict(nm_raw, series_ticker=s_tkr)
+                            if nm_obj.get("is_tradable"):
+                                open_events_by_tkr[ev_tkr]["markets"].append(nm_obj)
             except Exception as exc:
                 fetch_errors.append(str(exc))
 
@@ -2250,7 +2345,33 @@ class AutoPilotScheduler:
             except Exception:
                 pass
 
-        # Direct probe fallback for today/tomorrow ET 17:00 ET ticker if 24-hourly pagination hid it
+        # Backfill markets via GET /events/{ev_tkr} for any discovered open 17:00 ET event whose markets list is still empty
+        for ev_tkr_empty, ev_entry in list(open_events_by_tkr.items()):
+            if ev_entry.get("markets"):
+                continue
+            try:
+                det_ev = self.kalshi_manager._cached_public_get(
+                    cache_key=f"event_detail:{ev_tkr_empty}",
+                    endpoint_path=f"/events/{ev_tkr_empty}",
+                    force_refresh=False,
+                )
+                ev_obj_d = det_ev.get("event") if isinstance(det_ev, dict) else None
+                mkts_d = (
+                    (det_ev.get("markets") or (ev_obj_d or {}).get("markets") or [])
+                    if isinstance(det_ev, dict)
+                    else []
+                )
+                s_entry = str(ev_entry.get("series_ticker") or "KXBTCD")
+                for m_d in mkts_d:
+                    if not is_1700_et_settlement_event(m_d, event_ticker=ev_tkr_empty):
+                        continue
+                    nm_d = self.kalshi_manager._normalize_market_dict(m_d, series_ticker=s_entry)
+                    if nm_d.get("is_tradable"):
+                        ev_entry["markets"].append(nm_d)
+            except Exception:
+                pass
+
+        # Direct probe fallback for today/tomorrow/Friday ET 17:00 ET ticker if 24-hourly pagination hid it
         now_et_date = now_utc.astimezone(NY_TZ).date()
         probe_dates = [
             now_et_date.isoformat(),
@@ -2262,15 +2383,25 @@ class AutoPilotScheduler:
             probe_dates.extend(
                 [
                     (now_et_date + datetime.timedelta(days=days_to_fri)).isoformat(),
+                    (now_et_date + datetime.timedelta(days=days_to_fri + 7)).isoformat(),
                     (now_et_date + datetime.timedelta(days=days_to_sun)).isoformat(),
                 ]
             )
 
-        if not open_events_by_tkr:
+        has_weekly_candidate = any(
+            e.get("series_ticker") == "KXBTCW"
+            or (
+                e.get("settlement_date")
+                and datetime.date.fromisoformat(str(e["settlement_date"])).weekday() == 4
+            )
+            for e in open_events_by_tkr.values()
+            if e.get("settlement_date")
+        )
+        if not open_events_by_tkr or (tf == "weekly" and not has_weekly_candidate):
             for s_tkr in series_to_check:
                 for p_dt in dict.fromkeys(probe_dates):
                     cand_tkr = build_1700_et_event_ticker(s_tkr, p_dt)
-                    if not cand_tkr:
+                    if not cand_tkr or cand_tkr in open_events_by_tkr:
                         continue
                     try:
                         det = self.kalshi_manager._cached_public_get(
@@ -2357,18 +2488,19 @@ class AutoPilotScheduler:
                 False,
             )
 
-        # WEEKLY mode: match open weekly 17:00 ET event (`KXBTCW` or multi-day `KXBTCD`) to PENDING weekly row
+        # WEEKLY mode: match real open weekly 17:00 ET Bitcoin event (`KXBTCW` or Friday/multi-day `KXBTCD` 17:00 ET)
+        # strictly to a PENDING weekly row — NEVER mistaking a 24h Sat..Thu `KXBTCD` daily contract for weekly!
         pending_weeks = [
             w
             for w in (audit.get("weekly_dates") or [])
             if str(w.get("actual_dir") or "").upper() == "PENDING"
         ]
-        # Prefer dedicated weekly series (`KXBTCW`) or Friday/Sunday multi-day events first
         ordered_weekly = sorted(
             candidates,
             key=lambda e: (
                 0 if e["series_ticker"] == "KXBTCW" else 1,
                 e.get("settlement_date") or "9999-99-99",
+                e["event_ticker"],
             ),
         )
         for ev in ordered_weekly:
@@ -2376,11 +2508,28 @@ class AutoPilotScheduler:
             if not sd:
                 continue
             hrs_to_settle = self.kalshi_manager.compute_hours_to_1700_et(sd, now_utc=now_utc)
-            if hrs_to_settle is not None and hrs_to_settle <= -0.25:
+            min_hrs_keep = 1.25 if len(ordered_weekly) > 1 else -0.25
+            if hrs_to_settle is not None and hrs_to_settle <= min_hrs_keep:
                 continue
+            is_dedicated_weekly_series = str(ev.get("series_ticker") or "").upper() == "KXBTCW"
+            if not is_dedicated_weekly_series:
+                try:
+                    sd_dt_obj = datetime.date.fromisoformat(sd)
+                    is_friday_1700 = sd_dt_obj.weekday() == 4
+                except ValueError:
+                    is_friday_1700 = False
+                is_multiday_open = hrs_to_settle is not None and hrs_to_settle > 28.0
+                if not (is_friday_1700 or is_multiday_open):
+                    # Skip 24h Sat..Thu daily KXBTCD contracts when looking for the weekly event
+                    continue
             exact_w = next((w for w in pending_weeks if str(w.get("date")) == sd), None)
             if exact_w:
-                return ev, str(exact_w["date"]), None, False
+                ev_out = {
+                    **ev,
+                    "matched_week_start_date": str(exact_w.get("week_start_date") or ""),
+                    "matched_week_end_date": str(exact_w.get("week_end_date") or exact_w["date"]),
+                }
+                return ev_out, str(exact_w["date"]), None, False
             range_w = next(
                 (
                     w
@@ -2390,7 +2539,12 @@ class AutoPilotScheduler:
                 None,
             )
             if range_w:
-                return ev, str(range_w["date"]), None, False
+                ev_out = {
+                    **ev,
+                    "matched_week_start_date": str(range_w.get("week_start_date") or ""),
+                    "matched_week_end_date": str(range_w.get("week_end_date") or range_w["date"]),
+                }
+                return ev_out, str(range_w["date"]), None, False
 
         return None, None, "رویداد باز هفتگی ۱۷:۰۰ نیویورک منطبق با هفته PENDING بیت‌کوین یافت نشد.", False
 
@@ -2536,7 +2690,25 @@ class AutoPilotScheduler:
 
             cfg = self.get_config()
 
-            # Step A: Always monitor, mark-to-market, Auto-TP & settle open positions 24/7
+            # Step 0: Automatic 7-Day `17:00 America/New_York` Bitcoin Daily Candle Sync (`17:05 / 17:20 / 18:00 ET` + catch-up)
+            # Runs strictly BEFORE position settlement reconciliation and AutoPilot order evaluation!
+            price_sync_summary: Optional[Dict[str, Any]] = None
+            try:
+                price_sync_summary = self.price_sync_manager.maybe_run_scheduled_sync(now_utc=dt_now)
+                if price_sync_summary and price_sync_summary.get("synced"):
+                    self._push_event(
+                        "SUCCESS",
+                        str(price_sync_summary.get("message") or "قیمت روزانه ۱۷:۰۰ نیویورک بیت‌کوین به‌روزرسانی شد."),
+                        now_utc=dt_now,
+                    )
+            except Exception as exc:
+                self._push_event(
+                    "WARN",
+                    f"هشدار همگام‌سازی خودکار قیمت ۱۷:۰۰ بیت‌کوین (ادامه امن با آخرین Parquet معتبر): {exc}",
+                    now_utc=dt_now,
+                )
+
+            # Step A: Always monitor, mark-to-market, Auto-TP & settle open positions 24/7 (even when daily_enabled=False!)
             reconcile_summary = self.reconcile_open_positions(now_utc=dt_now)
 
             # Finalize any WAITING_FOR_EDGE / WAITING_PULLBACK_ANTI_CHASE / TRANCHE_1_OPEN records past target cutoff
@@ -2551,6 +2723,7 @@ class AutoPilotScheduler:
                     "timestamp_utc": now_iso,
                     "timestamp_et": now_et_str,
                     "trigger_source": trigger_source,
+                    "price_sync": price_sync_summary,
                     "reconcile": reconcile_summary,
                     "expired_waiting_finalized": expired_waiting_cnt,
                     "entry_evaluated": False,
@@ -2616,6 +2789,7 @@ class AutoPilotScheduler:
                 "timestamp_et": now_et_str,
                 "trigger_source": trigger_source,
                 "ignore_time_window": ignore_time_window,
+                "price_sync": price_sync_summary,
                 "reconcile": reconcile_summary,
                 "expired_waiting_finalized": expired_waiting_cnt,
                 "entry_evaluated": True,
@@ -2670,7 +2844,11 @@ class AutoPilotScheduler:
         event_ticker = str(open_ev["event_ticker"])
         series_ticker = str(open_ev["series_ticker"])
         event_settlement_date = str(open_ev.get("settlement_date") or target_date)
-        # Date-aware window anchor: `target_date` for daily (Mon..Sun), `event_settlement_date` for weekly
+        # Date-aware window anchor:
+        #   - Daily (`Mon..Sun`): anchored on `target_date` (`T-1 19:30 ET .. T 15:45 ET`).
+        #   - Weekly (`Mon..Sun` -> Friday `17:00 ET` contract): opens from `matched_week_start_date`
+        #     (`Sunday 19:30 ET`, right after Sunday `17:05 ET` price sync settles the prior week)
+        #     through `event_settlement_date` (`Friday 15:45 ET`), with a final-4h expiration guard on auto ticks.
         window_anchor_date = event_settlement_date if timeframe == "weekly" else target_date
 
         target_window_start_dt, target_window_cutoff_dt = _build_date_aware_window_et(
@@ -2678,6 +2856,30 @@ class AutoPilotScheduler:
             cfg["entry_window_start_et"],
             cfg["entry_window_cutoff_et"],
         )
+        if timeframe == "weekly":
+            wk_start_iso = str(open_ev.get("matched_week_start_date") or "").strip()
+            if wk_start_iso and wk_start_iso <= event_settlement_date:
+                try:
+                    wk_open_dt, _ = _build_date_aware_window_et(
+                        wk_start_iso,
+                        cfg["entry_window_start_et"],
+                        cfg["entry_window_cutoff_et"],
+                    )
+                    if wk_open_dt < target_window_cutoff_dt:
+                        target_window_start_dt = wk_open_dt
+                except Exception:
+                    pass
+            # Prevent opening a brand-new 7-day weekly position in the final 4 hours before Friday 17:00 ET expiration
+            hrs_rem_weekly = self.kalshi_manager.compute_hours_to_1700_et(event_settlement_date, now_utc=dt_now)
+            if not ignore_time_window and hrs_rem_weekly is not None and hrs_rem_weekly < 4.0:
+                early_weekly_cutoff = datetime.datetime.combine(
+                    datetime.date.fromisoformat(event_settlement_date),
+                    datetime.time(13, 0, 0),
+                    tzinfo=NY_TZ,
+                )
+                if early_weekly_cutoff < target_window_cutoff_dt and target_window_start_dt < early_weekly_cutoff:
+                    target_window_cutoff_dt = early_weekly_cutoff
+
         _, cutoff_mins, _, _ = _parse_hhmm_minutes(cfg["entry_window_cutoff_et"], "cutoff")
         before_target_window = now_et_dt < target_window_start_dt
         in_target_window = target_window_start_dt <= now_et_dt <= target_window_cutoff_dt
@@ -3047,8 +3249,9 @@ class AutoPilotScheduler:
         w1_cfg = float(cfg.get("tranche1_weight", 0.60))
         w2_cfg = round(max(0.0, 1.0 - w1_cfg), 4)
 
-        if timeframe == "daily":
+        if timeframe == "daily" or not cfg.get("daily_enabled", False):
             self._last_anchor_telemetry = {
+                "timeframe": timeframe,
                 "target_date": target_date,
                 "event_ticker": event_ticker,
                 "predicted_dir": predicted_dir,
@@ -3075,7 +3278,12 @@ class AutoPilotScheduler:
         min_edge_c = float(cfg["min_net_edge_cents"])
         min_ev_d = float(cfg.get("min_ev_per_dollar", STRATEGY4_DEFAULT_MIN_EV_PER_DOLLAR))
         k_st = self.kalshi_manager.get_public_status()
-        eff_max_budget = min(float(cfg["max_budget_usd"]), float(k_st["max_order_usd"]))
+        horizon_cfg_budget = (
+            float(cfg.get("weekly_max_budget_usd") or cfg["max_budget_usd"])
+            if timeframe == "weekly"
+            else float(cfg.get("daily_max_budget_usd") or cfg["max_budget_usd"])
+        )
+        eff_max_budget = min(horizon_cfg_budget, float(k_st["max_order_usd"]))
         sizing_ctx = board.get("sizing_context") or {}
         bankroll_usd = float(sizing_ctx.get("bankroll_usd") or k_st["paper_available_usd"] or 1000.0)
         rem_daily_usd = float(sizing_ctx.get("remaining_daily_exposure_usd") or k_st["max_daily_exposure_usd"] or 200.0)
@@ -5179,11 +5387,15 @@ class AutoPilotScheduler:
                 active_target = default_active_target
 
         saved_anchor = anchors_map.get(active_target) if isinstance(anchors_map.get(active_target), dict) else {}
+        active_tf = str(
+            last_tel.get("timeframe")
+            or ("weekly" if (cfg.get("weekly_enabled") and not cfg.get("daily_enabled")) else "daily")
+        )
         daily_cycle_reps = [
             r
             for r in reports
             if r.get("source") == "AUTOPILOT"
-            and r.get("timeframe") == "daily"
+            and r.get("timeframe") in (active_tf, "daily", "weekly")
             and str(r.get("target_date") or "") == active_target
             and str(r.get("execution_mode") or "").upper() == str(cfg.get("execution_mode") or "DRY_RUN").upper()
         ]
@@ -5502,7 +5714,13 @@ class AutoPilotScheduler:
             now_et_dt=now_et_dt,
         )
 
-        last_daily_action = ((self._last_cycle_summary or {}).get("timeframes") or {}).get("daily") or {}
+        tf_summary_map = (self._last_cycle_summary or {}).get("timeframes") or {}
+        last_active_action = (
+            (tf_summary_map.get("weekly") if (cfg["weekly_enabled"] and not cfg["daily_enabled"]) else tf_summary_map.get("daily"))
+            or tf_summary_map.get("weekly")
+            or tf_summary_map.get("daily")
+            or {}
+        )
         has_t1_waiting_t2 = (
             False
             if is_dual_v1_cfg
@@ -5525,33 +5743,42 @@ class AutoPilotScheduler:
         elif any(r.get("status") in EXECUTED_POSITION_STATUSES for r in today_reports):
             today_cycle_code = "POSITION_ENTERED"
             today_cycle_label_fa = "پوزیشن فعال ثبت شد ✓ (قفل چرخه کامل)"
-        elif last_daily_action.get("action") == "MARKET_DATA_UNAVAILABLE":
+        elif last_active_action.get("action") == "MARKET_DATA_UNAVAILABLE":
             today_cycle_code = "MARKET_DATA_UNAVAILABLE"
             today_cycle_label_fa = "مظنه تابلو موقتاً ناموجود (تلاش مجدد در تیک بعد)"
-        elif last_daily_action.get("action") == "WAITING_PULLBACK_ANTI_CHASE" or any(
+        elif last_active_action.get("action") == "WAITING_PULLBACK_ANTI_CHASE" or any(
             r.get("status") == "WAITING_PULLBACK_ANTI_CHASE" for r in today_reports
         ):
             today_cycle_code = "WAITING_PULLBACK_ANTI_CHASE"
             today_cycle_label_fa = "قفل ضدتعقیب ATR فعال (در انتظار پولبک ≤ ۰.۴۵ ATR)"
-        elif last_daily_action.get("action") == "WAITING_FOR_WINDOW":
+        elif last_active_action.get("action") == "WAITING_FOR_WINDOW":
             today_cycle_code = "WAITING_FOR_WINDOW"
-            today_cycle_label_fa = f"در انتظار شروع پنجره ورود روز هدف ({cfg['entry_window_start_et']} ET)"
+            today_cycle_label_fa = (
+                "در انتظار شروع پنجره هفتگی (یکشنبه ۱۹:۳۰ تا جمعه ۱۵:۴۵ ET)"
+                if (cfg["weekly_enabled"] and not cfg["daily_enabled"])
+                else f"در انتظار شروع پنجره ورود روز هدف ({cfg['entry_window_start_et']} ET)"
+            )
         elif any(r.get("status") == "WAITING_FOR_EDGE" for r in today_reports):
             today_cycle_code = "WAITING_FOR_EDGE"
             today_cycle_label_fa = "در حال رصد استرایک ATM و لیمیت پولبک..."
         elif any(r.get("status") in SKIPPED_POSITION_STATUSES for r in today_reports if str(r.get("target_date")) == today_et):
             today_cycle_code = "SKIPPED_SAFETY_GATE"
             today_cycle_label_fa = "ردشده توسط فیلتر ایمنی"
-        elif not in_window_clock:
+        elif not in_window_clock and cfg["daily_enabled"]:
             today_cycle_code = "WAITING_FOR_WINDOW"
             today_cycle_label_fa = (
                 f"در انتظار پنجره ورود ({cfg['entry_window_start_et']} تا {cfg['entry_window_cutoff_et']} ET)"
             )
         else:
             today_cycle_code = "MONITORING"
-            today_cycle_label_fa = "در پنجره ورود — آماده اجرای دو پوزیشنی (ATM ~50¢ + لیمیت پولبک ۱۱:۳۰ ET)"
+            today_cycle_label_fa = (
+                f"اتوپایلوت هفتگی فعال (${float(cfg.get('weekly_max_budget_usd') or 100.0):.0f} · روزانه خاموش) — رصد قرارداد جمعه ۱۷:۰۰ NY"
+                if (cfg["weekly_enabled"] and not cfg["daily_enabled"])
+                else "در پنجره ورود — آماده اجرای دو پوزیشنی (ATM ~50¢ + لیمیت پولبک ۱۱:۳۰ ET)"
+            )
 
         kalshi_st = self.kalshi_manager.get_public_status()
+        price_sync_st = self.price_sync_manager.get_status(now_utc=dt_now)
         with self._file_lock:
             events_copy = list(self._recent_events[:35])
 
@@ -5562,6 +5789,11 @@ class AutoPilotScheduler:
             "scheduler_running": self._scheduler_running,
             "kalshi_connected": bool(kalshi_st.get("connected")),
             "kalshi_env": kalshi_st.get("env"),
+            "kalshi_risk_caps": {
+                "max_order_usd": kalshi_st.get("max_order_usd"),
+                "max_daily_exposure_usd": kalshi_st.get("max_daily_exposure_usd"),
+            },
+            "price_sync": price_sync_st,
             "now_utc": dt_now.isoformat(),
             "now_et": now_et_str,
             "now_et_hm": now_hm,

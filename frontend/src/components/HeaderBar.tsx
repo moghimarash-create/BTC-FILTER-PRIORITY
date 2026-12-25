@@ -36,6 +36,9 @@ interface Props {
   autoPilotEnabled?: boolean;
   autoPilotMode?: 'DRY_RUN' | 'LIVE';
   openReportsCount?: number;
+  onSyncPrices?: () => void;
+  isSyncingPrices?: boolean;
+  priceSyncStatus?: import('../types').PriceSyncStatus | null;
 }
 
 const PriorityFunnelLogo: React.FC = () => (
@@ -66,6 +69,9 @@ export const HeaderBar: React.FC<Props> = ({
   autoPilotEnabled = false,
   autoPilotMode = 'DRY_RUN',
   openReportsCount = 0,
+  onSyncPrices,
+  isSyncingPrices = false,
+  priceSyncStatus,
 }) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const { allExpanded, toggleAllBoxes } = useCollapsibleGlobal();
@@ -279,6 +285,33 @@ export const HeaderBar: React.FC<Props> = ({
           </label>
 
           <div className="h-5 w-px bg-slate-200 mx-1 hidden md:block" />
+
+          {/* 7-Day 17:00 NY Automatic Bitcoin Price Sync Button & Last-Settled Badge */}
+          {onSyncPrices && (
+            <button
+              id="header-price-sync-btn"
+              data-testid="header-price-sync-btn"
+              type="button"
+              onClick={onSyncPrices}
+              disabled={isSyncingPrices}
+              title={
+                priceSyncStatus?.last_synced_at_et
+                  ? `آپدیت خودکار قیمت ۷ روز هفته (۱۷:۰۰ NY) فعال · آخرین همگام‌سازی: ${priceSyncStatus.last_synced_at_et} · تسویه تا ${audit?.last_settled_date || priceSyncStatus.last_settled_date || '—'}`
+                  : `تسویه خودکار کندل‌های ۱۷:۰۰ نیویورک بیت‌کوین (۷ روز هفته) · آخرین تاریخ تسویه: ${audit?.last_settled_date || '—'}`
+              }
+              className="h-8 px-2.5 rounded-md text-xs font-extrabold border border-emerald-300 bg-emerald-50 text-emerald-950 hover:bg-emerald-100 flex items-center gap-1.5 transition disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 text-emerald-700 ${isSyncingPrices ? 'animate-spin' : ''}`} />
+              <span>{isSyncingPrices ? 'تسویه ۱۷:۰۰...' : 'تسویه قیمت ۱۷:۰۰'}</span>
+              <span
+                dir="ltr"
+                data-testid="header-last-settled-badge"
+                className="rounded bg-emerald-700 text-white px-1.5 py-0.2 font-mono text-[10px] font-extrabold ltr-num"
+              >
+                {audit?.last_settled_date || priceSyncStatus?.last_settled_date || '2026-12-13'}
+              </span>
+            </button>
+          )}
 
           {/* Sync Read-Only from Google Sheets */}
           <button

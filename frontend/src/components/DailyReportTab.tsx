@@ -28,6 +28,8 @@ import {
   AutoPilotStatusResponse,
   DailyPositionReport,
   DailyReportsKpiSummary,
+  DatasetAudit,
+  PriceSyncStatus,
   PriorityChain,
   TimeframeMode,
 } from '../types';
@@ -42,6 +44,7 @@ interface Props {
     executionMode: AutoPilotExecutionMode;
     openPositionsCount: number;
   }) => void;
+  onPriceSyncComplete?: (dataset: DatasetAudit | null | undefined, priceSync?: PriceSyncStatus | null) => void;
   onJumpToTargetDate?: (timeframe: TimeframeMode, targetDate: string) => void;
   onNotify?: (msg: string, isError?: boolean) => void;
 }
@@ -155,6 +158,7 @@ export const DailyReportTab: React.FC<Props> = ({
   dailyChains,
   weeklyChains,
   onAutoPilotStateChange,
+  onPriceSyncComplete,
   onJumpToTargetDate,
   onNotify,
 }) => {
@@ -163,8 +167,8 @@ export const DailyReportTab: React.FC<Props> = ({
     enabled: false,
     execution_mode: 'DRY_RUN',
     strategy_mode: 'DUAL_ATM_PULLBACK_V1',
-    daily_enabled: true,
-    weekly_enabled: false,
+    daily_enabled: false,
+    weekly_enabled: true,
     daily_chain_id: 'ens_ref3_aligned',
     weekly_chain_id: 'weekly_ens_ref3_aligned',
     entry_window_start_et: '19:30',
@@ -173,7 +177,9 @@ export const DailyReportTab: React.FC<Props> = ({
     min_consensus_level: 'CAUTIOUS',
     min_net_edge_cents: 2.0,
     min_ev_per_dollar: 0.15,
-    max_budget_usd: 50.0,
+    max_budget_usd: 100.0,
+    daily_max_budget_usd: 50.0,
+    weekly_max_budget_usd: 100.0,
     consensus_sizing_enabled: true,
     smart_sizing_enabled: true,
     anchor_two_tranche_enabled: true,
@@ -205,6 +211,7 @@ export const DailyReportTab: React.FC<Props> = ({
   const [isSavingConfig, setIsSavingConfig] = useState<boolean>(false);
   const [isRunningNow, setIsRunningNow] = useState<boolean>(false);
   const [isReconciling, setIsReconciling] = useState<boolean>(false);
+  const [isSyncingPrices, setIsSyncingPrices] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [isLoadingReports, setIsLoadingReports] = useState<boolean>(false);
 
@@ -309,6 +316,32 @@ export const DailyReportTab: React.FC<Props> = ({
     }
   };
 
+  const handleSyncPrices = async () => {
+    setIsSyncingPrices(true);
+    try {
+      const res = await api.syncBitcoinPrices();
+      await fetchStatus(false);
+      if (onPriceSyncComplete) {
+        onPriceSyncComplete(res.dataset, res.price_sync || null);
+      }
+      if (!res.ok && res.error) {
+        notify(`خطا در دریافت کندل ۱۷:۰۰ بیت‌کوین: ${res.error}`, true);
+      } else if (res.daily_settled_count > 0 || res.weekly_settled_count > 0) {
+        notify(
+          `تسویه کندل‌های ۱۷:۰۰ بیت‌کوین انجام شد: ${res.daily_settled_count} روز و ${res.weekly_settled_count} هفته (تا ${res.last_settled_date}).`
+        );
+      } else {
+        notify(
+          `دیتاست ۷روزه بیت‌کوین کاملاً به‌روز است (آخرین کندل ۱۷:۰۰ تسویه‌شده: ${res.last_settled_date || '—'}).`
+        );
+      }
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'خطا در همگام‌سازی کندل‌های ۱۷:۰۰ بیت‌کوین', true);
+    } finally {
+      setIsSyncingPrices(false);
+    }
+  };
+
   const handleRunNow = async () => {
     setIsRunningNow(true);
     try {
@@ -324,7 +357,12 @@ export const DailyReportTab: React.FC<Props> = ({
         string,
         { action?: string; message?: string; report_id?: string }
       >;
-      const firstOutcome = tfOutcomes.daily || tfOutcomes.weekly;
+      const firstOutcome =
+        (configDraft.weekly_enabled && !configDraft.daily_enabled
+          ? tfOutcomes.weekly
+          : tfOutcomes.daily) ||
+        tfOutcomes.weekly ||
+        tfOutcomes.daily;
       if (firstOutcome?.report_id) {
         setExpandedReportId(firstOutcome.report_id);
       }
@@ -517,7 +555,7 @@ export const DailyReportTab: React.FC<Props> = ({
           </div>
         }
       >
-        {/* Active Strategy Banner: DUAL_ATM_PULLBACK_V1 */}
+        {/* Active Strategy Banner: DUAL_ATM_PULLBACK_V1 + Daily OFF / Weekly $100 Status */}
         <div
           data-testid="autopilot-active-strategy-badge"
           className="rounded-xl border-2 border-emerald-400 bg-gradient-to-l from-emerald-50 via-white to-amber-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs shadow-2xs"
@@ -528,15 +566,104 @@ export const DailyReportTab: React.FC<Props> = ({
                 anchorTel?.strategy_badge_fa ||
                 '🎯 دو پوزیشنی دقیق: پله ۱ ATM (~50¢) + پله ۲ لیمیت پولبک (انقضا 11:30 ET · بدون TP)'}
             </span>
+            <span
+              data-testid="autopilot-daily-off-badge"
+              className={`rounded px-2 py-0.5 text-[10px] font-extrabold border ${
+                configDraft.daily_enabled
+                  ? 'bg-sky-100 text-sky-950 border-sky-300'
+                  : 'bg-slate-200 text-slate-800 border-slate-400'
+              }`}
+            >
+              {configDraft.daily_enabled
+                ? `📅 روزانه روشن ($${(configDraft.daily_max_budget_usd ?? 50).toFixed(0)})`
+                : '⏸️ پوزیشن‌گیری روزانه متوقف (پایش پوزیشن‌های باز ادامه دارد)'}
+            </span>
+            <span
+              data-testid="autopilot-weekly-100-badge"
+              className={`rounded px-2 py-0.5 text-[10px] font-extrabold border ${
+                configDraft.weekly_enabled
+                  ? 'bg-indigo-600 text-white border-indigo-700'
+                  : 'bg-slate-100 text-slate-600 border-slate-300'
+              }`}
+            >
+              {configDraft.weekly_enabled
+                ? `📆 هفتگی فعال: $${(configDraft.weekly_max_budget_usd ?? configDraft.max_budget_usd ?? 100).toFixed(2)} (۳/۳=$${(configDraft.weekly_max_budget_usd ?? configDraft.max_budget_usd ?? 100).toFixed(0)} · ۲/۳=$${((configDraft.weekly_max_budget_usd ?? configDraft.max_budget_usd ?? 100) * 0.5).toFixed(0)} · جمعه ۱۷:۰۰ NY)`
+                : '📆 هفتگی غیرفعال'}
+            </span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
             <span className="rounded bg-emerald-800 text-amber-200 px-2 py-0.5 font-mono ltr-num">
-              3/3 (q≥80%): 60/40 @45¢ | 3/3 (q&lt;80%): w₁=1−c₂ (~54.6/45.4) | 2/3: 50/50 @43¢ (0.5x)
+              3/3 (1.0x): $100 | 2/3 (0.5x): $50 | bfp-* BTC Isolated
             </span>
             <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-2 py-0.5">
               ⏰ لغو خودکار ۱۱:۳۰ ET در صورت عدم پولبک ($0.00)
             </span>
           </div>
+        </div>
+
+        {/* 7-Day 17:00 America/New_York Automatic Bitcoin Price Sync & Historical Settlement Bar */}
+        <div
+          data-testid="price-sync-status-bar"
+          className="rounded-xl border border-emerald-300 bg-gradient-to-l from-emerald-50/90 via-white to-sky-50/80 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs shadow-2xs"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 text-white px-2 py-0.5 text-[11px] font-extrabold">
+              <span>🔄 آپدیت خودکار قیمت بیت‌کوین (۷ روز هفته · ۱۷:۰۰ NY)</span>
+            </span>
+            <span className="text-[11px] font-extrabold text-slate-900">
+              آخرین روز تسویه‌شده:{' '}
+              <span
+                dir="ltr"
+                data-testid="price-sync-last-settled-date"
+                className="font-mono text-emerald-900 ltr-num"
+              >
+                {statusData?.price_sync?.last_settled_date || '—'}
+              </span>{' '}
+              (هفتگی:{' '}
+              <span dir="ltr" className="font-mono text-indigo-900 ltr-num">
+                {statusData?.price_sync?.weekly_last_settled_date || '—'}
+              </span>
+              )
+            </span>
+            <span
+              className={`rounded px-2 py-0.5 text-[10px] font-extrabold border ${
+                statusData?.price_sync?.is_up_to_date
+                  ? 'bg-emerald-100 text-emerald-950 border-emerald-300'
+                  : 'bg-amber-100 text-amber-950 border-amber-300'
+              }`}
+            >
+              {statusData?.price_sync?.is_up_to_date
+                ? '✓ کاملاً به‌روز تا آخرین کندل ۱۷:۰۰ NY'
+                : `در انتظار تسویه تا ${statusData?.price_sync?.latest_closed_1700_et_date || '۱۷:۰۰ NY'}`}
+            </span>
+            <span className="text-[10px] font-bold text-slate-600">
+              زمان‌بند خودکار:{' '}
+              <span dir="ltr" className="font-mono font-extrabold text-slate-800 ltr-num">
+                17:05 / 17:20 / 18:00 ET
+              </span>
+              {statusData?.price_sync?.last_synced_at_et && (
+                <>
+                  {' '}· آخرین آپدیت:{' '}
+                  <span dir="ltr" className="font-mono font-bold text-sky-900 ltr-num">
+                    {statusData.price_sync.last_synced_at_et}
+                  </span>
+                </>
+              )}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleSyncPrices}
+            disabled={isSyncingPrices}
+            data-testid="btn-sync-btc-prices"
+            className="h-7 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-extrabold inline-flex items-center gap-1.5 shadow-2xs disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isSyncingPrices ? 'animate-spin' : ''}`} />
+            <span>
+              {isSyncingPrices ? 'در حال تسویه کندل‌ها...' : 'تسویه فوری کندل‌های ۱۷:۰۰ بیت‌کوین'}
+            </span>
+          </button>
         </div>
 
         {/* Top Live Telemetry Strip */}
@@ -849,7 +976,7 @@ export const DailyReportTab: React.FC<Props> = ({
 
             <div className="pt-1 border-t border-slate-200 flex flex-col gap-1.5">
               <span className="text-[11px] font-bold text-slate-700">
-                افق‌های فعال بیت‌کوین (شامل شنبه و یکشنبه):
+                افق‌های فعال بیت‌کوین (ایزولاسیون کامل <span dir="ltr" className="font-mono">bfp-*</span>):
               </span>
               <div className="flex flex-wrap items-center gap-3">
                 <label className="inline-flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
@@ -862,10 +989,15 @@ export const DailyReportTab: React.FC<Props> = ({
                     data-testid="autopilot-daily-checkbox"
                     className="accent-sky-700 h-3.5 w-3.5"
                   />
-                  <span>روزانه ۷روزه (KXBTCD)</span>
+                  <span>
+                    روزانه ۷روزه (KXBTCD){' '}
+                    {!configDraft.daily_enabled && (
+                      <span className="text-[10px] font-extrabold text-slate-500">· غیرفعال</span>
+                    )}
+                  </span>
                 </label>
 
-                <label className="inline-flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
+                <label className="inline-flex items-center gap-1.5 font-bold text-indigo-950 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={configDraft.weekly_enabled}
@@ -875,9 +1007,23 @@ export const DailyReportTab: React.FC<Props> = ({
                     data-testid="autopilot-weekly-checkbox"
                     className="accent-indigo-700 h-3.5 w-3.5"
                   />
-                  <span>هفتگی (KXBTCW)</span>
+                  <span>
+                    هفتگی جمعه ۱۷:۰۰ NY (KXBTCW / KXBTCD){' '}
+                    {configDraft.weekly_enabled && (
+                      <span className="text-[10px] font-extrabold text-emerald-700">· فعال ★</span>
+                    )}
+                  </span>
                 </label>
               </div>
+              {!configDraft.daily_enabled && configDraft.weekly_enabled && (
+                <div className="rounded-md bg-indigo-50 border border-indigo-200 px-2 py-1 text-[10px] font-bold text-indigo-950 leading-relaxed">
+                  ✓ ورود روزانه جدید خاموش است (تسویه پوزیشن‌های باز قبلی بدون اختلال ادامه دارد) و اتوپایلوت هفتگی با بودجه پایه{' '}
+                  <span dir="ltr" className="font-mono font-extrabold ltr-num">
+                    ${(configDraft.weekly_max_budget_usd ?? configDraft.max_budget_usd ?? 100).toFixed(2)}
+                  </span>{' '}
+                  فعال است.
+                </div>
+              )}
             </div>
           </div>
 
@@ -902,8 +1048,8 @@ export const DailyReportTab: React.FC<Props> = ({
             </div>
 
             <div className="space-y-1">
-              <label className="block text-[11px] font-bold text-slate-700">
-                فرمول افق هفتگی (WEEKLY ↔ KXBTCW):
+              <label className="block text-[11px] font-bold text-indigo-950">
+                فرمول افق هفتگی فعال (WEEKLY ↔ KXBTCW / KXBTCD Fri 17:00):
               </label>
               <select
                 value={configDraft.weekly_chain_id}
@@ -911,7 +1057,7 @@ export const DailyReportTab: React.FC<Props> = ({
                   setConfigDraft((prev) => ({ ...prev, weekly_chain_id: e.target.value }))
                 }
                 data-testid="autopilot-weekly-chain-select"
-                className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 text-[11px] font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-indigo-600"
+                className="h-8 w-full rounded-lg border border-indigo-300 bg-white px-2 text-[11px] font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-indigo-600"
               >
                 {renderChainOptions(weeklyChains, true)}
               </select>
@@ -1119,13 +1265,57 @@ export const DailyReportTab: React.FC<Props> = ({
           {/* Col 4: Max Budget, Dual-Position ATM + Resting Pullback Limit (11:30 ET) & Safety Switches */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
             <div className="font-extrabold text-slate-900">
-              ۴. بودجه، دو پوزیشنی دقیق (انقضا ۱۱:۳۰ ET) و نگهداری بدون TP
+              ۴. بودجه پایه هفتگی ($100) / روزانه و دو پوزیشنی بدون TP
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-1.5">
+              <div>
+                <label className="block text-[10px] font-extrabold text-indigo-950 mb-0.5">
+                  بودجه هفتگی ($) ★
+                </label>
+                <input
+                  dir="ltr"
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={configDraft.weekly_max_budget_usd ?? configDraft.max_budget_usd ?? 100}
+                  onChange={(e) => {
+                    const nextVal = Math.max(1, Number(e.target.value) || 100);
+                    setConfigDraft((prev) => ({
+                      ...prev,
+                      weekly_max_budget_usd: nextVal,
+                      max_budget_usd: nextVal,
+                    }));
+                  }}
+                  data-testid="autopilot-weekly-budget-input"
+                  className="h-8 w-full rounded-lg border-2 border-indigo-400 bg-white px-1.5 font-mono text-xs font-extrabold text-center text-indigo-950 ltr-num"
+                />
+              </div>
+
               <div>
                 <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
-                  Min Net Edge (¢)
+                  بودجه روزانه ($)
+                </label>
+                <input
+                  dir="ltr"
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={configDraft.daily_max_budget_usd ?? 50}
+                  onChange={(e) =>
+                    setConfigDraft((prev) => ({
+                      ...prev,
+                      daily_max_budget_usd: Math.max(1, Number(e.target.value) || 50),
+                    }))
+                  }
+                  data-testid="autopilot-max-budget-input"
+                  className="h-8 w-full rounded-lg border border-slate-300 bg-white px-1.5 font-mono text-xs font-extrabold text-center ltr-num"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                  Min Edge (¢)
                 </label>
                 <input
                   dir="ltr"
@@ -1141,30 +1331,26 @@ export const DailyReportTab: React.FC<Props> = ({
                     }))
                   }
                   data-testid="autopilot-min-edge-input"
-                  className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
+                  className="h-8 w-full rounded-lg border border-slate-300 bg-white px-1.5 font-mono text-xs font-extrabold text-center ltr-num"
                 />
               </div>
+            </div>
 
-              <div>
-                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
-                  سقف بودجه روز ($)
-                </label>
-                <input
-                  dir="ltr"
-                  type="number"
-                  min="1"
-                  step="1"
-                  value={configDraft.max_budget_usd}
-                  onChange={(e) =>
-                    setConfigDraft((prev) => ({
-                      ...prev,
-                      max_budget_usd: Math.max(1, Number(e.target.value) || 50),
-                    }))
-                  }
-                  data-testid="autopilot-max-budget-input"
-                  className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
-                />
-              </div>
+            <div
+              data-testid="autopilot-kalshi-risk-caps-badge"
+              className="rounded-lg border border-indigo-200 bg-indigo-50/85 px-2.5 py-1 text-[10px] font-bold text-indigo-950 flex flex-wrap items-center justify-between gap-1"
+            >
+              <span>
+                ضریب توافق هفتگی:{' '}
+                <span dir="ltr" className="font-mono font-extrabold ltr-num">
+                  3/3=${(configDraft.weekly_max_budget_usd ?? 100).toFixed(0)} · 2/3=$
+                  {((configDraft.weekly_max_budget_usd ?? 100) * 0.5).toFixed(0)}
+                </span>
+              </span>
+              <span dir="ltr" className="font-mono text-[9px] font-extrabold text-slate-700 ltr-num">
+                Risk Caps: ${statusData?.kalshi_risk_caps?.max_order_usd ?? 100} / $
+                {statusData?.kalshi_risk_caps?.max_daily_exposure_usd ?? 301}
+              </span>
             </div>
 
             <div className="rounded-lg border border-emerald-300 bg-emerald-50/85 px-2.5 py-1 text-[10px] font-extrabold text-emerald-950">

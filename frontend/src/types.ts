@@ -1712,6 +1712,7 @@ export interface AutoPilotConfig {
   execution_mode: AutoPilotExecutionMode;
   strategy_mode?: 'DUAL_ATM_PULLBACK_V1' | 'LEGACY_STRATEGY4_2TRANCHE' | string;
   dual_pullback_v1_migrated?: boolean;
+  btc_weekly_100_live_v1_migrated?: boolean;
   daily_enabled: boolean;
   weekly_enabled: boolean;
   daily_chain_id: string;
@@ -1723,6 +1724,8 @@ export interface AutoPilotConfig {
   min_net_edge_cents: number;
   min_ev_per_dollar?: number;
   max_budget_usd: number;
+  daily_max_budget_usd?: number;
+  weekly_max_budget_usd?: number;
   consensus_sizing_enabled: boolean;
   smart_sizing_enabled?: boolean;
   anchor_two_tranche_enabled?: boolean;
@@ -1733,6 +1736,58 @@ export interface AutoPilotConfig {
   maker_first_enabled?: boolean;
   maker_wait_sec?: number;
   auto_sync_sheets: boolean;
+}
+
+export interface PriceSyncStatus {
+  auto_daily_sync_enabled: boolean;
+  calendar_mode: string;
+  session_close_et: string;
+  schedule_et: string[];
+  active_profile_id: string;
+  latest_closed_1700_et_date: string;
+  last_settled_date: string | null;
+  first_pending_date: string | null;
+  settled_daily_rows: number;
+  pending_daily_rows: number;
+  weekly_last_settled_date: string | null;
+  weekly_first_pending_date: string | null;
+  settled_weekly_rows: number;
+  pending_weekly_rows: number;
+  is_up_to_date: boolean;
+  now_utc: string;
+  now_et: string;
+  last_synced_at_utc: string | null;
+  last_synced_at_et: string | null;
+  last_trigger_source: string | null;
+  last_feed_source: string | null;
+  last_settled_Through_date?: string | null;
+  last_daily_settled_count: number;
+  last_weekly_settled_count: number;
+  last_error: string | null;
+}
+
+export interface PriceSyncResponse {
+  ok: boolean;
+  synced: boolean;
+  up_to_date?: boolean;
+  active_profile_id?: string;
+  feed_source?: string | null;
+  target_closed_date?: string;
+  daily_settled_count: number;
+  daily_settled_dates?: string[];
+  weekly_settled_count: number;
+  weekly_settled_dates?: string[];
+  last_settled_date: string | null;
+  first_pending_date: string | null;
+  weekly_last_settled_date: string | null;
+  weekly_first_pending_date: string | null;
+  settled_daily_rows?: number;
+  pending_daily_rows?: number;
+  settled_weekly_rows?: number;
+  pending_weekly_rows?: number;
+  error?: string | null;
+  price_sync?: PriceSyncStatus;
+  dataset?: DatasetAudit | null;
 }
 
 export interface AutoPilotAnchorTelemetry {
@@ -1799,6 +1854,11 @@ export interface AutoPilotStatusResponse {
   scheduler_running: boolean;
   kalshi_connected: boolean;
   kalshi_env?: string;
+  kalshi_risk_caps?: {
+    max_order_usd: number;
+    max_daily_exposure_usd: number;
+  };
+  price_sync?: PriceSyncStatus | null;
   now_utc: string;
   now_et: string;
   now_et_hm: string;

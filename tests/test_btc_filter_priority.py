@@ -974,13 +974,14 @@ def test_kalshi_dry_run_lifecycle_key_redaction_and_live_mock(tmp_path: Path, mo
             "/api/kalshi/order",
             json={
                 "mode": "dry_run",
-                "ticker": "KXGOLDW-26DEC1817-T3674.99",
+                "ticker": "KXBTCW-26DEC1817-T47500",
                 "side": "NO",
                 "count": 100,
                 "price_cents": 50,
             },
         )
         assert over_cap.status_code == 400
+        assert "سقف" in over_cap.json()["detail"] or "40" in over_cap.json()["detail"]
 
         # 3. Guard that Dry-Run NEVER sends any authenticated POST/DELETE order to Kalshi
         live_calls: list[tuple[str, str, Any, Any]] = []
@@ -1030,14 +1031,14 @@ def test_kalshi_dry_run_lifecycle_key_redaction_and_live_mock(tmp_path: Path, mo
             "/api/kalshi/order",
             json={
                 "mode": "dry_run",
-                "ticker": "KXGOLDW-26DEC1817-T3674.99",
+                "ticker": "KXBTCW-26DEC1817-T47500",
                 "side": "NO",
                 "count": 10,
                 "price_cents": 46,
                 "auto_tp_cents": 65,
                 "target_date": "2027-01-15",
                 "strike_type": "greater",
-                "floor_strike": 3674.99,
+                "floor_strike": 47500.0,
                 "fair_cents": 65.0,
             },
         )
@@ -4706,8 +4707,8 @@ def test_btc_autopilot_config_persistence_validation_and_live_without_key_reject
         cfg = st["config"]
         assert cfg["enabled"] is False
         assert cfg["execution_mode"] == "DRY_RUN"
-        assert cfg["daily_enabled"] is True
-        assert cfg["weekly_enabled"] is False
+        assert cfg["daily_enabled"] is False
+        assert cfg["weekly_enabled"] is True
         assert cfg["daily_chain_id"] == "ens_ref3_aligned"
         assert cfg["weekly_chain_id"] == "weekly_ens_ref3_aligned"
         assert cfg["entry_window_start_et"] == "19:30"
@@ -4715,7 +4716,9 @@ def test_btc_autopilot_config_persistence_validation_and_live_without_key_reject
         assert cfg["poll_interval_sec"] == 60
         assert cfg["min_consensus_level"] == "CAUTIOUS"
         assert cfg["min_net_edge_cents"] == 2.0
-        assert cfg["max_budget_usd"] == 50.0
+        assert cfg["max_budget_usd"] == 100.0
+        assert cfg["daily_max_budget_usd"] == 50.0
+        assert cfg["weekly_max_budget_usd"] == 100.0
         assert cfg["consensus_sizing_enabled"] is True
         assert cfg["anchor_two_tranche_enabled"] is True
         assert cfg["tranche1_weight"] == 0.60
@@ -7847,6 +7850,7 @@ def test_phase2_two_tranche_shared_ticker_freeroll_non_interference_and_startup_
                 "entry_window_cutoff_et": "15:45",
                 "max_budget_usd": 50.0,
                 "auto_tp_enabled": True,
+                "btc_weekly_100_live_v1_migrated": True,
             }
         ),
         encoding="utf-8",
@@ -9182,6 +9186,7 @@ def test_dual_v1_startup_migration_2026_12_22_tranche1_open_hard_lock_and_rtl_bu
                 "max_budget_usd": 50.0,
                 "auto_tp_enabled": True,
                 "phase2_anchor_tranche_migrated": True,
+                "btc_weekly_100_live_v1_migrated": True,
             }
         ),
         encoding="utf-8",
@@ -9493,3 +9498,631 @@ def test_dual_v1_leg2_locked_to_1st_adjacent_safer_bracket_44750_over_44500_and_
     assert res_step["legs"][1]["ticker"] == "KXBTCD-26DEC2317-T44500"
 
 
+
+
+# ==============================================================================
+# Weekly $100 LIVE AutoPilot + Daily OFF + Shared-Account Isolation + 7-Day 17:00 NY Auto Price Sync Tests
+# ==============================================================================
+
+
+def test_btc_weekly_100_live_migration_and_open_daily_reconcile_continuity(tmp_path: Path, monkeypatch):
+    """
+    Verifies non-destructive startup migration on existing `/app/data`:
+      1. `daily_enabled -> False` (stops opening new daily KXBTCD positions),
+      2. `weekly_enabled -> True` in `LIVE` mode with `weekly_max_budget_usd = 100.0` (`max_budget_usd = 100.0`),
+      3. `kalshi_auth.json` risk caps upgraded non-destructively to `max_order_usd = 100.0` and
+         `max_daily_exposure_usd = 301.0` while preserving `api_key_id`, `private_key_pem`, and `0600` permissions,
+      4. Already-open daily positions in `daily_position_reports.json` continue 11:30 ET expiry and
+         settlement reconciliation completely undisturbed while `daily_enabled == False`.
+    """
+    import datetime as dt_mod
+    import json
+    import os
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    prod_vol = tmp_path / "btc_prod_data_weekly_mig"
+    prod_vol.mkdir(parents=True, exist_ok=True)
+
+    priv_key = ed25519.Ed25519PrivateKey.generate()
+    pem_str = priv_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+
+    # Seed pre-upgrade `/app/data/kalshi_auth.json` with old $50/$200 caps
+    raw_auth_path = prod_vol / "kalshi_auth.json"
+    raw_auth_path.write_text(
+        json.dumps(
+            {
+                "api_key_id": "live-btc-prod-key",
+                "private_key_pem": pem_str,
+                "env": "prod",
+                "paper_bankroll_usd": 1000.0,
+                "max_order_usd": 50.0,
+                "max_daily_exposure_usd": 200.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(raw_auth_path, 0o600)
+
+    # Seed pre-upgrade `/app/data/autopilot_config.json` (daily ON $50, weekly OFF)
+    (prod_vol / "autopilot_config.json").write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "execution_mode": "LIVE",
+                "strategy_mode": "DUAL_ATM_PULLBACK_V1",
+                "dual_pullback_v1_migrated": True,
+                "phase2_anchor_tranche_migrated": True,
+                "daily_enabled": True,
+                "weekly_enabled": False,
+                "daily_chain_id": "ens_ref3_aligned",
+                "weekly_chain_id": "weekly_ens_ref3_aligned",
+                "entry_window_start_et": "19:30",
+                "entry_window_cutoff_et": "15:45",
+                "max_budget_usd": 50.0,
+                "auto_tp_enabled": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Seed an already-OPEN daily position report that still needs reconciliation & settlement
+    open_daily_rep = {
+        "report_id": "rep-open-daily-20261224",
+        "idempotency_key": "daily:2026-12-24:KXBTCD-26DEC2417:LIVE",
+        "cycle_key": "daily:2026-12-24:KXBTCD-26DEC2417:LIVE",
+        "source": "AUTOPILOT",
+        "execution_mode": "LIVE",
+        "timeframe": "daily",
+        "target_date": "2026-12-24",
+        "event_ticker": "KXBTCD-26DEC2417",
+        "series_ticker": "KXBTCD",
+        "predicted_dir": "UP",
+        "recommended_side": "YES",
+        "status": "OPEN",
+        "total_contracts": 50,
+        "total_cost_usd": 25.40,
+        "total_fee_usd": 0.90,
+        "open_exposure_usd": 25.40,
+        "legs": [
+            {
+                "role": "atm_50",
+                "order_id": "ord-open-daily-1",
+                "ticker": "KXBTCD-26DEC2417-T94000",
+                "strike_type": "greater",
+                "floor_strike": 94000.0,
+                "side": "YES",
+                "contracts": 50,
+                "filled_contracts": 50,
+                "entry_price_cents": 49,
+                "fee_dollars": 0.90,
+                "total_cost_usd": 25.40,
+                "leg_status": "OPEN",
+                "order_status": "FILLED",
+                "hold_to_settlement": True,
+            }
+        ],
+    }
+    (prod_vol / "daily_position_reports.json").write_text(
+        json.dumps([open_daily_rep]),
+        encoding="utf-8",
+    )
+
+    app = create_app(data_dir=prod_vol)
+    km = app.state.kalshi_manager
+    ap = app.state.autopilot
+
+    # Prevent real network calls during unit test
+    monkeypatch.setattr(
+        ap.price_sync_manager,
+        "sync_closed_1700_candles",
+        lambda now_utc=None, trigger_source="TEST": {"ok": True, "synced": False, "daily_settled_count": 0, "weekly_settled_count": 0},
+    )
+
+    def _mock_settled_market(cache_key: str, endpoint_path: str, params=None, ttl_sec=5.0, force_refresh=False):
+        if endpoint_path == "/markets/KXBTCD-26DEC2417-T94000":
+            return {
+                "market": {
+                    "ticker": "KXBTCD-26DEC2417-T94000",
+                    "status": "settled",
+                    "result": "yes",
+                    "expiration_value": 95120.50,
+                }
+            }
+        return {"events": [], "markets": []}
+
+    monkeypatch.setattr(km, "_cached_public_get", _mock_settled_market)
+    monkeypatch.setattr(
+        km,
+        "_request_kalshi",
+        lambda method, path, params=None, json_body=None, authenticated=False: {"orders": [], "market_positions": []},
+    )
+
+    with TestClient(app) as c:
+        # 1) Check non-destructive migration of Kalshi risk caps & 0600 file mode
+        k_st = c.get("/api/kalshi/status").json()
+        assert k_st["connected"] is True
+        assert k_st["max_order_usd"] == 100.0
+        assert k_st["max_daily_exposure_usd"] == 301.0
+        assert "private_key_pem" not in json.dumps(k_st)
+        assert (raw_auth_path.stat().st_mode & 0o777) == 0o600
+
+        # 2) Check non-destructive migration of AutoPilot config (Daily OFF, Weekly $100 LIVE ON)
+        ap_st = c.get("/api/autopilot/status").json()
+        cfg = ap_st["config"]
+        assert cfg["enabled"] is True
+        assert cfg["execution_mode"] == "LIVE"
+        assert cfg["daily_enabled"] is False
+        assert cfg["weekly_enabled"] is True
+        assert cfg["weekly_max_budget_usd"] == 100.0
+        assert cfg["max_budget_usd"] == 100.0
+        assert cfg["daily_max_budget_usd"] == 50.0
+        assert cfg["weekly_chain_id"] == "weekly_ens_ref3_aligned"
+        assert cfg["strategy_mode"] == "DUAL_ATM_PULLBACK_V1"
+        assert cfg["auto_tp_enabled"] is False
+
+        # 3) Check `/api/health` public operational telemetry (zero secret leakage!)
+        h_res = c.get("/api/health")
+        assert h_res.status_code == 200
+        h_json = h_res.json()
+        assert h_json["autopilot_summary"]["daily_enabled"] is False
+        assert h_json["autopilot_summary"]["weekly_enabled"] is True
+        assert h_json["autopilot_summary"]["weekly_max_budget_usd"] == 100.0
+        assert h_json["autopilot_summary"]["max_order_usd"] == 100.0
+        assert h_json["autopilot_summary"]["max_daily_exposure_usd"] == 301.0
+        assert "live-btc-prod-key" not in h_res.text
+        assert "BEGIN PRIVATE KEY" not in h_res.text
+
+        # 4) Run AutoPilot cycle while `daily_enabled == False`:
+        #    - ZERO new daily positions opened,
+        #    - Existing open daily position `rep-open-daily-20261224` reconciles cleanly to `SETTLED_WIN`!
+        cycle = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=dt_mod.datetime(2026, 12, 24, 23, 30, 0, tzinfo=dt_mod.timezone.utc),
+            trigger_source="TEST_DAILY_OFF_RECONCILE",
+        )
+        assert "daily" not in (cycle.get("timeframes") or {})
+        reps_after = c.get("/api/reports/daily").json()["reports"]
+        settled_rep = next(r for r in reps_after if r["report_id"] == "rep-open-daily-20261224")
+        assert settled_rep["status"] == "SETTLED_WIN"
+        assert settled_rep["realized_pnl_usd"] == round(50.00 - 25.40, 2)
+
+
+def test_weekly_100_dual_v1_friday_1700_discovery_and_shared_account_isolation(tmp_path: Path, monkeypatch):
+    """
+    Verifies:
+      1. Weekly Kalshi discovery finds the real 7-day Friday 17:00 ET Bitcoin event (`KXBTCD-27JAN0117`
+         when `KXBTCW` has 0 open events), strictly skipping 24-hour Saturday..Thursday daily `KXBTCD` events
+         and loading nested markets even when `/markets` pagination is saturated by hourly contracts.
+      2. Weekly AutoPilot executes `$100.00` (`1.0x`) on `3/3` consensus and `$50.00` (`0.5x`) on `2/3` consensus
+         using `DUAL_ATM_PULLBACK_V1` with `bfp-*` `client_order_id`s.
+      3. Shared-account isolation strictly rejects/ignores Gold (`KXGOLDD`, `KXGOLDW`, `gfp-*`) and
+         Silver (`KXSILVERD`, `KXSILVERW`, `sfp-*`) tickers and orders across order placement, cancellation,
+         portfolio blotter, and daily exposure calculations.
+    """
+    import datetime as dt_mod
+    import json
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from backend.kalshi_client import (
+        assert_btc_ticker_isolation,
+        is_btc_series_ticker,
+        is_forbidden_foreign_client_order_id,
+        normalize_and_assert_btc_client_order_id,
+    )
+
+    # ---- A. Unit assertions on shared-account BTC isolation helpers ----
+    assert is_btc_series_ticker("KXBTCD-27JAN0117-T95000") is True
+    assert is_btc_series_ticker("KXBTCW-27JAN0117-T95000") is True
+    assert is_btc_series_ticker("KXGOLDD-26DEC2617-T2650") is False
+    assert is_btc_series_ticker("KXGOLDW-26DEC2617-T2650") is False
+    assert is_btc_series_ticker("KXSILVERD-26DEC2617-T30") is False
+    assert is_btc_series_ticker("KXSILVERW-26DEC2617-T30") is False
+
+    assert is_forbidden_foreign_client_order_id("gfp-gold-order-1") is True
+    assert is_forbidden_foreign_client_order_id("sfp-silver-order-1") is True
+    assert is_forbidden_foreign_client_order_id("bfp-btc-order-1") is False
+    assert normalize_and_assert_btc_client_order_id("weekly-leg1").startswith("bfp-")
+
+    for foreign_tkr in ("KXGOLDD-26DEC2617-T2650", "KXGOLDW-26DEC2617-T2650", "KXSILVERD-26DEC2617-T30", "KXSILVERW-26DEC2617-T30"):
+        with pytest.raises(ValueError, match="ایزولاسیون"):
+            assert_btc_ticker_isolation(foreign_tkr)
+    for foreign_cid in ("gfp-12345", "sfp-12345"):
+        with pytest.raises(ValueError, match="ایزولاسیون"):
+            normalize_and_assert_btc_client_order_id(foreign_cid)
+
+    # ---- B. Full LIVE Weekly $100 (`3/3`) & $50 (`2/3`) AutoPilot Integration ----
+    vol = tmp_path / "btc_weekly_100_vol"
+    vol.mkdir(parents=True, exist_ok=True)
+    priv_key = ed25519.Ed25519PrivateKey.generate()
+    pem_str = priv_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+
+    app = create_app(data_dir=vol)
+    km = app.state.kalshi_manager
+    ap = app.state.autopilot
+
+    km.save_config_and_test(
+        api_key_id="btc-weekly-live-key",
+        private_key_pem=pem_str,
+        env="prod",
+        max_order_usd=100.0,
+        max_daily_exposure_usd=301.0,
+        test_connection=False,
+    )
+    ap.save_config(
+        {
+            "enabled": True,
+            "execution_mode": "LIVE",
+            "daily_enabled": False,
+            "weekly_enabled": True,
+            "weekly_chain_id": "weekly_ens_ref3_aligned",
+            "weekly_max_budget_usd": 100.0,
+            "max_budget_usd": 100.0,
+            "maker_first_enabled": False,
+        }
+    )
+    monkeypatch.setattr(
+        ap.price_sync_manager,
+        "maybe_run_scheduled_sync",
+        lambda now_utc=None: {"ok": True, "ran": False},
+    )
+
+    weekly_nested_markets = [
+        {
+            "ticker": "KXBTCD-27JAN0117-T94500",
+            "event_ticker": "KXBTCD-27JAN0117",
+            "series_ticker": "KXBTCD",
+            "status": "active",
+            "strike_type": "greater",
+            "floor_strike": 94500.0,
+            "subtitle": "$94,500 or above",
+            "close_time": "2027-01-01T22:00:00Z",
+            "yes_bid_dollars": "0.58",
+            "yes_ask_dollars": "0.60",
+            "no_bid_dollars": "0.40",
+            "no_ask_dollars": "0.42",
+        },
+        {
+            "ticker": "KXBTCD-27JAN0117-T95000",
+            "event_ticker": "KXBTCD-27JAN0117",
+            "series_ticker": "KXBTCD",
+            "status": "active",
+            "strike_type": "greater",
+            "floor_strike": 95000.0,
+            "subtitle": "$95,000 or above",
+            "close_time": "2027-01-01T22:00:00Z",
+            "yes_bid_dollars": "0.50",
+            "yes_ask_dollars": "0.51",
+            "no_bid_dollars": "0.49",
+            "no_ask_dollars": "0.50",
+        },
+        {
+            "ticker": "KXBTCD-27JAN0117-T95500",
+            "event_ticker": "KXBTCD-27JAN0117",
+            "series_ticker": "KXBTCD",
+            "status": "active",
+            "strike_type": "greater",
+            "floor_strike": 95500.0,
+            "subtitle": "$95,500 or above",
+            "close_time": "2027-01-01T22:00:00Z",
+            "yes_bid_dollars": "0.40",
+            "yes_ask_dollars": "0.42",
+            "no_bid_dollars": "0.58",
+            "no_ask_dollars": "0.60",
+        },
+    ]
+
+    def _mock_kalshi_public(cache_key: str, endpoint_path: str, params=None, ttl_sec=5.0, force_refresh=False):
+        p = params or {}
+        if endpoint_path == "/events":
+            st = p.get("series_ticker")
+            if st == "KXBTCW":
+                return {"events": []}  # Simulates live Kalshi where KXBTCW has 0 open events
+            if st == "KXBTCD":
+                # Includes BOTH a 24h Saturday daily event AND a 7-day Friday 17:00 ET weekly event!
+                return {
+                    "events": [
+                        {
+                            "event_ticker": "KXBTCD-26DEC2617",
+                            "series_ticker": "KXBTCD",
+                            "title": "Bitcoin price on Dec 26, 2026 at 5pm EST?",
+                            "open_time": "2026-12-25T21:00:00Z",
+                            "close_time": "2026-12-26T22:00:00Z",
+                            "strike_date": "2026-12-26T22:00:00Z",
+                            "markets": [],
+                        },
+                        {
+                            "event_ticker": "KXBTCD-27JAN0117",
+                            "series_ticker": "KXBTCD",
+                            "title": "Bitcoin price on Friday Jan 1, 2027 at 5pm EST?",
+                            "open_time": "2026-12-25T21:00:00Z",
+                            "close_time": "2027-01-01T22:00:00Z",
+                            "strike_date": "2027-01-01T22:00:00Z",
+                            "markets": weekly_nested_markets if p.get("with_nested_markets") == "true" else [],
+                        },
+                    ]
+                }
+        if endpoint_path == "/events/KXBTCD-27JAN0117":
+            return {
+                "event": {
+                    "event_ticker": "KXBTCD-27JAN0117",
+                    "series_ticker": "KXBTCD",
+                    "open_time": "2026-12-25T21:00:00Z",
+                    "close_time": "2027-01-01T22:00:00Z",
+                    "markets": weekly_nested_markets,
+                }
+            }
+        if endpoint_path == "/markets":
+            if p.get("event_ticker") == "KXBTCD-27JAN0117":
+                return {"markets": weekly_nested_markets}
+            # Simulate `/markets?series_ticker=KXBTCD&limit=200` saturated with hourly contracts (omitting weekly)
+            return {"markets": []}
+        return {}
+
+    sent_live_orders: list[dict] = []
+
+    def _mock_kalshi_auth(method: str, endpoint_path: str, params=None, json_body=None, authenticated=False):
+        if method == "GET" and endpoint_path == "/portfolio/balance":
+            return {"balance_dollars": "850.00", "portfolio_value_dollars": "120.00"}
+        if method == "GET" and endpoint_path == "/portfolio/positions":
+            # Include foreign Gold & Silver positions on shared Kalshi account -> MUST be ignored by BTC service!
+            return {
+                "market_positions": [
+                    {"ticker": "KXGOLDD-26DEC2617-T2650", "position_fp": "120.00", "market_exposure_dollars": "95.00"},
+                    {"ticker": "KXSILVERW-27JAN0117-T30", "position_fp": "80.00", "market_exposure_dollars": "85.00"},
+                ]
+            }
+        if method == "GET" and endpoint_path == "/portfolio/orders":
+            # Include foreign Gold & Silver resting orders on shared Kalshi account -> MUST NOT count against BTC exposure or appear in BTC blotter!
+            return {
+                "orders": [
+                    {
+                        "order_id": "gold-ord-1",
+                        "client_order_id": "gfp-gold-1",
+                        "ticker": "KXGOLDD-26DEC2617-T2650",
+                        "status": "resting",
+                        "action": "buy",
+                        "side": "yes",
+                        "yes_price_dollars": "0.50",
+                        "remaining_count_fp": "190.00",
+                        "created_time": dt_mod.datetime.now(dt_mod.timezone.utc).isoformat(),
+                    },
+                    {
+                        "order_id": "silver-ord-1",
+                        "client_order_id": "sfp-silver-1",
+                        "ticker": "KXSILVERW-27JAN0117-T30",
+                        "status": "resting",
+                        "action": "buy",
+                        "side": "yes",
+                        "yes_price_dollars": "0.50",
+                        "remaining_count_fp": "190.00",
+                        "created_time": dt_mod.datetime.now(dt_mod.timezone.utc).isoformat(),
+                    },
+                ]
+            }
+        if method == "POST" and endpoint_path in ("/portfolio/events/orders", "/portfolio/orders"):
+            body = dict(json_body or {})
+            sent_live_orders.append(body)
+            cnt = int(float(body.get("count_fp") or body.get("count") or 0))
+            tkr_sent = body.get("market_ticker") or body.get("ticker")
+            # Leg 1 ATM fills immediately; Leg 2 Pullback rests in orderbook
+            if len(sent_live_orders) % 2 == 1:
+                return {
+                    "order": {
+                        "order_id": f"btc-live-ord-{len(sent_live_orders)}",
+                        "client_order_id": body.get("client_order_id"),
+                        "ticker": tkr_sent,
+                        "status": "executed",
+                        "fill_count_fp": f"{cnt}.00",
+                        "remaining_count_fp": "0.00",
+                        "taker_fees_dollars": "0.00",
+                    }
+                }
+            return {
+                "order": {
+                    "order_id": f"btc-live-ord-{len(sent_live_orders)}",
+                    "client_order_id": body.get("client_order_id"),
+                    "ticker": tkr_sent,
+                    "status": "resting",
+                    "fill_count_fp": "0.00",
+                    "remaining_count_fp": f"{cnt}.00",
+                }
+            }
+        return {}
+
+    monkeypatch.setattr(km, "_cached_public_get", _mock_kalshi_public)
+    monkeypatch.setattr(km, "_request_kalshi", _mock_kalshi_auth)
+
+    # Verify BTC portfolio blotter & exposure ignore Gold/Silver shared-account positions/orders
+    blotter = km.fetch_portfolio_blotter()
+    assert blotter["positions"] == []
+    assert blotter["resting_orders"] == []
+    assert km._compute_today_exposure_usd("live") == 0.0
+
+    # Verify placing or canceling a Gold/Silver ticker via BTC manager is hard-blocked
+    with pytest.raises(ValueError, match="ایزولاسیون"):
+        km.place_order(mode="live", ticker="KXGOLDD-26DEC2617-T2650", side="YES", count=1, price_cents=50, confirm_live=True)
+    with pytest.raises(ValueError, match="ایزولاسیون"):
+        km.cancel_order(order_id="gold-ord-1", market_ticker="KXSILVERW-27JAN0117-T30")
+
+    # Verify weekly Kalshi markets endpoint discovers `KXBTCD-27JAN0117` when `weekly_series="KXBTCW"`
+    with TestClient(app) as c:
+        mk_res = c.get(
+            "/api/kalshi/markets",
+            params={"q": json.dumps({"timeframe": "weekly", "target_date": "2027-01-03", "execution_mode": "live"})},
+        )
+        assert mk_res.status_code == 200
+        mk_json = mk_res.json()
+        assert mk_json["active_event"]["event_ticker"] == "KXBTCD-27JAN0117"
+        assert len(mk_json["markets"]) == 3
+
+        # Run Weekly AutoPilot on Monday Dec 28, 2026 14:00 UTC (09:00 EST — inside Sun 19:30 .. Fri 15:45 ET weekly window)
+        cycle_w = ap.run_once_sync(
+            ignore_time_window=False,
+            now_utc=dt_mod.datetime(2026, 12, 28, 14, 0, 0, tzinfo=dt_mod.timezone.utc),
+            trigger_source="TEST_WEEKLY_100_LIVE",
+        )
+        assert "daily" not in (cycle_w.get("timeframes") or {})
+        w_out = cycle_w["timeframes"]["weekly"]
+        assert w_out["action"] == "ORDER_PLACED"
+        assert w_out["event_ticker"] == "KXBTCD-27JAN0117"
+        assert w_out["target_date"] == "2027-01-03"
+        assert len(sent_live_orders) == 2
+        for o_sent in sent_live_orders:
+            assert str(o_sent["client_order_id"]).startswith("bfp-")
+            assert str(o_sent.get("market_ticker") or o_sent.get("ticker") or "").startswith("KXBTCD-27JAN0117-")
+
+        # Check committed weekly budget: `3/3` -> ~$100 (`<= $100.00`), `2/3` -> ~$50 (`<= $50.00`)
+        reps_w = c.get("/api/reports/daily").json()["reports"]
+        rep_w = next(r for r in reps_w if r["report_id"] == w_out["report_id"])
+        agree_cnt = int((rep_w.get("consensus_sizing") or {}).get("agree_count") or 3)
+        expected_cap = 100.0 if agree_cnt == 3 else 50.0
+        assert rep_w["cycle_effective_budget_usd"] == expected_cap
+        assert 0.85 * expected_cap <= float(rep_w["committed_total_cost_usd"]) <= expected_cap + 1e-6
+
+
+def test_7day_1700_ny_price_sync_engine_and_zero_astro_column_mutation(tmp_path: Path, monkeypatch):
+    """
+    Verifies Part 2 (7-Day 24/7 `17:00 America/New_York` Automatic Bitcoin Price Sync & Historical Settlement):
+      1. `Open_Price` == previous day's `Close_Price` (`88171.61` on `2026-12-14`),
+         `Close_Price` == `17:00 NY` close across all 7 days (`Mon..Sun` including Saturday, Sunday, and holidays),
+         `Price_Change == DAILY PRIC == round(Close - Open, 2)`,
+         `Return_Pct == round((Price_Change / Open) * 100, 3)`,
+         `Actual_Dir` == `'UP'` / `'DOWN'`.
+      2. `WEEKLY` row `2026-12-14..2026-12-20` settles automatically once all 7 daily candles are closed,
+         with exact raw-sum `DAILY PRIC == Price_Change == Sunday Close - Week_Open_Price`, 4-decimal `Return_Pct`,
+         and `Week_Open_Price` populated on in-progress `PENDING` week `2026-12-21..2026-12-27`.
+      3. **100% ZERO MUTATION** of all 87 astronomical, Decan (`ELE-P/FINAL/PRIM`), 4-digit geomancy (`GEO-FIG`
+         with leading zeros), Chaldean ruler, and gematria/resonance columns (`s01, s02, s04..s88, s94`) across
+         every single row (`6,181` rows).
+      4. Background scheduler `maybe_run_scheduled_sync` fires automatically at `17:05 / 17:20 / 18:00 ET`
+         all 7 days of the week prior to AutoPilot evaluation, and `POST /api/prices/sync` settles & refreshes DuckDB live.
+    """
+    import datetime as dt_mod
+    import pyarrow.parquet as pq
+
+    sync_vol = tmp_path / "btc_price_sync_vol"
+    sync_vol.mkdir(parents=True, exist_ok=True)
+    app = create_app(data_dir=sync_vol)
+    psm = app.state.price_sync_manager
+    pq_path = app.state.storage.parquet_path("btc")
+
+    # Snapshot ALL 87 non-price columns (`s01, s02, s04..s88, s94`) across all 6,181 rows BEFORE sync
+    protected_cols = ["s01", "s02"] + [f"s{i:02d}" for i in range(4, 89)] + ["s94"]
+    before_tbl = pq.read_table(pq_path, columns=["row_order"] + protected_cols)
+    before_snapshot = {c: before_tbl[c].to_pylist() for c in ["row_order"] + protected_cols}
+
+    # Deterministic 17:00 NY closes for 2026-12-14 .. 2026-12-24 (matching real Coinbase 17:00 NY BTC-USD!)
+    mock_1700_closes = {
+        "2026-12-14": 46349.44,  # Mon (DOWN vs Dec 13 close 47568.40)
+        "2026-12-15": 45177.06,  # Tue (DOWN)
+        "2026-12-16": 43909.95,  # Wed (DOWN)
+        "2026-12-17": 45927.51,  # Thu (UP)
+        "2026-12-18": 45982.85,  # Fri (UP)
+        "2026-12-19": 47186.68,  # Sat (UP - 7-day weekend trading!)
+        "2026-12-20": 46360.62,  # Sun (DOWN - completes weekly row 2026-12-14..2026-12-20!)
+        "2026-12-21": 44871.74,  # Mon
+        "2026-12-22": 47980.66,  # Tue
+        "2026-12-23": 46909.00,  # Wed
+        "2026-12-24": 48568.07,  # Thu (Dec 24 closed candle!)
+    }
+
+    monkeypatch.setattr(
+        "backend.price_sync.fetch_btc_1700_ny_closes_resilient",
+        lambda start_dt, end_dt, now_utc=None: (
+            {
+                d: v
+                for d, v in mock_1700_closes.items()
+                if str(start_dt) <= d <= str(end_dt)
+            },
+            "coinbase_exchange_1h_1700_ny",
+        ),
+    )
+
+    # Simulate 2026-12-25 15:30 EST (`20:30 UTC` — latest closed 17:00 NY candle is `2026-12-24`)
+    now_dec25_1530_et = dt_mod.datetime(2026, 12, 25, 20, 30, 0, tzinfo=dt_mod.timezone.utc)
+    sync_out = psm.sync_closed_1700_candles(now_utc=now_dec25_1530_et, trigger_source="TEST_DEC24_SETTLE")
+    assert sync_out["ok"] is True
+    assert sync_out["daily_settled_count"] == 11  # 2026-12-14 .. 2026-12-24 (all 7 days/wk including Sat & Sun!)
+    assert sync_out["weekly_settled_count"] == 1  # Week 2026-12-14 .. 2026-12-20
+    assert sync_out["last_settled_date"] == "2026-12-24"
+    assert sync_out["first_pending_date"] == "2026-12-25"
+    assert sync_out["weekly_last_settled_date"] == "2026-12-20"
+    assert sync_out["weekly_first_pending_date"] == "2026-12-27"
+
+    # Verify byte-for-byte invariance of ALL 87 astronomical / Decan / GEO-FIG / gematria columns across all 6,181 rows!
+    after_tbl = pq.read_table(
+        pq_path,
+        columns=["row_order", "is_daily", "is_weekly", "norm_date", "s03", "n03", "s89", "n89", "s90", "n90", "s91", "n91", "s92", "n92", "s93", "actual_dir_norm"] + protected_cols,
+    )
+    for c in ["row_order"] + protected_cols:
+        assert after_tbl[c].to_pylist() == before_snapshot[c], f"Forbidden mutation in predictor column {c}!"
+
+    # Verify exact candle math on daily rows (`2026-12-14`, `2026-12-19` Sat, `2026-12-20` Sun, `2026-12-24`) and weekly rows
+    rows_by_key = {}
+    after_cols = after_tbl.to_pydict()
+    for idx in range(after_tbl.num_rows):
+        kind = "D" if after_cols["is_daily"][idx] else ("W" if after_cols["is_weekly"][idx] else "O")
+        rows_by_key[(kind, after_cols["norm_date"][idx])] = {k: after_cols[k][idx] for k in after_cols}
+
+    d14 = rows_by_key[("D", "2026-12-14")]
+    assert d14["n89"] == 47568.4  # Exact Close_Price of 2026-12-13 in seeds/btc.parquet!
+    assert d14["n90"] == 46349.44
+    assert d14["n91"] == round(46349.44 - 47568.4, 2)
+    assert d14["n03"] == d14["n91"]  # DAILY PRIC == Price_Change
+    assert d14["n92"] == round((d14["n91"] / 47568.4) * 100.0, 3)
+    assert d14["s93"] == "DOWN" and d14["actual_dir_norm"] == "DOWN"
+
+    d19_sat = rows_by_key[("D", "2026-12-19")]
+    assert d19_sat["s01"] == "SATURDAY"
+    assert d19_sat["n89"] == 45982.85 and d19_sat["n90"] == 47186.68
+    assert d19_sat["actual_dir_norm"] == "UP"
+
+    w20 = rows_by_key[("W", "2026-12-20")]
+    assert w20["n89"] == 47568.4  # Week_Open_Price == Dec 13 Close == Mon Dec 14 Open
+    assert w20["n90"] == 46360.62  # Sunday Dec 20 Close
+    assert w20["n91"] == round(46360.62 - 47568.4, 2)  # -1207.78
+    assert w20["n03"] == w20["n91"]  # Raw sum of Mon..Sun DAILY PRIC == Week Price_Change
+    assert w20["n92"] == round((-1207.78 / 47568.4) * 100.0, 4)
+    assert w20["actual_dir_norm"] == "DOWN"
+
+    # In-progress week `2026-12-27` stays PENDING while its `Week_Open_Price` is populated to Dec 20 Close (`46360.62`)!
+    w27 = rows_by_key[("W", "2026-12-27")]
+    assert w27["actual_dir_norm"] == "PENDING"
+    assert w27["n89"] == 46360.62
+    assert w27["n90"] is None
+
+    # Now simulate crossing `17:05 ET` on Friday `2026-12-25` (`22:06 UTC`) with Dec 25 close `49100.00`
+    mock_1700_closes["2026-12-25"] = 49100.00
+    sched_res = psm.maybe_run_scheduled_sync(
+        now_utc=dt_mod.datetime(2026, 12, 25, 22, 6, 0, tzinfo=dt_mod.timezone.utc),
+        allow_in_pytest=True,
+    )
+    assert sched_res is not None
+    assert sched_res["synced"] is True
+    assert "17:05" in sched_res["trigger_source"]
+    assert sched_res["daily_settled_count"] == 1
+    assert sched_res["last_settled_date"] == "2026-12-25"
+
+    # Verify `POST /api/prices/sync` & `GET /api/prices/status` endpoints + DuckDB audit refresh
+    with TestClient(app) as c:
+        st_p = c.get("/api/prices/status")
+        assert st_p.status_code == 200
+        assert st_p.json()["last_settled_date"] == "2026-12-25"
+        assert st_p.json()["settled_daily_rows"] == 5116 + 12
+        assert st_p.json()["settled_weekly_rows"] == 731 + 1
+
+        sync_api = c.post("/api/prices/sync")
+        assert sync_api.status_code == 200
+        assert sync_api.json()["dataset"]["settled_rows"] == 5128
+        assert sync_api.json()["dataset"]["pending_rows"] == 280
+        assert sync_api.json()["dataset"]["weekly_settled_rows"] == 732
+        assert sync_api.json()["dataset"]["weekly_pending_rows"] == 41
